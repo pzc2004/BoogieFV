@@ -1,0 +1,56 @@
+"""最弱前置条件（wp）与验证条件（VC）生成。
+
+只处理部分正确性：证明"若程序终止，则后条件成立"，不证明终止性。
+while 必须带不变式 inv，生成两条附加 VC：
+  - 保持：inv ∧ 循环条件 ⇒ wp(循环体, inv)
+  - 退出：inv ∧ ¬循环条件 ⇒ 后条件
+整条 while 语句本身的 wp 结果就是 inv，由外层继续向前传播。
+"""
+from dataclasses import dataclass
+
+from .imp_ast import (And, Assert, Assign, BExpr, If, Imp, Not, Program, Skip,
+                      While, subst)
+
+
+@dataclass
+class VC:
+    kind: str        # entry / preserve / exit
+    description: str
+    formula: BExpr
+
+
+def wp_stmts(stmts: list, post: BExpr, vcs: list) -> BExpr:
+    """从后往前计算语句序列的 wp，途中收集循环的附加 VC。"""
+    result = post
+    for stmt in reversed(stmts):
+        result = wp(stmt, result, vcs)
+    return result
+
+
+def wp(stmt, post: BExpr, vcs: list) -> BExpr:
+    if isinstance(stmt, Skip):
+        return post
+    if isinstance(stmt, Assign):
+        return subst(post, stmt.var, stmt.expr)
+    if isinstance(stmt, Assert):
+        return And(stmt.cond, post)
+    if isinstance(stmt, If):
+        then_wp = wp_stmts(stmt.then_body, post, vcs)
+        else_wp = wp_stmts(stmt.else_body, post, vcs)
+        return And(Imp(stmt.cond, then_wp), Imp(Not(stmt.cond), else_wp))
+    if isinstance(stmt, While):
+        body_wp = wp_stmts(stmt.body, stmt.inv, vcs)
+        vcs.append(VC("preserve", "循环不变式在循环体执行后保持",
+                      Imp(And(stmt.inv, stmt.cond), body_wp)))
+        vcs.append(VC("exit", "退出循环后由不变式推出后续后条件",
+                      Imp(And(stmt.inv, Not(stmt.cond)), post)))
+        return stmt.inv
+    raise TypeError(f"未知语句节点: {stmt!r}")
+
+
+def generate_vcs(program: Program) -> list:
+    vcs: list = []
+    main_wp = wp_stmts(program.body, program.post, vcs)
+    entry = VC("entry", "前条件推出程序的 wp（含最内层不变式入口）",
+               Imp(program.pre, main_wp))
+    return [entry] + vcs

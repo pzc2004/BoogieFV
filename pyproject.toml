@@ -1,0 +1,20 @@
+[project]
+name = "boogiefv"
+version = "0.1.0"
+description = "基于 SMT 求解器与自研 Boogie++ 语言的代码形式化检验工具，支持 Coding Agent 修复闭环"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "z3-solver>=4.12",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/boogiefv"]
+
+[project.scripts]
+boogiefv = "boogiefv.__main__:main"
