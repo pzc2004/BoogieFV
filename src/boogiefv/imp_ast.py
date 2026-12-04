@@ -83,6 +83,22 @@ class Assert(Stmt):
 
 
 @dataclass
+class Assume(Stmt):
+    cond: BExpr
+
+
+@dataclass
+class Havoc(Stmt):
+    var: str
+
+
+@dataclass
+class VarDecl(Stmt):
+    name: str
+    type_name: str
+
+
+@dataclass
 class If(Stmt):
     cond: BExpr
     then_body: list

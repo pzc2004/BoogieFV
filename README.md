@@ -112,25 +112,32 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 
 ## 当前状态
 
-目前仓库包含一个已经跑通的**早期 IMP 原型**：支持赋值、if、while、pre/post/inv，自研 wp 与 Z3 求解，10 个单元测试通过。它是技术验证原型，不代表 Boogie++ 已实现；后续将按上述设计重组。
+目前已跑通两条验证输入链路：
+
+- **早期 IMP 原型**：赋值、if、while、pre/post/inv；
+- **Boogie 核心语法**：单个 procedure、requires/ensures/modifies、var、if/else、while/invariant、assert/assume/havoc，以及 `==>` 蕴含。
+
+两条链路共用自研 wp 与 Z3 求解，现有 **15 个单元测试全部通过**。多过程、map/量词、完整 Boogie 兼容层和 kernel 扩展尚未实现，后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
-原型运行方式（uv 管理环境）：
+运行方式（uv 管理环境）：
 
 ```bash
 uv sync
-uv run python -m boogiefv examples/abs.imp
-uv run python -m boogiefv examples/offbyone.imp  # FAIL，并给出反例
+uv run boogiefv examples/abs.imp
+uv run boogiefv examples/boogie/double.bpl
+uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run python -m unittest discover -s tests -v
 ```
 
-原型示例输出存档见 `docs/demo-output.txt`。
+原型示例输出存档见 `docs/demo-output.txt` 和 `docs/boogie-demo-output.txt`。
 
 ## 参考与相关工作
 
 - **Boogie**：中间验证语言与 VC 生成架构；
 - **Dafny**：真实语言经 Boogie 接入 SMT 的代表；
 - **GPUVerify**：将 GPU kernel 的领域语义翻译到 Boogie/Z3 的代表；
+- **TensorLean**：面向生产级 NVIDIA GPU kernel 的 PTX 级形式化验证框架，采用张量级规约、happens-before 并发模型、半环不变式推断和浮点容差证明；其“数学与内存布局解耦”的规约设计尤其值得本项目借鉴。参见[仓库](https://github.com/TensorLean/TensorLean)与[官方博客](https://tensorlean.ai)（截至记录时，论文与源码尚未正式发布）；
 - **TileLang / Triton / Ascend C**：首个 kernel 领域扩展的抽象设计参考；
 - **Lean**：交互式定理证明，与本项目的自动 SMT 验证形成互补。

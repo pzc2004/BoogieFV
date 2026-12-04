@@ -22,13 +22,14 @@ from .imp_ast import (And, Assert, Assign, BinOp, BoolLit, Cmp, If, Imp, Not,
                       Num, Or, Program, Skip, Var, While)
 
 KEYWORDS = {"pre", "post", "inv", "while", "if", "else", "skip", "assert",
-            "true", "false"}
+            "true", "false", "procedure", "requires", "ensures", "modifies",
+            "returns", "var", "assume", "havoc", "invariant", "int", "bool"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释
   | (?P<num>\d+)
   | (?P<id>[A-Za-z_][A-Za-z0-9_]*)
-  | (?P<op>&&|\|\||==|!=|<=|>=|[-+*/=<>!();{}])
+  | (?P<op>:=|::|==>|&&|\|\||==|!=|<=|>=|[-+*/=<>!();,:\[\]{}])
 """, re.VERBOSE)
 
 

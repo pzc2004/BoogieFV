@@ -7,9 +7,12 @@ while 必须带不变式 inv，生成两条附加 VC：
 整条 while 语句本身的 wp 结果就是 inv，由外层继续向前传播。
 """
 from dataclasses import dataclass
+from itertools import count
 
-from .imp_ast import (And, Assert, Assign, BExpr, If, Imp, Not, Program, Skip,
-                      While, subst)
+from .imp_ast import (And, Assert, Assign, Assume, BExpr, Havoc, If, Imp, Not,
+                      Program, Skip, Var, VarDecl, While, subst)
+
+_HAVOC_COUNTER = count()
 
 
 @dataclass
@@ -28,12 +31,17 @@ def wp_stmts(stmts: list, post: BExpr, vcs: list) -> BExpr:
 
 
 def wp(stmt, post: BExpr, vcs: list) -> BExpr:
-    if isinstance(stmt, Skip):
+    if isinstance(stmt, (Skip, VarDecl)):
         return post
     if isinstance(stmt, Assign):
         return subst(post, stmt.var, stmt.expr)
+    if isinstance(stmt, Havoc):
+        fresh = Var(f"{stmt.var}__havoc_{next(_HAVOC_COUNTER)}")
+        return subst(post, stmt.var, fresh)
     if isinstance(stmt, Assert):
         return And(stmt.cond, post)
+    if isinstance(stmt, Assume):
+        return Imp(stmt.cond, post)
     if isinstance(stmt, If):
         then_wp = wp_stmts(stmt.then_body, post, vcs)
         else_wp = wp_stmts(stmt.else_body, post, vcs)

@@ -67,5 +67,34 @@ class TestLanguage(unittest.TestCase):
                          "PASS")
 
 
+def verify_boogie(name):
+    return verify_example(f"boogie/{name}")
+
+
+class TestBoogieSyntax(unittest.TestCase):
+
+    def test_scale(self):
+        self.assertEqual(verify_boogie("scale.bpl").status, "PASS")
+
+    def test_double_with_multiple_invariants(self):
+        self.assertEqual(verify_boogie("double.bpl").status, "PASS")
+
+    def test_offbyone(self):
+        report = verify_boogie("offbyone.bpl")
+        self.assertEqual(report.status, "FAIL")
+        ce = [r for r in report.results if r.status == "invalid"][0].counterexample
+        self.assertEqual((ce["n"], ce["i"], ce["y"]), (0, 1, 2))
+
+    def test_assume_and_havoc(self):
+        self.assertEqual(verify_boogie("assume-havoc.bpl").status, "PASS")
+
+    def test_implication(self):
+        src = ("procedure imply(x: int) returns (y: int)\n"
+               "  requires x > 0;\n"
+               "  ensures y > 0 ==> y >= 0;\n"
+               "{ y := x; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()

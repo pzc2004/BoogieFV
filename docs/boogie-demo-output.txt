@@ -1,0 +1,79 @@
+===== scale.bpl =====
+// 最小的 Boogie 过程验证：requires/ensures + 赋值
+procedure scale(x: int) returns (y: int)
+  requires x >= 0;
+  ensures y == 2 * x;
+{
+  y := x + x;
+}
+--- 输出 ---
+[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+
+===== double.bpl =====
+// Boogie 风格循环与多条 invariant
+procedure double(n: int) returns (y: int)
+  requires n >= 0;
+  ensures y == 2 * n;
+  modifies i, y;
+{
+  var i: int;
+  i := 0;
+  y := 0;
+  while (i < n)
+    invariant y == 2 * i;
+    invariant i <= n;
+  {
+    y := y + 2;
+    i := i + 1;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve）循环不变式在循环体执行后保持
+[PASS]    VC3（exit）退出循环后由不变式推出后续后条件
+
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+
+===== offbyone.bpl =====
+// off-by-one：退出循环时 i = n+1，因此 y = 2*(n+1) != 2*n
+procedure offbyone(n: int) returns (y: int)
+  requires n >= 0;
+  ensures y == 2 * n;
+  modifies i, y;
+{
+  var i: int;
+  i := 0;
+  y := 0;
+  while (i <= n)
+    invariant y == 2 * i;
+    invariant i <= n + 1;
+  {
+    y := y + 2;
+    i := i + 1;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve）循环不变式在循环体执行后保持
+[FAIL]    VC3（exit）退出循环后由不变式推出后续后条件
+          反例: i = 1, n = 0, y = 2
+
+结论: FAIL —— 存在反例，程序不满足规约，拒收。
+
+===== assume-havoc.bpl =====
+// assume/havoc 的语义演示：assume 是信任入口，真实项目中必须由人审查
+procedure choose(x: int) returns (y: int)
+  requires x >= 0;
+  ensures y >= 0;
+{
+  y := x + 1;
+  havoc y;
+  assume y >= 0;
+}
+--- 输出 ---
+[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+
