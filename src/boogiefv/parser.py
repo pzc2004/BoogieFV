@@ -39,22 +39,26 @@ class ParseError(Exception):
 
 def tokenize(text: str):
     tokens = []
+    lines = []
     pos = 0
+    line = 1
     while pos < len(text):
         m = TOKEN_RE.match(text, pos)
         if not m:
             raise ParseError(f"位置 {pos} 附近无法识别字符: {text[pos:pos+20]!r}")
         pos = m.end()
-        if m.lastgroup == "ws":
-            continue
-        tokens.append((m.lastgroup, m.group()))
+        if m.lastgroup != "ws":
+            tokens.append((m.lastgroup, m.group()))
+            lines.append(line)
+        line += m.group().count("\n")
     tokens.append(("eof", ""))
-    return tokens
+    lines.append(line)
+    return tokens, lines
 
 
 class Parser:
     def __init__(self, text: str):
-        self.tokens = tokenize(text)
+        self.tokens, self.token_lines = tokenize(text)
         self.pos = 0
 
     def peek(self):
@@ -137,7 +141,10 @@ class Parser:
         while not self.accept("}"):
             if self.peek()[0] == "eof":
                 raise ParseError("语句块缺少 }")
-            stmts.append(self.parse_stmt())
+            line = self.token_lines[self.pos]
+            stmt = self.parse_stmt()
+            stmt.line = line
+            stmts.append(stmt)
         return stmts
 
     # ---- 布尔表达式：|| > && > ! > 比较/括号 ----

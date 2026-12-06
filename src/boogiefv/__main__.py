@@ -1,7 +1,9 @@
-"""命令行入口：python -m boogiefv <文件.imp> [超时毫秒]
+"""命令行入口：python -m boogiefv [--json] <文件.imp> [超时毫秒]
 
 退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误。
+--json 时输出结构化验证报告，否则输出人类可读文本。
 """
+import json
 import sys
 
 from .parser import ParseError
@@ -9,7 +11,9 @@ from .verify import format_report, verify_source
 
 
 def main(argv=None):
-    argv = argv if argv is not None else sys.argv[1:]
+    argv = list(argv if argv is not None else sys.argv[1:])
+    json_mode = "--json" in argv
+    argv = [arg for arg in argv if arg != "--json"]
     if len(argv) < 1:
         print(__doc__)
         return 2
@@ -26,7 +30,10 @@ def main(argv=None):
     except ParseError as e:
         print(f"解析失败: {e}")
         return 2
-    print(format_report(report))
+    if json_mode:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(format_report(report))
     return {"PASS": 0, "FAIL": 1, "UNKNOWN": 2}[report.status]
 
 

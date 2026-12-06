@@ -53,11 +53,12 @@ def vc_script(vc: VC, extra=None) -> str:
 
 class VCResult:
     def __init__(self, vc: VC, status: str, counterexample: dict = None,
-                 reason: str = ""):
+                 reason: str = "", precondition_satisfied=None):
         self.vc = vc
         self.status = status  # "valid" | "invalid" | "unknown"
         self.counterexample = counterexample or {}
         self.reason = reason
+        self.precondition_satisfied = precondition_satisfied
 
     def __repr__(self):
         return f"VCResult({self.vc.kind}, {self.status}, {self.counterexample}, {self.reason})"
@@ -85,11 +86,16 @@ def solve_vc(vc: VC, timeout_ms: int = 10000, refine_with=None) -> VCResult:
         return VCResult(vc, "valid")
     if result == z3.sat:
         counterexample = _extract_model(solver, vc)
+        precondition_satisfied = None
         if refine_with is not None:
             refined = z3.Solver()
             refined.set("timeout", timeout_ms)
             refined.add(z3.parse_smt2_string(vc_script(vc, extra=refine_with)))
             if refined.check() == z3.sat:
                 counterexample = _extract_model(refined, vc)
-        return VCResult(vc, "invalid", counterexample)
+                precondition_satisfied = True
+            else:
+                precondition_satisfied = False
+        return VCResult(vc, "invalid", counterexample,
+                        precondition_satisfied=precondition_satisfied)
     return VCResult(vc, "unknown", reason=solver.reason_unknown())

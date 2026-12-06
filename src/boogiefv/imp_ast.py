@@ -68,34 +68,39 @@ class Stmt:
 
 @dataclass
 class Skip(Stmt):
-    pass
+    line: int = 0
 
 
 @dataclass
 class Assign(Stmt):
     var: str
     expr: Expr
+    line: int = 0
 
 
 @dataclass
 class Assert(Stmt):
     cond: BExpr
+    line: int = 0
 
 
 @dataclass
 class Assume(Stmt):
     cond: BExpr
+    line: int = 0
 
 
 @dataclass
 class Havoc(Stmt):
     var: str
+    line: int = 0
 
 
 @dataclass
 class VarDecl(Stmt):
     name: str
     type_name: str
+    line: int = 0
 
 
 @dataclass
@@ -103,6 +108,7 @@ class If(Stmt):
     cond: BExpr
     then_body: list
     else_body: list
+    line: int = 0
 
 
 @dataclass
@@ -110,6 +116,7 @@ class While(Stmt):
     cond: BExpr
     inv: BExpr
     body: list
+    line: int = 0
 
 
 @dataclass

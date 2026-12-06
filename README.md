@@ -18,7 +18,7 @@ BoogieFV 使用自研的 **Boogie++** 语言描述带规约的通用程序。Boo
 
 人主要审查规约是否正确，而不是逐行审 agent 生成的实现。
 
-## 总体架构
+## 目标架构
 
 ```text
 人的需求
@@ -41,7 +41,7 @@ SMT-LIB → Z3
 结构化反馈给 agent；agent 修实现或内部不变式
 ```
 
-官方 Boogie 只用于语义参考和可选的差分对照，不代替主验证流程。
+上图是目标架构，并非全部已经实现；具体完成范围见下文“当前状态”。官方 Boogie 只用于语义参考和可选的差分对照，不代替主验证流程。
 
 ## Boogie++ 语言
 
@@ -117,7 +117,13 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 - **早期 IMP 原型**：赋值、if、while、pre/post/inv；
 - **Boogie 核心语法**：单个 procedure、requires/ensures/modifies、var、if/else、while/invariant、assert/assume/havoc，以及 `==>` 蕴含。
 
-两条链路共用自研 wp 与 Z3 求解，现有 **15 个单元测试全部通过**。多过程、map/量词、完整 Boogie 兼容层和 kernel 扩展尚未实现，后续按设计文档继续推进。
+两条链路共用自研 wp 与 Z3 求解，并已加入：
+
+- 变量声明、作用域与基础类型检查；
+- JSON 验证报告、源码行号与规约 hash；
+- 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示。
+
+现有 **21 个单元测试全部通过**。多过程、map/量词、完整 Boogie 兼容层和 kernel 扩展尚未实现，后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

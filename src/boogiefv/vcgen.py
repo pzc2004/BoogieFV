@@ -20,6 +20,7 @@ class VC:
     kind: str        # entry / preserve / exit
     description: str
     formula: BExpr
+    line: int = 0
 
 
 def wp_stmts(stmts: list, post: BExpr, vcs: list) -> BExpr:
@@ -49,9 +50,9 @@ def wp(stmt, post: BExpr, vcs: list) -> BExpr:
     if isinstance(stmt, While):
         body_wp = wp_stmts(stmt.body, stmt.inv, vcs)
         vcs.append(VC("preserve", "循环不变式在循环体执行后保持",
-                      Imp(And(stmt.inv, stmt.cond), body_wp)))
+                      Imp(And(stmt.inv, stmt.cond), body_wp), stmt.line))
         vcs.append(VC("exit", "退出循环后由不变式推出后续后条件",
-                      Imp(And(stmt.inv, Not(stmt.cond)), post)))
+                      Imp(And(stmt.inv, Not(stmt.cond)), post), stmt.line))
         return stmt.inv
     raise TypeError(f"未知语句节点: {stmt!r}")
 
@@ -59,6 +60,7 @@ def wp(stmt, post: BExpr, vcs: list) -> BExpr:
 def generate_vcs(program: Program) -> list:
     vcs: list = []
     main_wp = wp_stmts(program.body, program.post, vcs)
+    entry_line = program.body[0].line if program.body else 0
     entry = VC("entry", "前条件推出程序的 wp（含最内层不变式入口）",
-               Imp(program.pre, main_wp))
+               Imp(program.pre, main_wp), entry_line)
     return [entry] + vcs

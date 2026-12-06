@@ -96,5 +96,65 @@ class TestBoogieSyntax(unittest.TestCase):
         self.assertEqual(verify_source(src).status, "PASS")
 
 
+class TestRobustness(unittest.TestCase):
+    def test_undeclared_variable_rejected(self):
+        src = ("procedure f(x: int) returns (y: int)\n"
+               "  requires x >= 0;\n"
+               "  ensures y == z;\n"
+               "{ y := z; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_bool_assignment_rejected(self):
+        src = ("procedure f(x: int) returns (y: int)\n"
+               "  requires x >= 0;\n"
+               "  ensures y == 1;\n"
+               "{ var b: bool; b := 1; y := 1; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_map_type_rejected_instead_of_empty_shell(self):
+        src = ("procedure f(x: int) returns (y: int)\n"
+               "  requires x >= 0;\n"
+               "  ensures y == 1;\n"
+               "{ var a: [int]int; y := 1; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_json_schema_and_source_line(self):
+        report = verify_boogie("offbyone.bpl")
+        data = report.to_dict()
+        self.assertTrue(data["spec_version"].startswith("sha256:"))
+        failed = [r for r in data["results"] if r["status"] == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["vc_kind"], "exit")
+        self.assertGreater(failed[0]["line"], 0)
+        self.assertTrue(failed[0]["precondition_satisfied"])
+        self.assertEqual(failed[0]["counterexample"], {"i": 1, "n": 0, "y": 2})
+
+    def test_counterexample_precondition_label(self):
+        src = ("pre n == 0;\n"
+               "i = 0;\n"
+               "while (i < n) inv i >= 0 {\n"
+               "  i = i - 100;\n"
+               "}\n"
+               "post true;")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "preserve")
+        self.assertFalse(failed[0].precondition_satisfied)
+
+    def test_valid_invariant_for_same_program(self):
+        src = ("pre n == 0;\n"
+               "i = 0;\n"
+               "while (i < n) inv n == 0 {\n"
+               "  i = i - 100;\n"
+               "}\n"
+               "post true;")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()

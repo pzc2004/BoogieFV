@@ -24,6 +24,7 @@ import re
 from .imp_ast import (And, Assert, Assign, Assume, BoolLit, Havoc, If, Imp,
                       Program, Skip, VarDecl, While)
 from .parser import KEYWORDS, ParseError, Parser
+from .semantic import check_boogie_program
 
 
 def _conj(formulas):
@@ -44,11 +45,8 @@ class BoogieParser(Parser):
         return left
 
     def parse_type(self):
-        if self.accept("["):
-            key = self.parse_type()
-            self.expect("]")
-            value = self.parse_type()
-            return f"[{key}]{value}"
+        if self.peek()[1] == "[":
+            raise ParseError("map 类型尚未实现，当前只支持 int/bool")
         kind, value = self.next()
         if value not in ("int", "bool"):
             raise ParseError(f"目前只支持 int/bool 类型，遇到 {value!r}")
@@ -75,15 +73,17 @@ class BoogieParser(Parser):
         if kind != "id":
             raise ParseError("procedure 后缺少过程名")
         self.expect("(")
-        self.parse_typed_vars()
+        params = self.parse_typed_vars()
         self.expect(")")
+        returns = []
         if self.accept("returns"):
             self.expect("(")
-            self.parse_typed_vars()
+            returns = self.parse_typed_vars()
             self.expect(")")
 
         requires = []
         ensures = []
+        modifies = []
         while True:
             if self.accept("requires"):
                 requires.append(self.parse_bexpr())
@@ -96,6 +96,7 @@ class BoogieParser(Parser):
                     kind, name = self.next()
                     if kind != "id":
                         raise ParseError("modifies 后应为变量名列表")
+                    modifies.append(name)
                     if not self.accept(","):
                         break
                 self.expect(";")
@@ -104,7 +105,9 @@ class BoogieParser(Parser):
         body = self.parse_block()
         if self.peek()[0] != "eof":
             raise ParseError("当前只支持单个 procedure，过程体之后还有多余内容")
-        return Program(_conj(requires), body, _conj(ensures))
+        program = Program(_conj(requires), body, _conj(ensures))
+        check_boogie_program(program, dict(params + returns), modifies)
+        return program
 
     def parse_stmt(self):
         kind, val = self.peek()
