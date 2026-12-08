@@ -1,4 +1,4 @@
-"""命令行入口：python -m boogiefv [--json] <文件.imp> [超时毫秒]
+"""命令行入口：python -m boogiefv [--json] <文件.bpl> [超时毫秒]
 
 退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误。
 --json 时输出结构化验证报告，否则输出人类可读文本。

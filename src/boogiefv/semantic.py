@@ -4,7 +4,7 @@
 bool 变量目前只能声明，不能出现在算术或比较表达式里；map 的键和值只支持 int。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
-from .imp_ast import (And, Assert, Assign, Assume, BinOp, BoolLit, Cmp, Havoc,
+from .ast_nodes import (And, Assert, Assign, Assume, BinOp, BoolLit, Cmp, Havoc,
                       If, Imp, Not, Num, Or, Program, Quantifier, Select, Skip,
                       Store, Var, VarDecl, While, split_map_type)
 from .parser import ParseError

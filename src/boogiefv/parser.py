@@ -1,30 +1,15 @@
-"""带规约标注的 IMP 递归下降解析器。
+"""Boogie++ 的词法分析与表达式解析（递归下降）。
 
-程序形式：
-    pre <布尔表达式>;
-    <语句>*
-    post <布尔表达式>;
-
-语句：
-    skip;
-    x = <算术表达式>;
-    assert <布尔表达式>;
-    if (<布尔>) { ... } else { ... }        （else 可省）
-    while (<布尔>) inv <布尔> { ... }       （必须给循环不变式）
-
-算术表达式支持整数常量、变量、+ - *、一元负号与括号；
-布尔表达式支持比较（< <= > >= == !=）、&& || !、true/false 与括号。
-支持 // 行注释。
+这一层只负责把 token 流解析成表达式；过程头、规约子句和语句由
+boogie_parser.BoogieParser 继承本类后补全。
 """
 import re
 
-from .imp_ast import (And, Assert, Assign, BinOp, BoolLit, Cmp, If, Imp, Not,
-                      Num, Or, Program, Skip, Var, While)
+from .ast_nodes import And, BinOp, BoolLit, Cmp, Not, Num, Or, Var
 
-KEYWORDS = {"pre", "post", "inv", "while", "if", "else", "skip", "assert",
-            "true", "false", "procedure", "requires", "ensures", "modifies",
-            "returns", "var", "assume", "havoc", "invariant", "int", "bool",
-            "forall", "exists"}
+KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
+            "procedure", "requires", "ensures", "modifies", "returns", "var",
+            "assume", "havoc", "invariant", "int", "bool", "forall", "exists"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释
@@ -81,61 +66,6 @@ class Parser:
         if val != value:
             raise ParseError(f"期望 {value!r}，实际遇到 {val!r}（第 {self.pos} 个 token）")
 
-    def parse_program(self) -> Program:
-        self.expect("pre")
-        pre = self.parse_bexpr()
-        self.expect(";")
-        body = []
-        while self.peek()[1] != "post":
-            if self.peek()[0] == "eof":
-                raise ParseError("缺少 post 后条件")
-            body.append(self.parse_stmt())
-        self.expect("post")
-        post = self.parse_bexpr()
-        self.expect(";")
-        if self.peek()[0] != "eof":
-            raise ParseError("post 之后还有多余内容")
-        return Program(pre, body, post)
-
-    def parse_stmt(self):
-        kind, val = self.peek()
-        if val == "skip":
-            self.next()
-            self.expect(";")
-            return Skip()
-        if val == "assert":
-            self.next()
-            cond = self.parse_bexpr()
-            self.expect(";")
-            return Assert(cond)
-        if val == "if":
-            self.next()
-            self.expect("(")
-            cond = self.parse_bexpr()
-            self.expect(")")
-            then_body = self.parse_block()
-            else_body = []
-            if self.accept("else"):
-                else_body = self.parse_block()
-            return If(cond, then_body, else_body)
-        if val == "while":
-            self.next()
-            self.expect("(")
-            cond = self.parse_bexpr()
-            self.expect(")")
-            if not self.accept("inv"):
-                raise ParseError("while 语句必须标注循环不变式：while (条件) inv 不变式 { ... }")
-            inv = self.parse_bexpr()
-            body = self.parse_block()
-            return While(cond, inv, body)
-        if kind == "id" and val not in KEYWORDS:
-            name = self.next()[1]
-            self.expect("=")
-            expr = self.parse_aexpr()
-            self.expect(";")
-            return Assign(name, expr)
-        raise ParseError(f"无法识别的语句开头: {val!r}")
-
     def parse_block(self):
         self.expect("{")
         stmts = []
@@ -148,7 +78,7 @@ class Parser:
             stmts.append(stmt)
         return stmts
 
-    # ---- 布尔表达式：|| > && > ! > 比较/括号 ----
+    # ---- 布尔表达式：|| > && > ! > 比较/括号/量词 ----
 
     def parse_bexpr(self):
         return self.parse_or()
@@ -223,7 +153,3 @@ class Parser:
             self.expect(")")
             return inner
         raise ParseError(f"算术表达式中无法识别的 token: {val!r}")
-
-
-def parse(text: str) -> Program:
-    return Parser(text).parse_program()

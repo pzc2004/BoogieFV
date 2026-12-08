@@ -9,7 +9,7 @@
 """
 import z3
 
-from .imp_ast import (And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Quantifier,
+from .ast_nodes import (And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Quantifier,
                       Select, Store, Var, free_vars, split_map_type)
 from .vcgen import VC
 

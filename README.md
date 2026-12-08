@@ -112,12 +112,12 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 
 ## 当前状态
 
-目前已跑通两条验证输入链路：
+目前只保留一条输入链路：**Boogie 核心语法**（早期 IMP 原型已删除）：
 
-- **早期 IMP 原型**：赋值、if、while、pre/post/inv；
-- **Boogie 核心语法**：单个 procedure、requires/ensures、var、if/else、while/invariant、assert/assume/havoc、`==>` 蕴含，以及 map/数组读写和 `forall`/`exists` 量词。
+- 单个 procedure、requires/ensures、var、if/else、while/invariant、assert/assume/havoc、`==>` 蕴含；
+- map/数组读写和 `forall`/`exists` 量词。
 
-两条链路共用自研 wp 与 Z3 求解，并已加入：
+自研 wp 与 Z3 求解之上已加入：
 
 - 变量声明、作用域与类型检查；
 - map/数组读写与量词，替换避免变量捕获；
@@ -132,14 +132,14 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 
 ```bash
 uv sync
-uv run boogiefv examples/abs.imp
+uv run boogiefv examples/boogie/abs.bpl
 uv run boogiefv examples/boogie/double.bpl
 uv run boogiefv examples/boogie/array_fill.bpl   # 循环 + map + 量词不变式
 uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run python -m unittest discover -s tests -v
 ```
 
-原型示例输出存档见 `docs/demo-output.txt` 和 `docs/boogie-demo-output.txt`。
+示例输出存档见 `docs/boogie-demo-output.txt`。
 
 ## 参考与相关工作
 

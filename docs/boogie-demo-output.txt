@@ -1,3 +1,22 @@
+===== abs.bpl =====
+// 绝对值：无循环的最小例子
+procedure abs(x: int) returns (y: int)
+  requires true;
+  ensures y >= 0;
+{
+  if (x >= 0) {
+    y := x;
+  } else {
+    y := 0 - x;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
+
+规约版本: sha256:f3242925c6abf7bb4f29f98bac3e443ab2ef3f658d59af3631987316159a3f5e
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
 ===== scale.bpl =====
 // 最小的 Boogie 过程验证：requires/ensures + 赋值
 procedure scale(x: int) returns (y: int)
@@ -7,16 +26,39 @@ procedure scale(x: int) returns (y: int)
   y := x + x;
 }
 --- 输出 ---
-[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
 
+规约版本: sha256:bb9c1a56e9d92ebc0fe2c694f50e54e2ce43459eb92e282e17ee3fdbf92c5618
 结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
+===== hw14.bpl =====
+// 第14次作业里的循环：符号执行有限展开只能 unknown，
+// 配上不变式 x >= 0，wp + SMT 可以直接证明部分正确性。
+procedure hw14(x: int)
+  requires x >= 0;
+  ensures x == 0;
+{
+  while (x > 0)
+    invariant x >= 0;
+  {
+    x := x - 1;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 7 行）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve，第 7 行）循环不变式在循环体执行后保持
+[PASS]    VC3（exit，第 7 行）退出循环后由不变式推出后续后条件
+
+规约版本: sha256:c41cb617a01260da03bbecfa3a1a196f0fc0802c7484b5639e13eccdb52e377c
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
 
 ===== double.bpl =====
 // Boogie 风格循环与多条 invariant
 procedure double(n: int) returns (y: int)
   requires n >= 0;
   ensures y == 2 * n;
-  modifies i, y;
 {
   var i: int;
   i := 0;
@@ -30,18 +72,93 @@ procedure double(n: int) returns (y: int)
   }
 }
 --- 输出 ---
-[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
-[PASS]    VC2（preserve）循环不变式在循环体执行后保持
-[PASS]    VC3（exit）退出循环后由不变式推出后续后条件
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve，第 9 行）循环不变式在循环体执行后保持
+[PASS]    VC3（exit，第 9 行）退出循环后由不变式推出后续后条件
 
+规约版本: sha256:83a0771a7b0c3da64b50f6565af774244c43cd3dbf31e0960242ced88ecfc6ed
 结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
+===== nonlinear.bpl =====
+// 非线性算术：y = x*x 恒非负（数学整数语义，不考虑机器溢出）。
+// 用于观察 Z3 在非线性整数片段上的表现。
+procedure square(x: int) returns (y: int)
+  requires true;
+  ensures y >= 0;
+{
+  y := x * x;
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 7 行）前条件推出程序的 wp（含最内层不变式入口）
+
+规约版本: sha256:fa191b91c26fbe1d5ffa2163aee9358f13003df9b37d8d5d608f4423a588fb2b
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
+===== array_store.bpl =====
+// map 读写与 frame 性质：改 a[0] 不影响 a[1]
+procedure arrayStore(a: [int]int, n: int)
+  requires n >= 2;
+  requires a[1] == 5;
+  ensures a[0] == 1;
+  ensures a[1] == 5;
+{
+  a[0] := 1;
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 8 行）前条件推出程序的 wp（含最内层不变式入口）
+
+规约版本: sha256:7c37a363322a79e2ab691da2d477e2d5cbf0a649abd634ff5f9ef7e73b31be4c
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
+===== array_fill.bpl =====
+// 循环把 a[0..n) 填成 0；不变式用量词描述已经填好的前缀
+procedure arrayFill(a: [int]int, n: int)
+  requires n >= 0;
+  ensures forall j: int :: 0 <= j && j < n ==> a[j] == 0;
+{
+  var i: int;
+  i := 0;
+  while (i < n)
+    invariant 0 <= i && i <= n;
+    invariant forall j: int :: 0 <= j && j < i ==> a[j] == 0;
+  {
+    a[i] := 0;
+    i := i + 1;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve，第 8 行）循环不变式在循环体执行后保持
+[PASS]    VC3（exit，第 8 行）退出循环后由不变式推出后续后条件
+
+规约版本: sha256:6aee92722354d361238d5d9c00b64c2c8da28137bb56e620a94ccfb951054f99
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
+
+===== quantifier.bpl =====
+// 量词规约：非负数组写入一个非负值后仍然非负
+procedure keepNonneg(a: [int]int, i: int, v: int)
+  requires v >= 0;
+  requires forall j: int :: a[j] >= 0;
+  ensures forall j: int :: a[j] >= 0;
+{
+  a[i] := v;
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 7 行）前条件推出程序的 wp（含最内层不变式入口）
+
+规约版本: sha256:aa770c515916f49441813b88aef50de1d0ab0b69c7b8e4e9e17a43d38361c03d
+结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
 
 ===== offbyone.bpl =====
 // off-by-one：退出循环时 i = n+1，因此 y = 2*(n+1) != 2*n
 procedure offbyone(n: int) returns (y: int)
   requires n >= 0;
   ensures y == 2 * n;
-  modifies i, y;
 {
   var i: int;
   i := 0;
@@ -55,12 +172,42 @@ procedure offbyone(n: int) returns (y: int)
   }
 }
 --- 输出 ---
-[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
-[PASS]    VC2（preserve）循环不变式在循环体执行后保持
-[FAIL]    VC3（exit）退出循环后由不变式推出后续后条件
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC2（preserve，第 9 行）循环不变式在循环体执行后保持
+[FAIL]    VC3（exit，第 9 行）退出循环后由不变式推出后续后条件
           反例: i = 1, n = 0, y = 2
+          反例满足前条件
 
-结论: FAIL —— 存在反例，程序不满足规约，拒收。
+规约版本: sha256:0c4e264ae036106951eac8dbcdde23d099117f2efb921cdd2f29ff8ed198d469
+结论: FAIL —— 存在验证条件未通过；可能是实现错误或循环不变式不足，拒收。
+退出码: 1
+
+===== array_fill_bug.bpl =====
+// 故意写错：填进去的是 1 而不是 0，保持性 VC 不成立
+procedure arrayFillBug(a: [int]int, n: int)
+  requires n >= 0;
+  ensures forall j: int :: 0 <= j && j < n ==> a[j] == 0;
+{
+  var i: int;
+  i := 0;
+  while (i < n)
+    invariant 0 <= i && i <= n;
+    invariant forall j: int :: 0 <= j && j < i ==> a[j] == 0;
+  {
+    a[i] := 1;
+    i := i + 1;
+  }
+}
+--- 输出 ---
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
+[FAIL]    VC2（preserve，第 8 行）循环不变式在循环体执行后保持
+          反例: a = K(Int, 0), i = 0, n = 1
+          反例满足前条件
+[PASS]    VC3（exit，第 8 行）退出循环后由不变式推出后续后条件
+
+规约版本: sha256:f636df249e676fbc373cb5bf88918ab9ca52fb122c0da2273d5023496f2eb696
+结论: FAIL —— 存在验证条件未通过；可能是实现错误或循环不变式不足，拒收。
+退出码: 1
 
 ===== assume-havoc.bpl =====
 // assume/havoc 的语义演示：assume 是信任入口，真实项目中必须由人审查
@@ -73,7 +220,9 @@ procedure choose(x: int) returns (y: int)
   assume y >= 0;
 }
 --- 输出 ---
-[PASS]    VC1（entry）前条件推出程序的 wp（含最内层不变式入口）
+[PASS]    VC1（entry，第 6 行）前条件推出程序的 wp（含最内层不变式入口）
 
+规约版本: sha256:02b678357f45fe11416b24d9acf7990f89c621f0fb15b1d71511c9d23d9c1674
 结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。
+退出码: 0
 

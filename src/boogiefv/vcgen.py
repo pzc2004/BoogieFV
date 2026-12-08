@@ -12,7 +12,7 @@ while 必须带不变式 inv，生成两条附加 VC：
 """
 from dataclasses import dataclass
 
-from .imp_ast import (And, Assert, Assign, Assume, BExpr, Havoc, If, Imp, Not,
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, Havoc, If, Imp, Not,
                       Program, Skip, Var, VarDecl, While, fresh_name,
                       names_bexpr, subst)
 

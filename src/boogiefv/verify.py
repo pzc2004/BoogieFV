@@ -1,8 +1,7 @@
 """验证流程编排：源码 → 解析 → VC 生成 → 逐条求解 → 总体结论。"""
 import hashlib
 
-from .boogie_parser import looks_like_boogie, parse_boogie
-from .parser import parse
+from .boogie_parser import parse_boogie
 from .solver import solve_vc
 from .vcgen import generate_vcs
 
@@ -40,7 +39,7 @@ class Report:
 
 
 def verify_source(text: str, timeout_ms: int = 10000) -> Report:
-    program = parse_boogie(text) if looks_like_boogie(text) else parse(text)
+    program = parse_boogie(text)
     vcs = generate_vcs(program)
     results = [solve_vc(vc, timeout_ms, refine_with=program.pre, decls=program.decls)
                for vc in vcs]
