@@ -5,14 +5,16 @@ while 必须带不变式 inv，生成两条附加 VC：
   - 保持：inv ∧ 循环条件 ⇒ wp(循环体, inv)
   - 退出：inv ∧ ¬循环条件 ⇒ 后条件
 整条 while 语句本身的 wp 结果就是 inv，由外层继续向前传播。
+
+替换是避免变量捕获的：代入量词内部时，若被代入表达式里的自由变量会被量词绑定，
+先给绑定变量改名。havoc 引入的新名字按"当前后继公式里还没出现"确定性地选取，
+不依赖任何全局计数器，因此同一输入总是得到同一条 VC。
 """
 from dataclasses import dataclass
-from itertools import count
 
 from .imp_ast import (And, Assert, Assign, Assume, BExpr, Havoc, If, Imp, Not,
-                      Program, Skip, Var, VarDecl, While, subst)
-
-_HAVOC_COUNTER = count()
+                      Program, Skip, Var, VarDecl, While, fresh_name,
+                      names_bexpr, subst)
 
 
 @dataclass
@@ -37,7 +39,7 @@ def wp(stmt, post: BExpr, vcs: list) -> BExpr:
     if isinstance(stmt, Assign):
         return subst(post, stmt.var, stmt.expr)
     if isinstance(stmt, Havoc):
-        fresh = Var(f"{stmt.var}__havoc_{next(_HAVOC_COUNTER)}")
+        fresh = Var(fresh_name(f"{stmt.var}__havoc", names_bexpr(post)))
         return subst(post, stmt.var, fresh)
     if isinstance(stmt, Assert):
         return And(stmt.cond, post)

@@ -23,7 +23,8 @@ from .imp_ast import (And, Assert, Assign, BinOp, BoolLit, Cmp, If, Imp, Not,
 
 KEYWORDS = {"pre", "post", "inv", "while", "if", "else", "skip", "assert",
             "true", "false", "procedure", "requires", "ensures", "modifies",
-            "returns", "var", "assume", "havoc", "invariant", "int", "bool"}
+            "returns", "var", "assume", "havoc", "invariant", "int", "bool",
+            "forall", "exists"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释

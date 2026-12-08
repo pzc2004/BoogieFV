@@ -2,6 +2,7 @@ import pathlib
 import unittest
 
 from boogiefv import verify_source
+from boogiefv.imp_ast import BinOp, Cmp, Num, Quantifier, Var, subst
 from boogiefv.parser import ParseError
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples"
@@ -113,11 +114,34 @@ class TestRobustness(unittest.TestCase):
         with self.assertRaises(ParseError):
             verify_source(src)
 
-    def test_map_type_rejected_instead_of_empty_shell(self):
+    def test_unsupported_map_types_rejected(self):
+        cases = [
+            "{ var a: [bool]int; }",                 # 键类型只支持 int
+            "{ var b: [int]bool; }",                 # 值类型只支持 int
+            "{ var c: [int]int; c := 1; }",          # 整图赋值类型不匹配
+            "{ var d: [int]int; d[true] := 1; }",    # 下标不是 int（解析阶段就拒绝）
+        ]
+        for body in cases:
+            src = ("procedure f(x: int) returns (y: int)\n"
+                   "  requires x >= 0;\n"
+                   "  ensures y == 1;\n" + body + "\n y := 1; }")
+            with self.subTest(body=body), self.assertRaises(ParseError):
+                verify_source(src)
+
+    def test_modifies_rejected(self):
         src = ("procedure f(x: int) returns (y: int)\n"
                "  requires x >= 0;\n"
                "  ensures y == 1;\n"
-               "{ var a: [int]int; y := 1; }")
+               "  modifies x;\n"
+               "{ y := 1; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_quantifier_shadow_rejected(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures forall n: int :: n >= 0;\n"
+               "{ y := 1; }")
         with self.assertRaises(ParseError):
             verify_source(src)
 
@@ -154,6 +178,61 @@ class TestRobustness(unittest.TestCase):
                "}\n"
                "post true;")
         self.assertEqual(verify_source(src).status, "PASS")
+
+
+class TestMapsAndQuantifiers(unittest.TestCase):
+    def test_select_store_and_frame(self):
+        self.assertEqual(verify_boogie("array_store.bpl").status, "PASS")
+
+    def test_nested_map_update(self):
+        src = ("procedure f(m: [int][int]int)\n"
+               "  ensures m[0][1] == 5;\n"
+               "{ m[0][1] := 5; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_loop_with_quantified_invariant(self):
+        self.assertEqual(verify_boogie("array_fill.bpl").status, "PASS")
+
+    def test_wrong_value_fails_with_counterexample(self):
+        report = verify_boogie("array_fill_bug.bpl")
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "preserve")
+        self.assertTrue(failed[0].precondition_satisfied)
+        self.assertIn("a", failed[0].counterexample)
+        self.assertEqual(failed[0].counterexample["n"], 1)
+
+    def test_quantified_spec_preserved(self):
+        self.assertEqual(verify_boogie("quantifier.bpl").status, "PASS")
+
+    def test_exists_quantifier(self):
+        src = ("procedure f(a: [int]int, n: int)\n"
+               "  requires exists i: int :: 0 <= i && i < n && a[i] == 0;\n"
+               "  ensures exists i: int :: 0 <= i && i < n && a[i] == 0;\n"
+               "{ }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_substitution_avoids_capture(self):
+        # forall y :: y == x 中把 x 换成 y + 1，必须先给绑定的 y 改名
+        post = Quantifier("forall", [("y", "int")], Cmp("==", Var("y"), Var("x")))
+        result = subst(post, "x", BinOp("+", Var("y"), Num(1)))
+        self.assertNotEqual(result.vars[0][0], "y")
+        self.assertEqual(result.body.left.name, result.vars[0][0])
+        self.assertEqual(result.body.right, BinOp("+", Var("y"), Num(1)))
+
+    def test_substitution_skips_bound_variable(self):
+        post = Quantifier("forall", [("x", "int")], Cmp(">=", Var("x"), Num(0)))
+        self.assertIs(subst(post, "x", Num(1)), post)
+
+    def test_havoc_fresh_name_is_deterministic(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y >= 0;\n"
+               "{ havoc y; assume y >= 0; }")
+        first = verify_source(src).to_dict()
+        second = verify_source(src).to_dict()
+        self.assertEqual(first, second)
 
 
 if __name__ == "__main__":

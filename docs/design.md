@@ -27,21 +27,20 @@ Boogie++ 分为核心层与领域扩展层。
 
 ### 2.1 核心层
 
-第一阶段支持：
+已实现：
 
-- 类型：`int`、`bool`；
-- 算术：`+ - *`、一元负号、整数常量；
+- 类型：`int`、`bool`（标量）、`[int]int` 及其嵌套（map，键和值只支持 int）；
+- 算术：`+ - *`、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；
 - 比较：`< <= > >= == !=`；
-- 布尔：`&& || !`、`true`、`false`；
-- 语句：赋值、`if`、`while`、`assert`、`assume`、`havoc`、`skip`；
-- 过程：`procedure`、`requires`、`ensures`、`invariant`。
+- 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；
+- 语句：赋值、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
+- 过程：单个 `procedure`、`requires`、`ensures`、`invariant`；
+- 声明、作用域与类型检查；量词绑定变量不得与已声明变量重名。
 
-第二阶段加入：
+尚未实现：
 
-- map，例如 `[int]int`；
-- 读取 `a[i]` 与更新 `a[i := v]`；
-- `forall`、`exists`；
-- 多过程调用、`modifies` 和模块化契约。
+- 多过程调用、全局变量、`modifies` 和模块化契约（`modifies` 子句目前直接报错，不静默忽略）；
+- bool 变量参与表达式。
 
 目标语法向 Boogie 靠拢。早期 IMP 原型使用 `pre/post/inv`，后续迁移为 `requires/ensures/invariant`。
 
@@ -64,7 +63,8 @@ Boogie++ 分为核心层与领域扩展层。
 - map 更新按函数式语义理解：`a[i := v]` 产生一个新 map；
 - `assert P` 要求证明 P；
 - `assume P` 将 P 作为前提，属于必须人工审查的信任入口；
-- `havoc x` 丢弃 x 的旧值，表示其后可取任意值；
+- `havoc x` 丢弃 x 的旧值，表示其后可取任意值；新变量名在后继公式里按“尚未出现”确定性选取，同一输入总是得到同一条 VC；
+- 替换避免变量捕获：代入量词内部时，若被代入表达式的自由变量会被量词绑定，先给绑定变量改名；
 - 真实硬件与 Boogie++ 模型之间的语义提取属于独立信任边界。
 
 后续可增加位向量模式，用 `bv32`/`bv64` 检查定宽整数溢出。
@@ -208,7 +208,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 21 个单元测试覆盖：
+现有 32 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - off-by-one 和 assert 违反的失败路径；
@@ -216,8 +216,11 @@ agent 不得修改：
 - 算术/布尔括号解析回退；
 - while 缺少不变式时拒绝；
 - skip；
-- 未声明变量、bool 赋值和空壳 map 类型的拒绝；
-- JSON schema、源码行号、规约 hash 和反例前条件标注。
+- 未声明变量、bool 赋值、不支持的 map 类型、`modifies` 子句、量词变量遮蔽的拒绝；
+- JSON schema、源码行号、规约 hash 和反例前条件标注；
+- map 读写与 frame 性质、嵌套 map 更新；
+- 循环 + 量词不变式（数组填充）及其写错值时的反例；
+- `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性。
 
 ### 后续 benchmark
 

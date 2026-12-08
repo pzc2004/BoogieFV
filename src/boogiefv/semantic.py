@@ -1,26 +1,49 @@
-"""Boogie 核心子集的声明、作用域与基础类型检查。"""
+"""Boogie 核心子集的声明、作用域与类型检查。
+
+类型：int、bool（标量）、[int]int 及其嵌套（map）。
+bool 变量目前只能声明，不能出现在算术或比较表达式里；map 的键和值只支持 int。
+检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
+"""
 from .imp_ast import (And, Assert, Assign, Assume, BinOp, BoolLit, Cmp, Havoc,
-                      If, Imp, Not, Num, Or, Program, Skip, Var, VarDecl, While)
+                      If, Imp, Not, Num, Or, Program, Quantifier, Select, Skip,
+                      Store, Var, VarDecl, While, split_map_type)
 from .parser import ParseError
 
 
-def check_boogie_program(program: Program, declarations: dict, modifies: list):
+def check_boogie_program(program: Program, declarations: dict) -> dict:
     declared = dict(declarations)
+    for name, ty in declared.items():
+        _check_type(name, ty)
     for stmt in program.body:
         _collect_declarations(stmt, declared)
     _check_bexpr(program.pre, declared)
     _check_bexpr(program.post, declared)
     for stmt in program.body:
         _check_stmt(stmt, declared)
-    for name in modifies:
-        if name not in declared:
-            raise ParseError(f"modifies 中出现未声明变量: {name}")
+    program.decls = declared
+    return declared
+
+
+def _check_type(name: str, ty: str):
+    parts = split_map_type(ty)
+    if parts is None:
+        if ty not in ("int", "bool"):
+            raise ParseError(f"变量 {name} 的类型不支持: {ty}")
+        return
+    key, value = parts
+    if key != "int":
+        raise ParseError(f"map {name} 的键类型只支持 int，遇到 {key}")
+    if split_map_type(value) is None and value != "int":
+        raise ParseError(f"map {name} 的值类型只支持 int 或嵌套 map，遇到 {value}")
+    if split_map_type(value) is not None:
+        _check_type(name, value)
 
 
 def _collect_declarations(stmt, declared: dict):
     if isinstance(stmt, VarDecl):
         if stmt.name in declared:
             raise ParseError(f"变量重复声明: {stmt.name}")
+        _check_type(stmt.name, stmt.type_name)
         declared[stmt.name] = stmt.type_name
     elif isinstance(stmt, If):
         for child in stmt.then_body + stmt.else_body:
@@ -34,10 +57,15 @@ def _check_stmt(stmt, declared: dict):
     if isinstance(stmt, VarDecl):
         return
     if isinstance(stmt, Assign):
-        _check_var(stmt.var, declared)
-        _check_expr(stmt.expr, declared)
+        if stmt.var not in declared:
+            raise ParseError(f"使用未声明变量: {stmt.var}")
+        target = declared[stmt.var]
+        actual = _type_of(stmt.expr, declared)
+        if actual != target:
+            raise ParseError(f"赋值类型不匹配：{stmt.var} 是 {target}，右侧是 {actual}")
     elif isinstance(stmt, Havoc):
-        _check_var(stmt.var, declared)
+        if stmt.var not in declared:
+            raise ParseError(f"使用未声明变量: {stmt.var}")
     elif isinstance(stmt, (Assert, Assume)):
         _check_bexpr(stmt.cond, declared)
     elif isinstance(stmt, If):
@@ -55,23 +83,39 @@ def _check_stmt(stmt, declared: dict):
         raise ParseError(f"暂不支持的语句节点: {stmt!r}")
 
 
-def _check_var(name: str, declared: dict):
-    if name not in declared:
-        raise ParseError(f"使用未声明变量: {name}")
-    if declared[name] != "int":
-        raise ParseError(f"当前验证器只支持 int 变量，变量 {name} 的类型为 {declared[name]}")
-
-
-def _check_expr(expr, declared: dict):
+def _type_of(expr, declared: dict) -> str:
     if isinstance(expr, Num):
-        return
+        return "int"
     if isinstance(expr, Var):
-        _check_var(expr.name, declared)
-        return
+        if expr.name not in declared:
+            raise ParseError(f"使用未声明变量: {expr.name}")
+        ty = declared[expr.name]
+        if ty == "bool":
+            raise ParseError(f"bool 变量 {expr.name} 不能出现在算术或比较表达式中")
+        return ty
     if isinstance(expr, BinOp):
-        _check_expr(expr.left, declared)
-        _check_expr(expr.right, declared)
-        return
+        for side in (expr.left, expr.right):
+            if _type_of(side, declared) != "int":
+                raise ParseError("算术运算的操作数必须是 int")
+        return "int"
+    if isinstance(expr, Select):
+        ty = _type_of(expr.map, declared)
+        parts = split_map_type(ty)
+        if parts is None:
+            raise ParseError(f"对非 map 类型 {ty} 做下标访问")
+        if _type_of(expr.index, declared) != parts[0]:
+            raise ParseError(f"map 下标类型不匹配：期望 {parts[0]}")
+        return parts[1]
+    if isinstance(expr, Store):
+        ty = _type_of(expr.map, declared)
+        parts = split_map_type(ty)
+        if parts is None:
+            raise ParseError(f"对非 map 类型 {ty} 做下标更新")
+        if _type_of(expr.index, declared) != parts[0]:
+            raise ParseError(f"map 下标类型不匹配：期望 {parts[0]}")
+        if _type_of(expr.value, declared) != parts[1]:
+            raise ParseError(f"map 更新的值类型不匹配：期望 {parts[1]}")
+        return ty
     raise ParseError(f"不支持的表达式节点: {expr!r}")
 
 
@@ -79,8 +123,9 @@ def _check_bexpr(expr, declared: dict):
     if isinstance(expr, BoolLit):
         return
     if isinstance(expr, Cmp):
-        _check_expr(expr.left, declared)
-        _check_expr(expr.right, declared)
+        for side in (expr.left, expr.right):
+            if _type_of(side, declared) != "int":
+                raise ParseError("比较运算的操作数必须是 int")
         return
     if isinstance(expr, (And, Or, Imp)):
         _check_bexpr(expr.left, declared)
@@ -88,5 +133,19 @@ def _check_bexpr(expr, declared: dict):
         return
     if isinstance(expr, Not):
         _check_bexpr(expr.operand, declared)
+        return
+    if isinstance(expr, Quantifier):
+        inner = dict(declared)
+        bound = set()
+        for name, ty in expr.vars:
+            if ty != "int":
+                raise ParseError(f"量词只支持绑定 int 变量，{name} 的类型是 {ty}")
+            if name in declared:
+                raise ParseError(f"量词绑定变量 {name} 与已声明变量重名")
+            if name in bound:
+                raise ParseError(f"量词绑定变量重复: {name}")
+            bound.add(name)
+            inner[name] = ty
+        _check_bexpr(expr.body, inner)
         return
     raise ParseError(f"不支持的布尔表达式节点: {expr!r}")

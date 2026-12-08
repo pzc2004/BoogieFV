@@ -2,7 +2,6 @@
 procedure offbyone(n: int) returns (y: int)
   requires n >= 0;
   ensures y == 2 * n;
-  modifies i, y;
 {
   var i: int;
   i := 0;

@@ -5,10 +5,11 @@
 procedure f(x: int, y: int) returns (r: int)
   requires P;
   ensures Q;
-  modifies x;
 {
   var i: int;
+  var a: [int]int;
   i := 0;
+  a[i] := 1;
   while (i < y)
     invariant I;
   {
@@ -16,13 +17,14 @@ procedure f(x: int, y: int) returns (r: int)
   }
 }
 
-语句支持 :=、var、if/else、while/invariant、assert、assume、havoc、skip。
-modifies 目前只解析并记录语法，不参与验证；多过程和函数调用后续加入。
+表达式支持 map 读取 a[i] 与更新 a[i := v]；布尔表达式支持 forall/exists。
+单过程模型没有全局变量，modifies 子句没有意义，直接报错而不是悄悄忽略。
 """
 import re
 
 from .imp_ast import (And, Assert, Assign, Assume, BoolLit, Havoc, If, Imp,
-                      Program, Skip, VarDecl, While)
+                      Program, Quantifier, Select, Skip, Store, Var, VarDecl,
+                      While)
 from .parser import KEYWORDS, ParseError, Parser
 from .semantic import check_boogie_program
 
@@ -38,19 +40,55 @@ def _conj(formulas):
 
 class BoogieParser(Parser):
     def parse_bexpr(self):
-        """在 IMP 的 ||/&& 之外，增加右结合的 Boogie 蕴含 ==>。"""
+        """在 ||/&& 之外，增加右结合的 Boogie 蕴含 ==>。"""
         left = self.parse_or()
         if self.accept("==>"):
             return Imp(left, self.parse_bexpr())
         return left
 
     def parse_type(self):
-        if self.peek()[1] == "[":
-            raise ParseError("map 类型尚未实现，当前只支持 int/bool")
+        if self.accept("["):
+            key = self.parse_type()
+            self.expect("]")
+            value = self.parse_type()
+            return f"[{key}]{value}"
         kind, value = self.next()
         if value not in ("int", "bool"):
-            raise ParseError(f"目前只支持 int/bool 类型，遇到 {value!r}")
+            raise ParseError(f"目前只支持 int/bool 及其 map 类型，遇到 {value!r}")
         return value
+
+    def parse_factor(self):
+        """在基础因子之后接上 map 的下标：a[i] 读取，a[i := v] 更新。"""
+        expr = super().parse_factor()
+        while self.peek()[1] == "[":
+            self.next()
+            index = self.parse_aexpr()
+            if self.accept(":="):
+                value = self.parse_aexpr()
+                self.expect("]")
+                expr = Store(expr, index, value)
+            else:
+                self.expect("]")
+                expr = Select(expr, index)
+        return expr
+
+    def parse_batom(self):
+        kind, val = self.peek()
+        if val in ("forall", "exists"):
+            self.next()
+            bound = []
+            while True:
+                kind, name = self.next()
+                if kind != "id" or name in KEYWORDS:
+                    raise ParseError(f"量词绑定变量处期望变量名，遇到 {name!r}")
+                self.expect(":")
+                bound.append((name, self.parse_type()))
+                if not self.accept(","):
+                    break
+            self.expect("::")
+            body = self.parse_bexpr()
+            return Quantifier(val, bound, body)
+        return super().parse_batom()
 
     def parse_typed_vars(self):
         if self.peek()[1] == ")":
@@ -83,7 +121,6 @@ class BoogieParser(Parser):
 
         requires = []
         ensures = []
-        modifies = []
         while True:
             if self.accept("requires"):
                 requires.append(self.parse_bexpr())
@@ -91,22 +128,15 @@ class BoogieParser(Parser):
             elif self.accept("ensures"):
                 ensures.append(self.parse_bexpr())
                 self.expect(";")
-            elif self.accept("modifies"):
-                while True:
-                    kind, name = self.next()
-                    if kind != "id":
-                        raise ParseError("modifies 后应为变量名列表")
-                    modifies.append(name)
-                    if not self.accept(","):
-                        break
-                self.expect(";")
+            elif self.peek()[1] == "modifies":
+                raise ParseError("当前单过程模型没有全局变量，modifies 子句没有意义；请删除该子句")
             else:
                 break
         body = self.parse_block()
         if self.peek()[0] != "eof":
             raise ParseError("当前只支持单个 procedure，过程体之后还有多余内容")
         program = Program(_conj(requires), body, _conj(ensures))
-        check_boogie_program(program, dict(params + returns), modifies)
+        check_boogie_program(program, dict(params + returns))
         return program
 
     def parse_stmt(self):
@@ -166,10 +196,23 @@ class BoogieParser(Parser):
             return While(cond, _conj(invariants), body)
         if kind == "id" and val not in KEYWORDS:
             name = self.next()[1]
+            indices = []
+            while self.accept("["):
+                indices.append(self.parse_aexpr())
+                self.expect("]")
             self.expect(":=")
             expr = self.parse_aexpr()
             self.expect(";")
-            return Assign(name, expr)
+            if not indices:
+                return Assign(name, expr)
+            # a[i][j] := v  翻译成整图赋值  a := a[i := a[i][j := v]]
+            value = expr
+            for level in range(len(indices) - 1, -1, -1):
+                base = Var(name)
+                for outer in indices[:level]:
+                    base = Select(base, outer)
+                value = Store(base, indices[level], value)
+            return Assign(name, value)
         raise ParseError(f"无法识别的 Boogie 语句开头: {val!r}")
 
 

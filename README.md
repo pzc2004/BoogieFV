@@ -47,7 +47,7 @@ SMT-LIB → Z3
 
 继承的 Boogie 核心设施包括：
 
-- `procedure`、`requires`、`ensures`、`modifies`；
+- `procedure`、`requires`、`ensures`（`modifies` 在单过程模型下直接报错，不静默忽略）；
 - 赋值、if、while、`invariant`；
 - `assert`、`assume`、`havoc`；
 - map、数组读写和 `forall`/`exists` 量词。
@@ -115,15 +115,16 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 目前已跑通两条验证输入链路：
 
 - **早期 IMP 原型**：赋值、if、while、pre/post/inv；
-- **Boogie 核心语法**：单个 procedure、requires/ensures/modifies、var、if/else、while/invariant、assert/assume/havoc，以及 `==>` 蕴含。
+- **Boogie 核心语法**：单个 procedure、requires/ensures、var、if/else、while/invariant、assert/assume/havoc、`==>` 蕴含，以及 map/数组读写和 `forall`/`exists` 量词。
 
 两条链路共用自研 wp 与 Z3 求解，并已加入：
 
-- 变量声明、作用域与基础类型检查；
+- 变量声明、作用域与类型检查；
+- map/数组读写与量词，替换避免变量捕获；
 - JSON 验证报告、源码行号与规约 hash；
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示。
 
-现有 **21 个单元测试全部通过**。多过程、map/量词、完整 Boogie 兼容层和 kernel 扩展尚未实现，后续按设计文档继续推进。
+现有 **32 个单元测试全部通过**。多过程、完整 Boogie 兼容层和 kernel 扩展尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
@@ -133,6 +134,7 @@ kernel addOne(x: GM<int>, y: GM<int>, n: int)
 uv sync
 uv run boogiefv examples/abs.imp
 uv run boogiefv examples/boogie/double.bpl
+uv run boogiefv examples/boogie/array_fill.bpl   # 循环 + map + 量词不变式
 uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run python -m unittest discover -s tests -v
 ```

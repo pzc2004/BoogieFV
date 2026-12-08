@@ -42,7 +42,8 @@ class Report:
 def verify_source(text: str, timeout_ms: int = 10000) -> Report:
     program = parse_boogie(text) if looks_like_boogie(text) else parse(text)
     vcs = generate_vcs(program)
-    results = [solve_vc(vc, timeout_ms, refine_with=program.pre) for vc in vcs]
+    results = [solve_vc(vc, timeout_ms, refine_with=program.pre, decls=program.decls)
+               for vc in vcs]
     spec_version = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
     return Report(results, spec_version)
 
