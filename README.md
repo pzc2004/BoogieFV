@@ -114,6 +114,12 @@ uv run boogiefv lock --triton examples/triton/vector_add.py
 uv run boogiefv --triton examples/triton/vector_add.py
 ```
 
+agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）、`anthropic`（Anthropic 兼容接口）。两个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
+
+```bash
+uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
+```
+
 ## 验证语义与边界
 
 - 首先支持**部分正确性**：若程序终止，则满足后条件；终止性需要额外的 variant 机制。
@@ -147,7 +153,7 @@ uv run boogiefv --triton examples/triton/vector_add.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件。
 
-现有 **57 个单元测试全部通过**。`examples/triton/` 下 6 个内核里 4 个验证通过，另外 2 个是故意写错的（运算符写错、无掩码越界），被正确拒收。规约锁定已实现（只锁规约的 hash + lock 文件 + 改规约拒收）。多过程、完整 Boogie 兼容层和 agent 修复闭环尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **65 个单元测试全部通过**。`examples/triton/` 下 6 个内核里 4 个验证通过，另外 2 个是故意写错的（运算符写错、无掩码越界），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

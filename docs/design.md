@@ -152,22 +152,32 @@ VC 中的变量是全程量化的，因此反例可能落在不可达状态。�
 
 ## 7. 结构化输出与 agent 接口
 
-验证结果使用 JSON，CLI 文本只是其展示形式。示意：
+验证结果使用 JSON（`--json`），CLI 文本只是其展示形式。实际输出：
 
 ```json
 {
   "status": "FAIL",
   "spec_version": "sha256:...",
-  "failures": [
+  "source_version": "sha256:...",
+  "spec_locked": true,
+  "spec_matches_lock": true,
+  "results": [
     {
-      "vc_kind": "preserve",
-      "source": {"line": 5, "statement": "i = i + 1"},
-      "counterexample": {"n": 0, "i": 1, "y": 2},
-      "message": "循环体执行后不变式不成立"
+      "vc_kind": "exit",
+      "description": "退出循环后由不变式推出后续后条件",
+      "line": 10,
+      "status": "invalid",
+      "counterexample": {"i": 1, "n": 0, "y": 2},
+      "precondition_satisfied": true,
+      "reason": null
     }
   ]
 }
 ```
+
+`spec_version` 只覆盖对外规约，`source_version` 覆盖整个源文件；`precondition_satisfied` 说明反例是否满足前条件（为假时该反例可能是不可达状态）。
+
+修复闭环由 `boogiefv.agent_loop` 实现：规约先由人 `lock`，然后循环"验证 → 把失败项整理成反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动，并把"你改了规约"作为反馈交还；连续两次被退回或轮数用尽就停下交给人。只有全部通过才写回源文件。agent 是可插拔的：`manual`（人改文件后回车）、`scripted`（预设补丁，用于测试和演示）、`anthropic`（Anthropic 兼容接口，需环境变量提供凭据）。
 
 agent 只允许修改：
 

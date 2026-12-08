@@ -410,7 +410,10 @@ def _parse_expr(text: str):
 
 
 def translate_triton(source: str) -> TritonProgram:
-    tree = ast.parse(source)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        raise TritonError(f"内核源码语法错误：第 {e.lineno} 行 {e.msg}")
     kernel = find_kernel(tree)
     spec = parse_spec(ast.get_docstring(kernel))
     params = [a.arg for a in kernel.args.args]
