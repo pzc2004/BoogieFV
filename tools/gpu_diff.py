@@ -1,0 +1,194 @@
+"""GPU 对照测试：在真实 GPU 上运行 examples/triton 里的内核，与纯 Python 参考实现比对。
+
+只在带 GPU 的环境里运行（需要 triton 和 NVIDIA 驱动），验证器本身不依赖它。
+显存用 ctypes 直接调 libcudart 申请，不依赖 torch。
+
+用法：
+    CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
+
+期望：4 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）。
+"""
+import ctypes
+import importlib.util
+import pathlib
+import random
+import sys
+
+import triton
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXAMPLES = ROOT / "examples" / "triton"
+BLOCK = 128
+SIZES = [0, 1, 127, 128, 129, 1000]
+PAD = 256            # 给越界内核预留的额外空间，避免真的写到未分配显存
+SENTINEL = -999999
+
+cudart = ctypes.CDLL("libcudart.so")
+cudart.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+cudart.cudaMalloc.restype = ctypes.c_int
+cudart.cudaMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+cudart.cudaMemcpy.restype = ctypes.c_int
+cudart.cudaFree.argtypes = [ctypes.c_void_p]
+cudart.cudaDeviceSynchronize.restype = ctypes.c_int
+H2D, D2H = 1, 2
+
+
+def check(rc, what):
+    if rc != 0:
+        raise RuntimeError(f"{what} 失败，错误码 {rc}")
+
+
+class DevArray:
+    """只暴露 Triton 需要的两个属性：dtype（决定指针类型）和 data_ptr()。"""
+
+    dtype = "torch.int32"
+
+    def __init__(self, n):
+        self.n = n
+        self.ptr = ctypes.c_void_p()
+        check(cudart.cudaMalloc(ctypes.byref(self.ptr), ctypes.c_size_t(max(n, 1) * 4)),
+              "cudaMalloc")
+
+    def data_ptr(self):
+        return self.ptr.value
+
+    def free(self):
+        cudart.cudaFree(self.ptr)
+
+
+def to_device(values):
+    dev = DevArray(len(values))
+    host = (ctypes.c_int * len(values))(*values)
+    check(cudart.cudaMemcpy(dev.ptr, host, ctypes.c_size_t(len(values) * 4), H2D), "H2D")
+    return dev
+
+
+def from_device(dev):
+    host = (ctypes.c_int * dev.n)()
+    check(cudart.cudaMemcpy(host, dev.ptr, ctypes.c_size_t(dev.n * 4), D2H), "D2H")
+    return list(host)
+
+
+def load_kernel(module_name, kernel_name):
+    path = EXAMPLES / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(f"triton_example_{module_name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, kernel_name)
+
+
+def random_values(n, rng):
+    return [rng.randint(-1000, 1000) for _ in range(n)]
+
+
+def padded(n, rng):
+    """长度 n + PAD 的随机数组，后 PAD 个是哨兵值，用来观察越界写入。"""
+    return random_values(n, rng) + [SENTINEL] * PAD
+
+
+def launch(kernel, args, n):
+    kernel[(triton.cdiv(n, BLOCK),)](*args, n, BLOCK_SIZE=BLOCK)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+
+
+def run_vector_add(kernel, n, rng):
+    x, y = random_values(n, rng), random_values(n, rng)
+    dx, dy = to_device(x), to_device(y)
+    dout = to_device(padded(n, rng))
+    launch(kernel, (dx, dy, dout), n)
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != x[i] + y[i])
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dy.free(); dout.free()
+    return bad
+
+
+def run_scale(kernel, n, rng):
+    x = random_values(n, rng)
+    alpha = rng.randint(-7, 7)
+    dx, dout = to_device(x), to_device(padded(n, rng))
+    launch(kernel, (dx, dout, alpha), n)
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != x[i] * alpha)
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
+def run_relu(kernel, n, rng):
+    x = random_values(n, rng)
+    dx, dout = to_device(x), to_device(padded(n, rng))
+    launch(kernel, (dx, dout), n)
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != max(x[i], 0))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
+def run_inplace_add(kernel, n, rng):
+    x, y = random_values(n, rng), random_values(n, rng)
+    dx, dy = to_device(x), to_device(y)
+    launch(kernel, (dx, dy), n)
+    out = from_device(dx)
+    bad = sum(1 for i in range(n) if out[i] != x[i] + y[i])
+    dx.free(); dy.free()
+    return bad
+
+
+def run_oob(kernel, n, rng):
+    """没有掩码的内核：返回被改写的哨兵元素个数（期望大于 0）。"""
+    x = random_values(n, rng)
+    dx, dout = to_device(x), to_device(padded(n, rng))
+    launch(kernel, (dx, dout), n)
+    out = from_device(dout)
+    touched = sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dout.free()
+    return touched
+
+
+CASES = [
+    ("vector_add", "add_kernel", run_vector_add, "一致"),
+    ("vector_add_bug", "add_kernel", run_vector_add, "不一致"),
+    ("scale", "scale_kernel", run_scale, "一致"),
+    ("relu", "relu_kernel", run_relu, "一致"),
+    ("inplace_add", "inplace_add_kernel", run_inplace_add, "一致"),
+    ("oob", "oob_kernel", run_oob, "越界"),
+]
+
+
+def main():
+    try:
+        target = triton.runtime.driver.active.get_current_target()
+    except Exception as e:  # noqa: BLE001
+        print(f"没有可用的 GPU：{e}")
+        return 2
+    print(f"GPU: {target.backend} {target.arch}，triton {triton.__version__}，BLOCK_SIZE={BLOCK}")
+    rng = random.Random(20261208)
+    failed = 0
+    print(f"{'内核':<18}{'n':>6}{'结果':>8}  期望")
+    for module_name, kernel_name, runner, expect in CASES:
+        kernel = load_kernel(module_name, kernel_name)
+        for n in SIZES:
+            value = runner(kernel, n, rng)
+            if expect == "一致":
+                ok = value == 0
+                shown = f"{value} 处不符"
+            elif expect == "不一致":
+                # n = 0 时没有任何元素可比，错误不会显现
+                ok = (value > 0) if n > 0 else (value == 0)
+                shown = f"{value} 处不符"
+            else:
+                # 只有启动了的程序才会越界：n = 0 时网格为 0；n 是块大小整数倍时没有越界 lane
+                overflows = n > 0 and n % BLOCK != 0
+                ok = (value > 0) if overflows else (value == 0)
+                shown = f"改写 {value} 个哨兵"
+            failed += 0 if ok else 1
+            print(f"{module_name:<18}{n:>6}{shown:>14}  {expect} {'OK' if ok else '不符期望'}")
+    print(f"\n共 {len(CASES) * len(SIZES)} 组，{failed} 组不符期望")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

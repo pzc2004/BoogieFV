@@ -87,6 +87,16 @@ uv run boogiefv --triton examples/triton/vector_add.py
 
 选 Triton 而不是 CUDA 或 PTX 的理由：内核是 Python，解析零成本；语义上 tile 是定长向量，逐 lane 符号化后就是标量程序。代价是验证的是模型而不是编译后的 PTX，Triton 编译器仍是独立信任边界。Ascend/TileLang 风格的 `kernel`/`tile` 语法是后续方向。
 
+## GPU 对照测试
+
+`tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 里的内核，与纯 Python 参考实现比对，用来确认"验证结论与实际执行一致"。显存用 ctypes 调 libcudart 申请，不依赖 torch；脚本只在带 GPU 的环境里运行，验证器本身不依赖它。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
+```
+
+最近一次结果（RTX A6000，sm_86，triton 3.9.0，n ∈ {0, 1, 127, 128, 129, 1000}）见 `docs/gpu-diff-output.txt`：4 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素。
+
 ## 规约锁定与 agent 权限
 
 - **锁定内容**：对外前后条件、函数契约、人工确认的假设和公理；锁定后记录版本或 hash。

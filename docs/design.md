@@ -215,6 +215,16 @@ agent 不得修改：
 - `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性；
 - Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同指针两次写、内核含分支、缺 `tl.arange`、未知函数）报错。
 
+### GPU 对照测试
+
+`tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
+
+最近一次结果（RTX A6000，sm_86，triton 3.9.0，n ∈ {0, 1, 127, 128, 129, 1000}，输出见 `docs/gpu-diff-output.txt`）：
+
+- `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
+- `vector_add_bug`：n ≥ 1 时与参考不符；
+- `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）。
+
 ### 后续 benchmark
 
 - 无循环的正确/错误程序；

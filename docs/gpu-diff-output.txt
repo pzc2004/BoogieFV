@@ -1,0 +1,42 @@
+/data/pzc/venvs/triton-host/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+GPU: cuda 86，triton 3.9.0，BLOCK_SIZE=128
+内核                     n      结果  期望
+vector_add             0         0 处不符  一致 OK
+vector_add             1         0 处不符  一致 OK
+vector_add           127         0 处不符  一致 OK
+vector_add           128         0 处不符  一致 OK
+vector_add           129         0 处不符  一致 OK
+vector_add          1000         0 处不符  一致 OK
+vector_add_bug         0         0 处不符  不一致 OK
+vector_add_bug         1         1 处不符  不一致 OK
+vector_add_bug       127       127 处不符  不一致 OK
+vector_add_bug       128       127 处不符  不一致 OK
+vector_add_bug       129       129 处不符  不一致 OK
+vector_add_bug      1000       999 处不符  不一致 OK
+scale                  0         0 处不符  一致 OK
+scale                  1         0 处不符  一致 OK
+scale                127         0 处不符  一致 OK
+scale                128         0 处不符  一致 OK
+scale                129         0 处不符  一致 OK
+scale               1000         0 处不符  一致 OK
+relu                   0         0 处不符  一致 OK
+relu                   1         0 处不符  一致 OK
+relu                 127         0 处不符  一致 OK
+relu                 128         0 处不符  一致 OK
+relu                 129         0 处不符  一致 OK
+relu                1000         0 处不符  一致 OK
+inplace_add            0         0 处不符  一致 OK
+inplace_add            1         0 处不符  一致 OK
+inplace_add          127         0 处不符  一致 OK
+inplace_add          128         0 处不符  一致 OK
+inplace_add          129         0 处不符  一致 OK
+inplace_add         1000         0 处不符  一致 OK
+oob                    0      改写 0 个哨兵  越界 OK
+oob                    1    改写 127 个哨兵  越界 OK
+oob                  127      改写 1 个哨兵  越界 OK
+oob                  128      改写 0 个哨兵  越界 OK
+oob                  129    改写 127 个哨兵  越界 OK
+oob                 1000     改写 24 个哨兵  越界 OK
+
+共 36 组，0 组不符期望
