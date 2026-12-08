@@ -46,15 +46,17 @@ Boogie++ 分为核心层与领域扩展层。
 
 ### 2.2 领域扩展层
 
-首个 kernel 扩展支持：
+首个领域扩展是 **Triton 子集前端**（`triton_frontend.py`，命令行 `--triton`）。选 Triton 而不是 CUDA 或 PTX，是因为内核本身就是 Python，可以用标准库 `ast` 解析，验证器不依赖 Triton；语义上 tile 是定长向量，逐 lane 符号化后就是一段标量程序。
 
-- `kernel`、`tile`；
-- `GM<T>`、`UB<T>` 等地址空间标记；
-- `GetBlockIdx()`、`GetLaneIdx()`；
-- 分块尺寸、线性索引、尾块；
-- 简化的 copy/compute 模型。
+v1 支持：
 
-扩展不是新的验证逻辑。前端负责将领域构造降级为核心层，核心验证器只处理降级后的程序。
+- 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
+- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`；
+- 表达式：`+ - *`、一元负号、比较、`and/or/not`、`tl.program_id(axis=0)`、`tl.arange(0, BLOCK)`；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 每个指针参数最多写一次；旁条件生成要求内核体没有分支。
+
+扩展不是新的验证逻辑。前端把领域构造降级成核心层的 Boogie++ 过程，核心验证器只处理降级后的程序。Ascend/TileLang 风格的 `kernel`/`tile` 语法仍是后续方向。
 
 ## 3. 语义约定
 
@@ -69,55 +71,45 @@ Boogie++ 分为核心层与领域扩展层。
 
 后续可增加位向量模式，用 `bv32`/`bv64` 检查定宽整数溢出。
 
-## 4. kernel 降级示例
+## 4. Triton 逐 lane 降级
 
-设计输入：
+以 `examples/triton/vector_add.py` 为例，内核体是：
 
-```text
-kernel addOne(x: GM<int>, y: GM<int>, n: int)
-  requires n >= 0;
-  ensures forall b: int, l: int ::
-    validLane(b, l) && index(b, l) < n
-    ==> y[index(b, l)] == x[index(b, l)] + 1;
-{
-  var b: int := GetBlockIdx();
-  var l: int := GetLaneIdx();
-  var i: int := b * 4 + l;
-  if (i < n) {
-    y[i] := x[i] + 1;
-  }
-}
+```python
+pid = tl.program_id(axis=0)
+offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+mask = offsets < n_elements
+x = tl.load(x_ptr + offsets, mask=mask)
+y = tl.load(y_ptr + offsets, mask=mask)
+out = x + y
+tl.store(out_ptr + offsets, out, mask=mask)
 ```
 
-预定义辅助函数：
+前端引入符号 `__pid` 与符号 `__lane`（`0 <= __lane < BLOCK_SIZE`），把每个 tile 值取成"第 `__lane` 个元素"，内核体就降级成标量 Boogie++ 程序（布尔 tile 用 0/1 整数表示）：
 
 ```text
-validLane(b, l) := 0 <= b && 0 <= l && l < 4
-index(b, l)     := b * 4 + l
+var pid: int;      pid := __pid;
+var offsets: int;  offsets := ((pid * 128) + __lane);
+var mask: int;
+if ((offsets < n_elements)) { mask := 1; } else { mask := 0; }
+assert ((mask == 1)) ==> (0 <= (x_ptr + offsets) - x_ptr && (x_ptr + offsets) - x_ptr < n_elements);
+var __t1: int;
+if ((mask == 1)) { __t1 := mem_x_ptr[(x_ptr + offsets)]; } else { __t1 := 0; }
+var x: int;        x := __t1;
+...
+if ((mask == 1)) { mem_out_ptr[(out_ptr + offsets)] := out; }
 ```
 
-降级后，单个 lane 的核心模型为：
+"所有 lane 合起来也对"由自动生成的旁条件保证，每条都是一个独立的 Boogie++ 过程：
 
-```text
-procedure addOne_lane(b: int, l: int, n: int,
-                      x: [int]int, y: [int]int)
-  requires 0 <= b && 0 <= l && l < 4 && n >= 0;
-  ensures b * 4 + l < n
-          ==> y[b * 4 + l] == x[b * 4 + l] + 1;
-{
-  var i: int;
-  i := b * 4 + l;
-  if (i < n) {
-    y := y[i := x[i] + 1];
-  }
-}
-```
+1. **不重叠**：同一次写入里，任意两个不同的 (pid, lane) 得到的地址不同；
+2. **覆盖性**：对声明了大小的输出，每个合法下标 i 都存在 (pid, lane) 写到它，需要 `assumes` 给出 `n_elements <= n_programs * BLOCK_SIZE`；
+3. **读写独立**：同一指针上，其他 lane 的写入地址不等于本 lane 的读取地址；
+4. **frame**：掩码为假的 lane 不改写该地址，作为逐 lane 过程的后条件自动生成。
 
-全称后条件表示整个 kernel 的全局性质。验证器将其拆成单 lane 的局部 VC，再单独检查：
+逐 lane 过程还会自动插入访存越界的 `assert`（前提是用 `size:` 声明了大小）。
 
-1. 所有合法 lane 的索引区间并集覆盖目标范围；
-2. 任意两个不同 lane 的写入索引不重叠；
-3. 尾块中的 `i >= n` 不执行写入。
+不在证明范围内：不同指针参数指向互不重叠的内存（启动假设）；Triton 编译器把内核编译成 PTX 的正确性。
 
 ## 5. wp 与验证条件
 
@@ -208,7 +200,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 32 个单元测试覆盖：
+现有 45 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - off-by-one 和 assert 违反的失败路径；
@@ -220,7 +212,8 @@ agent 不得修改：
 - JSON schema、源码行号、规约 hash 和反例前条件标注；
 - map 读写与 frame 性质、嵌套 map 更新；
 - 循环 + 量词不变式（数组填充）及其写错值时的反例；
-- `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性。
+- `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性；
+- Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同指针两次写、内核含分支、缺 `tl.arange`、未知函数）报错。
 
 ### 后续 benchmark
 

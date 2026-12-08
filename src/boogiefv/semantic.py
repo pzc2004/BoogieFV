@@ -123,10 +123,14 @@ def _check_bexpr(expr, declared: dict):
     if isinstance(expr, BoolLit):
         return
     if isinstance(expr, Cmp):
-        for side in (expr.left, expr.right):
-            if _type_of(side, declared) != "int":
-                raise ParseError("比较运算的操作数必须是 int")
-        return
+        left = _type_of(expr.left, declared)
+        right = _type_of(expr.right, declared)
+        if left == right:
+            if left == "int":
+                return
+            if split_map_type(left) is not None and expr.op in ("==", "!="):
+                return  # map 相等：逐点相等，交给 SMT 的数组外延性
+        raise ParseError("比较运算的操作数必须是 int，或同类型的 map（仅支持 == 和 !=）")
     if isinstance(expr, (And, Or, Imp)):
         _check_bexpr(expr.left, declared)
         _check_bexpr(expr.right, declared)
