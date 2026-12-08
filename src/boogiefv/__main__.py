@@ -1,39 +1,77 @@
-"""命令行入口：python -m boogiefv [--json] [--triton] <文件> [超时毫秒]
+"""命令行入口：python -m boogiefv [lock] [--json] [--triton] <文件> [超时毫秒]
 
-退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误。
+退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误，3 = 规约锁定被破坏。
 --json 时输出结构化验证报告，否则输出人类可读文本。
 --triton 时把输入当作 @triton.jit 内核，先翻译成 Boogie++ 再验证。
+lock 子命令把当前规约的 hash 写入 <文件>.lock.json，供后续验证核对。
 """
 import json
+import pathlib
 import sys
 
+from .boogie_parser import parse_boogie
 from .parser import ParseError
-from .triton_frontend import TritonError, verify_triton
+from .speclock import (SpecLockError, boogie_spec_hash, read_lock,
+                       triton_spec_hash, write_lock)
+from .triton_frontend import TritonError, translate_triton, verify_triton
 from .verify import format_report, verify_source
+
+
+def lock_main(argv):
+    triton_mode = "--triton" in argv
+    argv = [arg for arg in argv if arg != "--triton"]
+    if len(argv) != 1:
+        print("用法: python -m boogiefv lock [--triton] <文件>")
+        return 2
+    path = pathlib.Path(argv[0])
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"读取文件失败: {e}")
+        return 2
+    try:
+        if triton_mode:
+            spec = triton_spec_hash(translate_triton(text).spec)
+        else:
+            spec = boogie_spec_hash(parse_boogie(text))
+    except (ParseError, TritonError) as e:
+        print(f"解析失败: {e}")
+        return 2
+    out = write_lock(path, spec, note="人工确认规约后锁定")
+    print(f"已锁定规约 {spec}")
+    print(f"lock 文件: {out}")
+    return 0
 
 
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv[1:])
+    if argv and argv[0] == "lock":
+        return lock_main(argv[1:])
     json_mode = "--json" in argv
     triton_mode = "--triton" in argv
     argv = [arg for arg in argv if arg not in ("--json", "--triton")]
     if len(argv) < 1:
         print(__doc__)
         return 2
-    path = argv[0]
+    path = pathlib.Path(argv[0])
     timeout_ms = int(argv[1]) if len(argv) > 1 else 10000
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        text = path.read_text(encoding="utf-8")
     except OSError as e:
         print(f"读取文件失败: {e}")
         return 2
+    lock_data = read_lock(path)
+    lock = lock_data["spec_version"] if lock_data else None
     program = None
     try:
         if triton_mode:
-            report, program = verify_triton(text, timeout_ms)
+            report, program = verify_triton(text, timeout_ms, lock=lock)
         else:
-            report = verify_source(text, timeout_ms)
+            report = verify_source(text, timeout_ms, lock=lock)
+    except SpecLockError as e:
+        print(f"规约锁定被破坏: {e}")
+        print("规约只能由人修改；请人工复核后重新 lock。")
+        return 3
     except (ParseError, TritonError) as e:
         print(f"解析失败: {e}")
         return 2

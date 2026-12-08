@@ -107,6 +107,13 @@ CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
 
 循环不变式允许调整，因为它不改变对外正确性要求，且仍须通过入口、保持、退出三类验证条件。
 
+规约锁定的实现：规约 hash 只覆盖对外规约（Boogie++ 的 `requires`/`ensures`、参数签名和 `assume`；Triton 的 docstring 规约行），实现和内部循环不变式不参与，改排版也不算改规约。人工确认后用 `lock` 子命令把 hash 写进 `<文件>.lock.json`，之后每次验证都先核对；不一致就直接拒收（退出码 3），不做验证。
+
+```bash
+uv run boogiefv lock --triton examples/triton/vector_add.py
+uv run boogiefv --triton examples/triton/vector_add.py
+```
+
 ## 验证语义与边界
 
 - 首先支持**部分正确性**：若程序终止，则满足后条件；终止性需要额外的 variant 机制。
@@ -140,7 +147,7 @@ CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件。
 
-现有 **45 个单元测试全部通过**。`examples/triton/` 下 6 个内核里 4 个验证通过，另外 2 个是故意写错的（运算符写错、无掩码越界），被正确拒收。多过程、完整 Boogie 兼容层、规约锁定和 agent 闭环尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **57 个单元测试全部通过**。`examples/triton/` 下 6 个内核里 4 个验证通过，另外 2 个是故意写错的（运算符写错、无掩码越界），被正确拒收。规约锁定已实现（只锁规约的 hash + lock 文件 + 改规约拒收）。多过程、完整 Boogie 兼容层和 agent 修复闭环尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

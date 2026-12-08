@@ -18,10 +18,10 @@ v1 支持的子集：
 - 每个指针参数最多写一次；旁条件生成要求内核体没有分支（逐 lane 过程本身允许 if/else）。
 """
 import ast
-import hashlib
 import re
 from dataclasses import dataclass, field
 
+from .speclock import SpecLockError, source_hash, triton_spec_hash
 from .vcgen import VC
 from .verify import Report, verify_source
 
@@ -43,6 +43,7 @@ class TritonProgram:
     name: str
     procedures: list = field(default_factory=list)   # [(过程名, Boogie++ 源码)]
     notes: list = field(default_factory=list)        # 信任边界与未验证项
+    spec: dict = field(default_factory=dict)         # docstring 里解析出的规约
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers"}
@@ -523,17 +524,24 @@ def translate_triton(source: str) -> TritonProgram:
     for ptr in pointers:
         if ptr not in sizes:
             notes.append(f"指针 {ptr} 没有声明 size:，其访存越界检查被跳过。")
-    return TritonProgram(kernel.name, procedures, notes)
+    return TritonProgram(kernel.name, procedures, notes, spec)
 
 
-def verify_triton(source: str, timeout_ms: int = 10000):
-    """翻译并验证一个 Triton 内核，返回 (合并后的 Report, TritonProgram)。"""
+def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None):
+    """翻译并验证一个 Triton 内核，返回 (合并后的 Report, TritonProgram)。
+
+    lock 给出时先核对规约 hash，不一致直接抛 SpecLockError。
+    """
     program = translate_triton(source)
+    spec_version = triton_spec_hash(program.spec)
+    if lock is not None and lock != spec_version:
+        raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
     results = []
     for name, bpl in program.procedures:
         report = verify_source(bpl, timeout_ms)
         for r in report.results:
             r.vc = VC(r.vc.kind, f"[{name}] {r.vc.description}", r.vc.formula, r.vc.line)
             results.append(r)
-    version = "sha256:" + hashlib.sha256(source.encode("utf-8")).hexdigest()
-    return Report(results, version), program
+    return Report(results, spec_version, source_hash(source),
+                  spec_locked=lock is not None,
+                  spec_matches_lock=True if lock is not None else None), program

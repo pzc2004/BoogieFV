@@ -1,15 +1,18 @@
 """验证流程编排：源码 → 解析 → VC 生成 → 逐条求解 → 总体结论。"""
-import hashlib
-
 from .boogie_parser import parse_boogie
 from .solver import solve_vc
+from .speclock import SpecLockError, boogie_spec_hash, source_hash
 from .vcgen import generate_vcs
 
 
 class Report:
-    def __init__(self, results, spec_version: str):
+    def __init__(self, results, spec_version: str, source_version: str,
+                 spec_locked: bool = False, spec_matches_lock=None):
         self.results = results  # list[VCResult]
-        self.spec_version = spec_version
+        self.spec_version = spec_version      # 只覆盖对外规约
+        self.source_version = source_version  # 整个源文件
+        self.spec_locked = spec_locked
+        self.spec_matches_lock = spec_matches_lock
 
     @property
     def status(self) -> str:
@@ -23,6 +26,9 @@ class Report:
         return {
             "status": self.status,
             "spec_version": self.spec_version,
+            "source_version": self.source_version,
+            "spec_locked": self.spec_locked,
+            "spec_matches_lock": self.spec_matches_lock,
             "results": [
                 {
                     "vc_kind": r.vc.kind,
@@ -38,13 +44,18 @@ class Report:
         }
 
 
-def verify_source(text: str, timeout_ms: int = 10000) -> Report:
+def verify_source(text: str, timeout_ms: int = 10000, lock: str = None) -> Report:
+    """lock 给出时，先核对规约 hash，不一致直接抛 SpecLockError，不做验证。"""
     program = parse_boogie(text)
+    spec_version = boogie_spec_hash(program)
+    if lock is not None and lock != spec_version:
+        raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
     vcs = generate_vcs(program)
     results = [solve_vc(vc, timeout_ms, refine_with=program.pre, decls=program.decls)
                for vc in vcs]
-    spec_version = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return Report(results, spec_version)
+    return Report(results, spec_version, source_hash(text),
+                  spec_locked=lock is not None,
+                  spec_matches_lock=True if lock is not None else None)
 
 
 def format_report(report: Report) -> str:
@@ -67,6 +78,11 @@ def format_report(report: Report) -> str:
             lines.append(f"          原因: {r.reason}")
     lines.append("")
     lines.append(f"规约版本: {report.spec_version}")
+    lines.append(f"源码版本: {report.source_version}")
+    if report.spec_locked:
+        lines.append("规约锁定: 已锁定，与 lock 文件一致")
+    else:
+        lines.append("规约锁定: 未锁定（没有 lock 文件）")
     verdict = {
         "PASS": "结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性）。",
         "FAIL": "结论: FAIL —— 存在验证条件未通过；可能是实现错误或循环不变式不足，拒收。",

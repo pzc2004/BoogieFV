@@ -134,6 +134,7 @@ class BoogieParser(Parser):
         if self.peek()[0] != "eof":
             raise ParseError("当前只支持单个 procedure，过程体之后还有多余内容")
         program = Program(_conj(requires), body, _conj(ensures))
+        program.signature = params + returns
         check_boogie_program(program, dict(params + returns))
         return program
 

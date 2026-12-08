@@ -152,7 +152,8 @@ class Program:
     pre: BExpr
     body: list
     post: BExpr
-    decls: dict = field(default_factory=dict)  # 变量名 -> 类型，由语义检查填充
+    decls: dict = field(default_factory=dict)      # 变量名 -> 类型，由语义检查填充
+    signature: list = field(default_factory=list)   # [(参数名, 类型)]，规约锁定用
 
 
 # ---- 类型字符串工具 ----
