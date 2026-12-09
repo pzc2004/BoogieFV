@@ -148,6 +148,36 @@ uv run boogiefv --triton examples/triton/vector_add.py
 
 选 Triton 而不是 CUDA 或 PTX 的理由：内核是 Python，解析零成本；语义上 tile 是定长向量，逐 lane 符号化后就是标量程序。代价是验证的是模型而不是编译后的 PTX，Triton 编译器仍是独立信任边界。Ascend/TileLang 风格的 `kernel`/`tile` 语法是后续方向。
 
+## 普通 Python 子集前端
+
+`--python` 验证普通的 Python 函数（`uv run boogiefv --python examples/python/sum_to.py`）。输入是带类型标注的顶层 `def`（最后一个是入口），规约写在 docstring 里：
+
+```python
+def sum_to(n: int) -> int:
+    """requires: n >= 0
+    ensures: 2 * result == n * (n - 1)
+    invariant: 0 <= i and i <= n
+    invariant: 2 * s == i * (i - 1)
+    """
+    s = 0
+    i = 0
+    while i < n:
+        s = s + i
+        i = i + 1
+    return s
+```
+
+支持的子集：
+
+- 类型：`int`、`bool`、`list[int]`（参数和返回值要有标注，`-> None` 表示没有返回值）；
+- 语句：赋值、增量赋值、`if` / `elif` / `else`、`while`、`for k in range(...)`（步长是正整数常量）、`return`（只能在函数末尾，或各分支都以 `return` 结尾的 `if` / `else`）、`assert`、`pass`、`a.append(v)`、调用没有返回值的函数；
+- 表达式：整数与布尔字面量、`+ - * // %`（除数是正整数常量）、一元负号、比较、`and` / `or` / `not`、`len(a)`、`a[i]`、函数调用；
+- 规约：`requires:` / `ensures:`（`result` 是返回值，`old(e)` 是入口时的值）、`invariant:`（多个循环时写成 `invariant <循环变量>: …`）、`overflow: int32`；规约里可以用 `all(...)` / `any(...)` 有界量词和 `sum(a, lo, hi)`（`a[lo] + … + a[hi-1]`）。
+
+`list[int]` 的模型是一张整数 map 加一个长度变量 `a__len`：按下标读写，`append` 就是在 `a__len` 处写入再把长度加一，列表参数自动带上 `a__len >= 0`。列表按值传递，没有别名（`b = a`、函数返回列表都不支持）。下标读写带越界断言，失败时定位到那一行；`assert` 不成立和溢出也定位到具体的语句行。被调用的函数要写 `ensures:`，调用按契约验证。
+
+不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 11 个例子，9 个验证通过，2 个故意写错的被拒收。
+
 ## GPU 对照测试
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 里的内核，与纯 Python 参考实现比对，用来确认"验证结论与实际执行一致"。显存用 ctypes 调 libcudart 申请，不依赖 torch；脚本只在带 GPU 的环境里运行，验证器本身不依赖它。
@@ -199,6 +229,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
+- 普通 Python 前端同样只覆盖列出的子集：列表按值传递、没有别名，只验证部分正确性。
 - 验证结论针对 Boogie++ 的形式化模型；模型与真实硬件之间仍需要可信的语义提取。
 
 ## 开发路线
@@ -212,7 +243,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 
 ## 当前状态
 
-目前只保留一条输入链路：**Boogie 核心语法**（早期 IMP 原型已删除）：
+核心层只保留一条输入链路：**Boogie 核心语法**（早期 IMP 原型已删除）：
 
 - 单个 procedure、requires/ensures、var、if/else、while/invariant、assert/assume/havoc、`==>` 蕴含；
 - map/数组读写和 `forall`/`exists` 量词。
@@ -224,8 +255,9 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - JSON 验证报告、源码行号与规约 hash；
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
+- 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递。
 
-现有 **212 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **229 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 11 个函数文件里 9 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
@@ -240,6 +272,7 @@ uv run boogiefv examples/boogie/globals.bpl   # 多过程 + 全局变量 + modif
 uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run boogiefv --triton examples/triton/vector_add.py
 uv run boogiefv --triton examples/triton/transpose.py   # 二维 tile
+uv run boogiefv --python examples/python/sum_to.py
 uv run python -m unittest discover -s tests -v
 ```
 

@@ -16,7 +16,7 @@ BoogieFV 是一个给 coding agent 用的形式化验证门禁：人只确认"�
 3. **规约锁定**：hash 只覆盖对外规约，实现改动不影响；人工确认后写入 lock 文件，之后任何改动规约的尝试都被拒收。
 4. **agent 修复闭环**：验证 → 结构化反馈 → agent 交补丁 → 核对规约 hash → 再验证；只有通过才写回源文件。
 
-评估结果：212 个单元测试全部通过；23 个示例内核文件中 18 个验证通过，5 个故意写错的被拒收且反例正确；131 组 GPU 对照全部符合期望；340 个注入错误的变异体里 332 个被拒收，漏过的 8 个经 GPU 确认是等价变异体；三个闭环演示分别展示了"实现错误一轮修好""规约本身有问题时 agent 无权改、交给人复核"和"逐 lane 没错但 lane 之间互相覆盖"。
+评估结果：229 个单元测试全部通过；23 个示例内核文件中 18 个验证通过，5 个故意写错的被拒收且反例正确；11 个普通 Python 示例中 9 个验证通过，2 个故意写错的被拒收；131 组 GPU 对照全部符合期望；340 个注入错误的变异体里 332 个被拒收，漏过的 8 个经 GPU 确认是等价变异体；三个闭环演示分别展示了"实现错误一轮修好""规约本身有问题时 agent 无权改、交给人复核"和"逐 lane 没错但 lane 之间互相覆盖"。
 
 ## 2. 问题与动机
 
@@ -88,6 +88,12 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 
 失败反馈里的行号是内核源码行号。越界时把反例代入逐 lane 过程具体执行一遍，定位到不成立的那条访存断言；后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。
 
+### 4.6 普通 Python 子集前端
+
+`--python` 验证带类型标注的普通 Python 函数：顶层 `def`（最后一个是入口），规约写在 docstring 里（`requires:` / `ensures:` / `invariant:` / `overflow: int32`）。支持的类型是 `int`、`bool`、`list[int]`；语句是赋值、增量赋值、`if` / `elif` / `else`、`while`、`for k in range(...)`、`return`（只能在末尾）、`assert`、`pass`、`a.append(v)` 和函数调用；表达式是整数与布尔字面量、`+ - * // %`（除数是正整数常量）、比较、`and` / `or` / `not`、`len(a)`、`a[i]`。规约里 `result` 是返回值，`old(e)` 是入口时的值，还可以用 `all` / `any` 有界量词和 `sum(a, lo, hi)`。
+
+`list[int]` 建模成一张整数 map 加一个长度变量 `a__len`：下标读写带越界断言，`append` 在 `a__len` 处写入再把长度加一，列表参数自动带上 `a__len >= 0`。列表按值传递，没有别名。函数调用按契约验证（被调用的函数要写 `ensures:`），不展开实现；不支持递归。失败时把反例代入执行轨迹定位到具体的语句行（下标越界、`assert` 不成立、溢出），循环不变式保持不住或后条件推不出时定位到循环那一行。
+
 ## 5. 实现
 
 | 模块 | 职责 |
@@ -100,6 +106,7 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 | `solver.py` | SMT-LIB 生成、Z3 求解、反例提取与前条件精化 |
 | `speclock.py` | 规约 hash、lock 文件读写 |
 | `triton/` | Triton 子集前端：`context`（规约行与网格）、`expressions` / `builtins` / `statements`（逐 lane 降级）、`side_conditions`（旁条件）、`atomic`（原子加的功能规约）、`replay`（失败定位）、`frontend`（入口） |
+| `pyfront/` | 普通 Python 子集前端：`syntax`（标注、规约行、return 位置）、`translator`（函数体翻译）、`frontend`（入口与失败定位） |
 | `agent_loop.py` | 修复闭环与两种 agent 驱动 |
 | `verify.py` / `__main__.py` | 流程编排、文本与 JSON 报告、命令行 |
 
@@ -119,7 +126,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 
 ### 6.1 单元测试
 
-212 个测试全部通过（GitHub Actions 每次 push 自动运行），覆盖：核心语言与解析、声明/类型检查、map 与量词、多过程调用与 `modifies`、`div` / `mod`、bool 变量、四种宽度的位向量回绕与有符号比较、替换避免捕获、反例前条件标注、结构化的数组反例、JSON 结构、Triton 十五个示例与不支持语法的报错、二维 tile 及其报错、内核体分支、循环与有界量词、内建归约与冗余写入、f32（核心与 Triton 前端）、未解释函数与公理、ite、tl.sum、原子加的功能规约（顺序化）、溢出检查、失败定位到内核源码行、指针重叠与 `disjoint:`、原子操作、多内核启动顺序、规约锁定、闭环的八种轨迹。
+229 个测试全部通过（GitHub Actions 每次 push 自动运行），覆盖：核心语言与解析、声明/类型检查、map 与量词、多过程调用与 `modifies`、`div` / `mod`、bool 变量、四种宽度的位向量回绕与有符号比较、替换避免捕获、反例前条件标注、结构化的数组反例、JSON 结构、Triton 十五个示例与不支持语法的报错、二维 tile 及其报错、内核体分支、循环与有界量词、内建归约与冗余写入、f32（核心与 Triton 前端）、未解释函数与公理、ite、tl.sum、原子加的功能规约（顺序化）、普通 Python 子集（列表、循环、调用、规约锁定）、溢出检查、失败定位到内核源码行、指针重叠与 `disjoint:`、原子操作、多内核启动顺序、规约锁定、闭环的八种轨迹。
 
 ### 6.2 Triton 内核
 
@@ -152,6 +159,22 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 `add2d_bug` 和 `scatter_add` 的逐 lane 过程都是通过的：每个 lane 自己算的地址和值都对。失败的是旁条件——前者相邻程序的列区间重叠、最后一列没人写；后者两个 lane 可能命中同一个下标，于是互相覆盖、有的下标没人写、读到的值可能刚被别的 lane 改掉。
 
 Boogie++ 侧 16 个示例（数组填充、量词规约、off-by-one、非线性算术、int32 回绕、f32、未解释函数与公理、过程调用、全局变量等）耗时 0.9–8.1 ms。
+
+普通 Python 侧 11 个示例（`--python`）：
+
+| 文件 | 结论 | 说明 |
+|---|---|---|
+| `abs_value.py` | PASS | 分支 |
+| `clamp.py` | PASS | 三个函数，调用按契约 |
+| `count_even.py` | PASS | 列表、`append`、`for` |
+| `fib.py` | PASS | `while`，两个变量 |
+| `is_even.py` | PASS | bool 返回值 |
+| `is_sorted.py` | PASS | `for` 加不变式里的有界量词 |
+| `max_list.py` | PASS | 列表、`while`、`all` / `any` |
+| `sum_list.py` | PASS | `for` 加 `sum` 规约 |
+| `sum_to.py` | PASS | `while` 加非线性不变式 |
+| `sum_to_bug.py` | FAIL，保持 VC | 每次多加 1 |
+| `index_oob.py` | FAIL，下标越界，第 6 行 | 读了 `a[len(a)]` |
 
 ### 6.3 GPU 对照
 
@@ -216,7 +239,8 @@ Boogie++ 侧 16 个示例（数组填充、量词规约、off-by-one、非线性
 7. **整数默认是数学整数。** Boogie++ 的 `bv32` 类型按 32 位补码回绕，但 Triton 前端不用它：`overflow: int32` 做的是范围检查，回绕本身不在模型里。f32 则按 IEEE 754 精确建模，但 Z3 在浮点公式上时快时慢：含 f32 的 VC 按合取项拆开、ensures 读其他指针走只读视图、超时后换策略重试，极端情况下仍可能超时（按拒收处理）。
 8. **多内核只查竞争。** 并发阶段里的内核只检查读写缓冲区不相交，不验证跨内核的数据流：后一个内核的前条件是否由前一个内核保证，没有检查。
 9. **Boogie++ 仍是子集。** 不支持递归；bool 变量不能参与算术或与整数比较；`div` / `mod` 的除数限正整数常量；未解释函数不能返回 bool；递归公理要写成“只展开一步”的形式（`function` + `axiom` + 桥接 `assume`），否则求解器可能沿着递归无限实例化而超时。
-10. **闭环的自动评估还没做。** harness 与两种驱动已实现，但"多内核 × 多轮"的统计还没跑；三个演示里的 agent 是本次会话中的 Claude。
+10. **普通 Python 子集。** 列表按值传递，没有别名（`b = a`、函数返回列表都不支持）；`return` 只能在函数末尾；除数限正整数常量；不支持浮点、异常、类、闭包、递归、生成器、推导式。
+11. **闭环的自动评估还没做。** harness 与两种驱动已实现，但"多内核 × 多轮"的统计还没跑；三个演示里的 agent 是本次会话中的 Claude。
 
 ## 8. 相关工作
 
@@ -229,6 +253,7 @@ Boogie++ 侧 16 个示例（数组填充、量词规约、off-by-one、非线性
 
 - Triton：浮点 tile 的内建归约、符号块大小与符号步长下的覆盖性、`tl.dot`、独立于内核语句的原子加贡献规约。
 - 浮点误差界、浮点 tile 的归约、int 与 f32 的转换；无符号位向量。
+- 普通 Python：列表别名与可变对象、提前 `return`、双精度浮点、类与异常。
 - 缩小信任基：让 Z3 出证书并重构成可独立检查的证明。
 - 自动评估：更多真实内核，统计 agent 的修复轮数、有无结构化反例的差异、unknown 比例。
 

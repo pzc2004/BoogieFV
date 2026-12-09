@@ -167,6 +167,17 @@ def _failed_assert(trace, env: dict):
                         break
                     env[var] = current + int(step_text)
                     count += 1
+            elif step[0] == "while":
+                # 普通 while 循环：("while", 条件文本, 步进语句或 None, 循环体轨迹)
+                _, cond_text, incr, body = step
+                count = 0
+                while count < 10000 and _eval_bool(cond_text, env) is True:
+                    found = run(body, env)
+                    if found:
+                        return found
+                    if incr is not None:
+                        run([incr], env)
+                    count += 1
             elif step[0] == "assert" and _eval_bool(step[2], env) is False:
                 return step[1], step[3]
         return None
