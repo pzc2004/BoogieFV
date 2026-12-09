@@ -81,5 +81,11 @@ scatter_add          127                38 处不符  丢更新 OK
 scatter_add          128                41 处不符  丢更新 OK
 scatter_add          129                42 处不符  丢更新 OK
 scatter_add         1000                64 处不符  丢更新 OK
+maxpool1d              0                 0 处不符  一致 OK
+maxpool1d              1                 0 处不符  一致 OK
+maxpool1d            127                 0 处不符  一致 OK
+maxpool1d            128                 0 处不符  一致 OK
+maxpool1d            129                 0 处不符  一致 OK
+maxpool1d           1000                 0 处不符  一致 OK
 
-共 81 组，0 组不符期望
+共 87 组，0 组不符期望

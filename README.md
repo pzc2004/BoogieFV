@@ -119,6 +119,8 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
 
 内核体可以有 `if` 分支：旁条件按分支组合逐条路径生成。
 
+内核体可以有 `for k in range(...)` 循环，循环不变式写在 docstring 的 `invariant:` 行里（多个循环时写成 `invariant <循环变量>: …`）。规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，所以 max / min 这类归约可以写成显式循环加量词不变式。循环之前定义且循环里不改写的变量、以及循环体不改写的前条件，会自动补进不变式。循环体内不能有 `tl.store`，循环里赋值的变量不能用在循环之后的地址或掩码里。`examples/triton/maxpool1d.py` 是一个完整的例子。
+
 docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢出检查：逐 lane 过程为每个算术运算的结果插入范围断言，结果落在 int32 范围内，机器上的回绕值才与这里的数学整数一致。输入数据或启动网格数没有上界时会报溢出，并定位到具体的语句行。
 
 失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。反例里的数组是结构化的值（`{else 0, [3] = 5}`）。
@@ -139,7 +141,7 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 81 组）见 `docs/gpu-diff-output.txt`：8 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新。
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 87 组）见 `docs/gpu-diff-output.txt`：9 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新。
 
 ## 规约锁定与 agent 权限
 
@@ -158,7 +160,7 @@ uv run boogiefv lock --triton examples/triton/vector_add.py
 uv run boogiefv --triton examples/triton/vector_add.py
 ```
 
-agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）。两个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
+agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）。三个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
 
 ```bash
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
@@ -197,7 +199,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **120 个单元测试全部通过**。`examples/triton/` 下 12 个内核里 8 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **130 个单元测试全部通过**。`examples/triton/` 下 13 个内核里 9 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

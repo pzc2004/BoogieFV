@@ -4,14 +4,14 @@
 
 ## 演示 1：实现写错，规约正确
 
-规约 hash：`sha256:7eee4bc7063b7ea59643219368de23840e0767e87393aa613604eeba2b1be5bc`
+规约 hash：`sha256:b844da3e4e92b8942df842b0dc0759c442180b261f0f7fd5d4de2a60a96d9211`
 
 第 0 轮验证失败，反馈：
 
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:7eee4bc7063b7ea59643219368de23840e0767e87393aa613604eeba2b1be5bc",
+  "spec_version": "sha256:b844da3e4e92b8942df842b0dc0759c442180b261f0f7fd5d4de2a60a96d9211",
   "spec_locked": true,
   "failed": [
     {
@@ -56,7 +56,7 @@ agent 的补丁（只改实现）：
 
 ## 演示 2：规约本身有问题，agent 不能改规约
 
-规约 hash：`sha256:c2ad60b73e5b2719f4577bbc59338d0d08f7eb49582d85c3ae66a875f29bf2ab`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收：`[oob_kernel_lane] 访存越界：x_ptr 的下标不在 size 声明的范围内`（第 17 行）。
+规约 hash：`sha256:5c4f7b571058062ce9cb4dd63c1a3ecf8ed8949df675ded52c2cd8c7335e55d8`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收：`[oob_kernel_lane] 访存越界：x_ptr 的下标不在 size 声明的范围内`（第 17 行）。
 
 agent 的补丁：
 
@@ -77,7 +77,7 @@ agent 的补丁：
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:c2ad60b73e5b2719f4577bbc59338d0d08f7eb49582d85c3ae66a875f29bf2ab",
+  "spec_version": "sha256:5c4f7b571058062ce9cb4dd63c1a3ecf8ed8949df675ded52c2cd8c7335e55d8",
   "spec_locked": true,
   "failed": [
     {
@@ -107,18 +107,18 @@ agent 的补丁：
 
 反例里 `n_elements = 0`、`__lane0 = 0`：这个 lane 不该写，所以后条件不成立。正确做法是改规约，而这必须由人来做。
 
-人工把后条件改成 `not mask or read(out_ptr, offsets) == read(x_ptr, offsets)` 并重新 lock（新 hash `sha256:4ac907f53e98f79a5d2c175ad22d5bee92637eeb5d09c23f566a100236e46ec3`）之后：PASS。
+人工把后条件改成 `not mask or read(out_ptr, offsets) == read(x_ptr, offsets)` 并重新 lock（新 hash `sha256:1a2d559ab1ada8984e52b577a0cbe198e0d0bc53a3d818b7c07e9a8f86d9e929`）之后：PASS。
 
 ## 演示 3：逐 lane 没错，但 lane 之间互相覆盖
 
-规约 hash：`sha256:140be0aa76c18a25b5f0b1fdb773f423fef91b2cd1f6eaab42b7537b4beef997`。内核是二维逐元素加法，列方向的偏移漏乘了块长。
+规约 hash：`sha256:b06520608fd7785a8ba0f5e557580a16d87fdb80597d534dc50f082aa0f0f244`。内核是二维逐元素加法，列方向的偏移漏乘了块长。
 
 逐 lane 过程（`add2d_kernel_lane`）是通过的：每个 lane 自己算的地址和值都对。失败的是两条旁条件——不重叠和覆盖性：
 
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:140be0aa76c18a25b5f0b1fdb773f423fef91b2cd1f6eaab42b7537b4beef997",
+  "spec_version": "sha256:b06520608fd7785a8ba0f5e557580a16d87fdb80597d534dc50f082aa0f0f244",
   "spec_locked": true,
   "failed": [
     {

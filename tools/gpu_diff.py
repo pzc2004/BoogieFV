@@ -9,7 +9,7 @@
 注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
 pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
 
-期望：8 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+期望：9 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
 oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）；add2d_bug 漏写最后几列，
 漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上；scatter_add 在两个 lane 命中
 同一个下标时丢更新（同一 warp 内先读后写，结果与顺序参考不符）。
@@ -207,6 +207,19 @@ def run_scatter_add(kernel, n, rng):
     return count_bad(out, expected)
 
 
+def run_maxpool1d(kernel, n, rng):
+    """窗口为 4 的一维最大池化：out[i] = max(x[i .. i+3])。"""
+    x = random_values(n + 3, rng)
+    dx, dout = to_device(x), to_device(padded(n, rng))
+    kernel[(triton.cdiv(n, 4),)](dx, dout, n, BLOCK=4)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != max(x[i:i + 4]))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
 def launch2d(kernel, args, M, N):
     kernel[(triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))](
         *args, M, N, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, STRIDE=STRIDE)
@@ -269,6 +282,7 @@ CASES = [
     ("add2d_bug", "add2d_kernel", run_add2d, "漏写", MATRIX),
     ("gather", "gather_kernel", run_gather, "一致", VECTOR),
     ("scatter_add", "scatter_add_kernel", run_scatter_add, "丢更新", VECTOR),
+    ("maxpool1d", "maxpool1d_kernel", run_maxpool1d, "一致", VECTOR),
 ]
 
 
