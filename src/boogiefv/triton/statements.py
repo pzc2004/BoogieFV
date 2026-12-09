@@ -1,0 +1,293 @@
+"""Translator 的语句部分：赋值、tl.store、循环、分支、自动补全的循环不变式。"""
+
+import ast
+import re
+from .model import Access
+from .model import BIN_OPS
+from .model import TritonError
+from .syntax import _assigned_names
+from .syntax import _broadcast
+from .syntax import _func_name
+from .syntax import _loop_header
+from .syntax import _parse_expr
+
+
+class Statements:
+    """语句的翻译：赋值、写入、循环、分支。
+    """
+
+    def assign(self, name, value):
+        if self.frozen:
+            return
+        self.last_support = None
+        if (isinstance(value, ast.Call) and _func_name(value.func) == "tl.atomic_add") \
+                or any(isinstance(n, ast.Name) and n.id in self.tainted for n in ast.walk(value)):
+            self.tainted.add(name)   # 原子操作的返回值及其派生值不能进规约
+        if self.is_bool(value):
+            self._assign_bool(name, value)
+        else:
+            self._assign_arith(name, value)
+
+    def _assign_bool(self, name, value):
+        """布尔 tile：用 0/1 整数表示，同时记下它的定义式。"""
+        text, shape = self.eval_bool(value)
+        if self.frozen:   # 求值时遇到了第一次读内存：这个变量不算"读内存之前"能算出来的
+            return
+        self.support[name] = self.expr_support(text, value)
+        if self.inline:
+            self.env[name] = (text, "formula", shape)
+            return
+        self.declare(name)
+        self.emit(f"if ({text}) {{ {name} := 1; }} else {{ {name} := 0; }}")
+        self.env[name] = (name, "flag", shape)
+        self.trace.append(("assign", name, text, "flag"))
+        self.defs[name] = (text, "flag")
+        self.inline_env[name] = (self.inline_text(value, True), shape)
+
+    def _assign_arith(self, name, value):
+        """算术值：记下它依赖哪些网格变量（冗余写入的判定要用）。"""
+        text, shape = self.eval_arith(value)
+        if self.frozen:
+            return
+        from_load = isinstance(value, ast.Call) and _func_name(value.func) == "tl.load" \
+            and self.accesses and self.accesses[-1].kind == "load"
+        if from_load:
+            self.loads[name] = (self.accesses[-1].ptr, value.args[0],
+                                self.keyword(value, "mask"), shape)
+            self.support[name] = self.access_support(self.accesses[-1])
+        else:
+            self.loads.pop(name, None)
+            if self.last_support is not None:
+                self.support[name] = set(self.last_support)   # tl.max / tl.min：与被归约的 lane 无关
+            else:
+                self.support[name] = self.expr_support(text, value)
+        ty = "f32" if self.is_float(value) else "int"
+        if self.inline:
+            self.env[name] = (text, ty, shape)
+            return
+        self.declare(name, ty)
+        self.emit(f"{name} := {text};")
+        self.env[name] = (name, ty, shape)
+        self.trace.append(("assign", name, text, ty))
+        self.defs[name] = (text, ty)
+        self.inline_env[name] = (self.inline_text(value), shape)
+
+    def store(self, call):
+        if self.frozen:
+            return
+        if len(call.args) < 2:
+            raise TritonError("tl.store 需要 (指针, 值)")
+        ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
+        value_node = call.args[1]
+        value, value_shape = self.eval_arith(value_node)
+        if self.dtypes.get(ptr) == "f32" and not self.is_float(value_node):
+            value = self.promote(value_node)
+        elif self.dtypes.get(ptr) != "f32" and self.is_float(value_node):
+            raise TritonError(f"不能把浮点值写入 int 指针 {ptr}（用 dtype: {ptr} = f32 声明为浮点指针）")
+        if not index_shape and value_shape:
+            index_shape = value_shape   # 标量地址配 tile 值：地址广播成 tile，每个 lane 写同一个地址
+        _broadcast(value_shape, index_shape)
+        mask, mask_shape = self.eval_mask(self.keyword(call, "mask"), index_shape)
+        if ptr in self.loop_loads:
+            raise TritonError(f"循环体内读取了 {ptr}，循环外又写入 {ptr}，无法生成读写独立旁条件")
+        if isinstance(value_node, ast.Name) and value_node.id in self.support:
+            support = set(self.support[value_node.id])
+        else:
+            support = self.expr_support(value, value_node)
+        acc = Access("store", ptr, index, mask, self.src_line,
+                     tuple(self.path_conds), offset, frozenset(support))
+        support |= self.access_support(acc)
+        acc.support = frozenset(support)
+        self.accesses.append(acc)
+        if self.inline:
+            self.inline_stores += 1
+            return
+        self.bounds_assert(ptr, index, mask)
+        if mask is None:
+            self.emit(f"{self.mem(ptr)}[{index}] := {value};")
+        else:
+            self.emit(f"if ({mask}) {{ {self.mem(ptr)}[{index}] := {value}; }}")
+
+    def block_stmts(self, stmts):
+        saved, saved_trace = self.stmts, self.trace
+        self.stmts, self.trace = [], []
+        for stmt in stmts:
+            self.stmt(stmt)
+        block, block_trace = self.stmts, self.trace
+        self.stmts, self.trace = saved, saved_trace
+        return block, block_trace
+
+    def loop_type(self, name, body) -> str:
+        """循环里赋值的变量类型：循环体里有一次赋的是 f32 就按 f32 声明。"""
+        for stmt in body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and target.id == name and self.is_float(stmt.value):
+                        return "f32"
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) \
+                    and stmt.target.id == name:
+                if self.is_float(stmt.value) or (name in self.env and self.env[name][1] == "f32"):
+                    return "f32"
+        return "int"
+
+    def auto_invariants(self, loop_names: set, writes_mem: bool) -> list:
+        """循环里一直成立、不用人写的事实：循环之前变量的定义式、前条件、布尔 tile 的 0/1 范围。
+
+        loop_names 是循环体里会赋值的变量（含循环变量）；循环体写内存时，涉及内存的前条件
+        （mem == mem__old）不再成立，换成 disjoint: 声明的区间不重叠。
+        """
+        def mentions(text):
+            return bool(loop_names & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)))
+
+        out = []
+        for name, (text, kind) in self.defs.items():
+            if name in loop_names or mentions(text):
+                continue
+            if kind == "flag":
+                out.append(f"((({text})) ==> (({name} == 1))) && ((({name} == 1)) ==> (({text})))")
+            elif kind == "f32":
+                out.append(f"samebits({name}, {text})")   # NaN 与自身 == 不成立，要比逐位相同
+            else:
+                out.append(f"({name} == {text})")
+        out += [text for text in self.preconditions
+                if not mentions(text)
+                and not (writes_mem and re.search(r"\bmemf?(__old)?\b", text))]
+        if writes_mem:
+            out += self.disjoint_facts
+        out += [f"({text} == 0 || {text} == 1)"
+                for text, kind, _ in self.env.values() if kind == "flag"]
+        return out
+
+    def stmt(self, node):
+        """一条语句：按类型分派到下面的 _stmt_* 方法。"""
+        if self.frozen:
+            return
+        self.src_line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) \
+                and isinstance(node.value.value, str):
+            return  # docstring
+        if isinstance(node, ast.Assign):
+            return self._stmt_assign(node)
+        if isinstance(node, ast.AugAssign):
+            return self._stmt_augassign(node)
+        if isinstance(node, ast.For):
+            return self._stmt_for(node)
+        if isinstance(node, ast.If):
+            return self._stmt_if(node)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            return self._stmt_call(node.value)
+        if isinstance(node, ast.Pass):
+            if not self.inline:
+                self.emit("skip;")
+            return
+        raise TritonError(f"不支持的语句 {type(node).__name__}")
+
+    def _stmt_assign(self, node):
+        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            raise TritonError("只支持给单个变量赋值")
+        self.assign(node.targets[0].id, node.value)
+
+    def _stmt_augassign(self, node):
+        if not isinstance(node.target, ast.Name):
+            raise TritonError("只支持对单个变量做增量赋值")
+        op = BIN_OPS.get(type(node.op))
+        if op is None:
+            raise TritonError(f"不支持的增量运算符 {type(node.op).__name__}")
+        self.assign(node.target.id, ast.BinOp(left=node.target, op=node.op, right=node.value))
+
+    def _stmt_for(self, node):
+        """for k in range(...)：翻译成带不变式的 while；内联重放时只走一遍循环体。"""
+        var, lo, hi, step = _loop_header(node)
+        assigned = _assigned_names(node.body)
+        if var in assigned:
+            raise TritonError(f"循环变量 {var} 不能在循环体里赋值")
+        if self.inline:
+            # 旁条件只重放一遍循环体：循环里的读取不参与旁条件（地址随迭代变化），
+            # 循环里的写入要求地址和掩码与迭代无关；循环里赋值的变量之后不能用。
+            self.poisoned |= set(assigned) | {var}
+            self.env[var] = (var, "int", ())   # 循环变量在内联重放里只是一个符号名
+            self.loop_names.append(set(assigned) | {var})
+            for inner_stmt in node.body:
+                self.stmt(inner_stmt)
+            self.loop_names.pop()
+            return
+        hints = [text for name, text in self.invariants
+                 if name == var or (name is None and self.single_loop)]
+        if not hints:
+            raise TritonError(f"循环 {var} 必须提供 invariant: 提示（循环不变式）")
+        for name in assigned + [var]:
+            if name in self.params:
+                raise TritonError(f"不能给参数 {name} 赋值")
+            self.declare(name, self.loop_type(name, node.body))   # 在循环之前声明，出了循环体仍然可见
+        lo_text, hi_text = self.arith(lo), self.arith(hi)
+        for name in assigned + [var]:
+            if re.search(r"\b" + re.escape(name) + r"\b", lo_text + " " + hi_text):
+                raise TritonError(f"range 的边界不能依赖循环里会变的量 {name}")
+        self.emit(f"{var} := {lo_text};")
+        self.env[var] = (var, "int", ())   # 不变式里可以引用循环变量
+        self.spec_mode = True
+        try:
+            inv_texts = [self.boolean(_parse_expr(text)) for text in hints]
+        finally:
+            self.spec_mode = False
+        loop_names = set(assigned) | {var}
+
+        def mentions_loop(text):
+            return bool(loop_names & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)))
+
+        writes_mem = any(isinstance(n, ast.Call) and _func_name(n.func) in ("tl.store", "tl.atomic_add")
+                         for n in ast.walk(ast.Module(body=node.body, type_ignores=[])))
+        inv_texts += self.auto_invariants(loop_names, writes_mem)
+        self.emit(f"while ({var} < {hi_text})")
+        for text in inv_texts:
+            self.emit(f"  invariant {text};")
+        self.emit("{")
+        body_stmts, body_trace = self.block_stmts(node.body)
+        self.stmts += body_stmts
+        self.trace.append(("loop", var, hi_text, str(step), body_trace))
+        self.src_line = node.lineno
+        self.emit(f"  {var} := {var} + {step};")
+        self.emit("}")
+
+    def _stmt_if(self, node):
+        """if：逐 lane 过程里翻译成 if / else；内联重放时按 decisions 走其中一条路径。"""
+        if self.inline:
+            if self.freeze_at_load:
+                # requires 只引用读内存之前定义的变量；分支里定义的变量在另一条路径上不存在
+                if any(isinstance(n, (ast.Assign, ast.AugAssign))
+                       for branch in (node.body, node.orelse)
+                       for n in ast.walk(ast.Module(body=branch, type_ignores=[]))):
+                    raise TritonError("requires 里不能引用定义在 if 分支里的变量")
+                return
+            if not self.decisions:
+                raise TritonError("分支组合超过上限")
+            decision = self.decisions.pop(0)
+            self.check_poison = True
+            try:
+                cond = self.boolean(node.test)
+            finally:
+                self.check_poison = False
+            self.path_conds.append(cond if decision else f"!({cond})")
+            for stmt in (node.body if decision else node.orelse):
+                self.stmt(stmt)
+            return
+        cond = self.boolean(node.test)
+        then_stmts, then_trace = self.block_stmts(node.body)
+        else_stmts, else_trace = self.block_stmts(node.orelse)
+        self.trace.append(("if", cond, then_trace, else_trace))
+        self.src_line = node.lineno
+        self.emit(f"if ({cond}) {{")
+        self.stmts += then_stmts
+        self.emit("} else {")
+        self.stmts += else_stmts
+        self.emit("}")
+
+    def _stmt_call(self, call):
+        fname = _func_name(call.func)
+        if fname == "tl.store":
+            self.store(call)
+            return
+        if fname == "tl.atomic_add":
+            self.eval_call(call)   # 返回值丢弃
+            return
+        raise TritonError(f"不支持的语句调用 {fname}")

@@ -2,7 +2,6 @@
 
 import ast
 from dataclasses import dataclass, field
-
 from .model import OVERFLOW_RANGES, TritonError
 from .syntax import _free_names, _is_constexpr, _parse_expr, _uses_two_d
 from .translator import Translator

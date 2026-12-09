@@ -11,7 +11,6 @@
 
 import ast
 from dataclasses import dataclass
-
 from ..speclock import SpecLockError, source_hash, triton_spec_hash
 from ..vcgen import VC
 from ..verify import Report, verify_source

@@ -1,8 +1,8 @@
 """f32 辅助：Python 浮点常量写成 Boogie++ 字面量；反例重放用的精确单精度算术。"""
 
-from fractions import Fraction
 import math
 import struct
+from fractions import Fraction
 from .model import TritonError
 
 

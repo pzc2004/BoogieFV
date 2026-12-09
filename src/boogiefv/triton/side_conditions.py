@@ -6,7 +6,6 @@
 
 import re
 from dataclasses import dataclass
-
 from .model import TritonError
 from .syntax import _all_lines, _parse_expr, _rename, _substitute, _tile_offset
 
