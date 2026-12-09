@@ -1,8 +1,9 @@
-"""命令行入口：python -m boogiefv [lock] [--json] [--triton] <文件> [超时毫秒]
+"""命令行入口：python -m boogiefv [lock] [--json] [--triton] [--overflow] <文件> [超时毫秒]
 
 退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误，3 = 规约锁定被破坏。
 --json 时输出结构化验证报告，否则输出人类可读文本。
 --triton 时把输入当作 @triton.jit 内核，先翻译成 Boogie++ 再验证。
+--overflow 时对 Triton 内核打开 int32 溢出检查（内核 docstring 里写 overflow: int32 也一样）。
 lock 子命令把当前规约的 hash 写入 <文件>.lock.json，供后续验证核对。
 """
 import json
@@ -49,7 +50,8 @@ def main(argv=None):
         return lock_main(argv[1:])
     json_mode = "--json" in argv
     triton_mode = "--triton" in argv
-    argv = [arg for arg in argv if arg not in ("--json", "--triton")]
+    overflow_mode = "--overflow" in argv
+    argv = [arg for arg in argv if arg not in ("--json", "--triton", "--overflow")]
     if len(argv) < 1:
         print(__doc__)
         return 2
@@ -65,7 +67,7 @@ def main(argv=None):
     program = None
     try:
         if triton_mode:
-            report, program = verify_triton(text, timeout_ms, lock=lock)
+            report, program = verify_triton(text, timeout_ms, lock=lock, overflow=overflow_mode)
         else:
             report = verify_source(text, timeout_ms, lock=lock)
     except SpecLockError as e:

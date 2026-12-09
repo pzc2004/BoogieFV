@@ -15,7 +15,7 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
-  covers / tiles，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+  covers / tiles / overflow，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
@@ -57,10 +57,14 @@ class TritonProgram:
     spec: dict = field(default_factory=dict)         # docstring 里解析出的规约
     lines: dict = field(default_factory=dict)        # 过程名 -> {生成代码行号: 内核源码行号}
     trace: list = field(default_factory=list)        # 逐 lane 过程的执行轨迹，用来在反例上定位失败的断言
+    overflow: str = None                             # 溢出检查用的机器整数宽度（int32 / int64）
     store_line: int = 0                              # 第一条 tl.store 的行号
 
 
-SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles"}
+SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
+             "overflow"}
+OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),
+                   "int64": (-9223372036854775808, 9223372036854775808)}
 BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod"}
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
@@ -104,7 +108,7 @@ def _uses_two_d(kernel) -> bool:
 
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
-            "pointers": None, "covers": {}, "tiles": {}}
+            "pointers": None, "covers": {}, "tiles": {}, "overflow": None}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -127,6 +131,8 @@ def parse_spec(doc: str) -> dict:
             lhs, cond = rest.split(" where ", 1)
             name, expr = lhs.split("=", 1)
             spec["covers"][name.strip()] = (expr.strip(), cond.strip())
+        elif key == "overflow":
+            spec["overflow"] = rest
         elif key == "tiles":
             for item in rest.split(","):
                 if "=" not in item:
@@ -203,7 +209,7 @@ class Translator:
     """
 
     def __init__(self, pointers, consts, sizes, inline=False, two_d=False,
-                 freeze_at_load=False, decisions=None):
+                 freeze_at_load=False, decisions=None, overflow=None):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
@@ -216,6 +222,8 @@ class Translator:
         # decisions：内联重放时依次遇到 if 取哪个分支（True / False），用来逐条路径生成旁条件
         self.decisions = list(decisions or [])
         self.path_conds = []
+        # overflow：(下界, 上界)。打开时每个算术运算的结果都要落在机器整数的范围内。
+        self.overflow = overflow
         self.spec_mode = False
         self.stmts = []       # (Boogie++ 文本, 内核源码行号)
         self.src_line = 0     # 当前正在翻译的内核语句的行号
@@ -293,9 +301,12 @@ class Translator:
             right, right_shape = self.eval_arith(node.right)
             if op in ("div", "mod") and not re.fullmatch(r"[1-9]\d*", right):
                 raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
-            return f"({left} {op} {right})", _broadcast(left_shape, right_shape)
+            result = f"({left} {op} {right})"
+            self.check_range(result)
+            return result, _broadcast(left_shape, right_shape)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             text, shape = self.eval_arith(node.operand)
+            self.check_range(f"(-{text})")
             return f"(-{text})", shape
         if isinstance(node, ast.Subscript):
             return self.eval_subscript(node)
@@ -305,6 +316,15 @@ class Translator:
 
     def arith(self, node) -> str:
         return self.eval_arith(node)[0]
+
+    def check_range(self, text):
+        """溢出检查：算术结果必须落在机器整数的范围内，否则机器上的回绕值与这里的数学整数不同。"""
+        if not self.overflow or self.inline or self.spec_mode:
+            return
+        lo, hi = self.overflow
+        cond = f"({lo} <= {text} && {text} < {hi})"
+        self.trace.append(("assert", "溢出", cond, self.src_line))
+        self.emit(f"assert {cond};")
 
     def eval_subscript(self, node):
         axis = _subscript_axis(node.slice)
@@ -800,7 +820,7 @@ def _parse_expr(text: str):
         raise TritonError(f"规约表达式语法错误：{text!r}（{e.msg}）")
 
 
-def translate_triton(source: str) -> TritonProgram:
+def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     try:
         tree = ast.parse(source)
     except SyntaxError as e:
@@ -849,7 +869,11 @@ def translate_triton(source: str) -> TritonProgram:
             raise TritonError(f"tiles: 里的坐标 {name} 没有出现在任何 covers: 行里")
 
     # 逐 lane 过程
-    body = Translator(pointers, consts, sizes, two_d=two_d)
+    overflow = spec["overflow"] or overflow
+    if overflow is not None and overflow not in OVERFLOW_RANGES:
+        raise TritonError(f"overflow: 只支持 int32 / int64，遇到 {overflow!r}")
+    body = Translator(pointers, consts, sizes, two_d=two_d,
+                      overflow=OVERFLOW_RANGES.get(overflow))
     body.setup(params)
     for stmt in kernel.body:
         body.stmt(stmt)
@@ -1017,20 +1041,25 @@ def translate_triton(source: str) -> TritonProgram:
     if two_d:
         notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
                      "SMT 求解器无法判定。")
+    if overflow:
+        notes.append(f"溢出检查按 {overflow} 范围进行：每个算术运算的结果都必须在范围内，"
+                     f"保证机器上的回绕值与这里的数学整数一致。")
     notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in pointers:
         if ptr not in sizes:
             notes.append(f"指针 {ptr} 没有声明 size:，其访存越界检查被跳过。")
-    return TritonProgram(kernel.name, procedures, notes, spec, line_maps, body.trace,
-                         stores[0].line if stores else 0)
+    return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=body.trace,
+                         store_line=stores[0].line if stores else 0, overflow=overflow)
 
 
-def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None):
+def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
+                  overflow: bool = False):
     """翻译并验证一个 Triton 内核，返回 (合并后的 Report, TritonProgram)。
 
     lock 给出时先核对规约 hash，不一致直接抛 SpecLockError。
+    overflow=True 时强制打开 int32 溢出检查（内核 docstring 里写了 overflow: 也会打开）。
     """
-    program = translate_triton(source)
+    program = translate_triton(source, overflow="int32" if overflow else None)
     spec_version = triton_spec_hash(program.spec)
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
@@ -1046,9 +1075,13 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None):
                 line = program.store_line
                 failed = _failed_assert(program.trace, r.counterexample)
                 if failed:
-                    ptr, src = failed
-                    kind = "assert"
-                    desc = f"[{name}] 访存越界：{ptr} 的下标不在 size 声明的范围内"
+                    label, src = failed
+                    if label == "溢出":
+                        kind = "overflow"
+                        desc = f"[{name}] {program.overflow} 溢出：算术结果可能超出机器整数范围"
+                    else:
+                        kind = "assert"
+                        desc = f"[{name}] 访存越界：{label} 的下标不在 size 声明的范围内"
                     line = src
             r.vc = VC(kind, desc, r.vc.formula, line)
             results.append(r)

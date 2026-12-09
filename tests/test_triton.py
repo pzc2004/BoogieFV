@@ -248,6 +248,46 @@ class TestTritonSourceLines(unittest.TestCase):
         self.assertEqual([r.vc.line for r in failed], [23, 23, 22])
 
 
+class TestTritonOverflow(unittest.TestCase):
+    def test_bounded_kernel_passes(self):
+        report, program = verify_triton(source("vector_add_ovf.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual(program.overflow, "int32")
+
+    def test_unbounded_inputs_overflow(self):
+        text = "".join(line for line in source("vector_add_ovf.py").splitlines(keepends=True)
+                       if not line.startswith("    requires:"))
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "overflow")
+        self.assertIn("int32", failed[0].vc.description)
+        self.assertEqual(failed[0].vc.line, 23)   # 去掉两行 requires 后 out = x + y 的行号
+
+    def test_unbounded_grid_overflows_the_offsets(self):
+        text = source("vector_add_ovf.py").replace("    assumes: n_programs0 <= 16777216\n", "")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "overflow")
+        self.assertEqual(failed[0].vc.line, 20)   # 去掉一行 assumes 后 offsets = pid * BLOCK_SIZE + ... 的行号
+
+    def test_flag_turns_the_check_on(self):
+        report, _ = verify_triton(source("vector_add.py"), overflow=True)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(failed[0].vc.kind, "overflow")
+        report, _ = verify_triton(source("vector_add.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_unknown_width_rejected(self):
+        with self.assertRaises(TritonError):
+            verify_triton(source("vector_add.py").replace(
+                "    const: BLOCK_SIZE = 128\n", "    const: BLOCK_SIZE = 128\n    overflow: int16\n"))
+
+
 class TestTritonBranches(unittest.TestCase):
     DOC = ("    const: BLOCK = 8\n"
            "    size: x_ptr = n\n"
