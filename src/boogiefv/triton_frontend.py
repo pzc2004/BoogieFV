@@ -16,12 +16,14 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 支持的子集：
 - 参数：指针（默认按 _ptr 后缀识别，或用 pointers: 列出）、int 标量、
   tl.constexpr 常量（必须用 const: 给出具体值，覆盖性证明需要）。
-- 语句：赋值、if/else、tl.load、tl.store、tl.where、pass、
+- 语句：赋值、if/else、tl.load、tl.store、tl.atomic_add、tl.where、pass、
   for k in range(...)（必须给出 invariant: 提示；循环体里不能有 tl.store）。
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标、
   tl.full、tl.maximum / tl.minimum；规约里可以用 all(条件 for j in range(a, b)) 和
   any(...) 写有界量词。
+- tl.atomic_add 只验证内存安全：越界，以及它与非原子读写之间没有冲突。两个原子操作之间
+  允许冲突。原子写入的指针的最终内容、原子操作的返回值都取决于调度顺序，不能出现在规约里。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
   covers / tiles / overflow / invariant / disjoint，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
@@ -313,6 +315,7 @@ class Translator:
         self.params = set()
         self.poisoned = set()      # 内联重放时跳过的循环里赋值的变量：之后不能用在地址或掩码里
         self.inline_stores = 0     # 内联重放里已经遇到几次写入
+        self.tainted = set()       # 原子操作的返回值：取决于调度顺序，不能进规约
         self.loop_loads = set()    # 被跳过的循环体里读取过的指针
         self.loop_depth = 0
         self.spec_mode = False
@@ -665,6 +668,36 @@ class Translator:
             self.trace.append(("if", cond, [("assign", tmp, left, "int")],
                                [("assign", tmp, right, "int")]))
             return tmp, shape
+        if fname == "tl.atomic_add":
+            if len(node.args) < 2:
+                raise TritonError("tl.atomic_add 需要 (指针, 值)")
+            ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+            value, value_shape = self.eval_arith(node.args[1])
+            shape = _broadcast(value_shape, index_shape)
+            mask_node = self.keyword(node, "mask")
+            mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
+                                else (None, ()))
+            if mask is not None:
+                _broadcast(mask_shape, index_shape)
+            self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
+                                        tuple(self.path_conds), offset))
+            if self.inline:
+                self.inline_stores += 1
+                return "0", shape
+            self.bounds_assert(ptr, index, mask)
+            tmp = self.fresh()
+            self.emit(f"var {tmp}: int;")
+            read, write = f"mem[{index}]", f"mem[{index}] := {tmp} + {value};"
+            if mask is None:
+                self.emit(f"{tmp} := {read};")
+                self.emit(write)
+                self.trace.append(("assign", tmp, read, "int"))
+            else:
+                self.emit(f"if ({mask}) {{ {tmp} := {read}; {write} }} else {{ {tmp} := 0; }}")
+                self.trace.append(("if", mask, [("assign", tmp, read, "int")],
+                                   [("assign", tmp, "0", "int")]))
+            self.tainted.add(tmp)
+            return tmp, shape
         if fname == "tl.full":
             if len(node.args) != 3:
                 raise TritonError("tl.full 需要 (形状, 值, dtype)")
@@ -698,6 +731,9 @@ class Translator:
     def assign(self, name, value):
         if self.frozen:
             return
+        if (isinstance(value, ast.Call) and _func_name(value.func) == "tl.atomic_add") \
+                or any(isinstance(n, ast.Name) and n.id in self.tainted for n in ast.walk(value)):
+            self.tainted.add(name)   # 原子操作的返回值及其派生值不能进规约
         if self.is_bool(value):
             text, shape = self.eval_bool(value)
             if self.frozen:   # 求值时遇到了第一次读内存：这个变量不算"读内存之前"能算出来的
@@ -886,6 +922,9 @@ class Translator:
             fname = _func_name(node.value.func)
             if fname == "tl.store":
                 self.store(node.value)
+                return
+            if fname == "tl.atomic_add":
+                self.eval_call(node.value)   # 返回值丢弃
                 return
             raise TritonError(f"不支持的语句调用 {fname}")
         if isinstance(node, ast.Pass):
@@ -1167,7 +1206,16 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     body.setup(params)
     for stmt in kernel.body:
         body.stmt(stmt)
-    stores = [a for a in body.accesses if a.kind == "store"]
+    stores = [a for a in body.accesses if a.kind in ("store", "atomic")]
+    atomic_ptrs = {a.ptr for a in body.accesses if a.kind == "atomic"}
+    for text in spec["ensures"]:
+        for node in ast.walk(_parse_expr(text)):
+            if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read") \
+                    and isinstance(node.args[0], ast.Name) and node.args[0].id in atomic_ptrs:
+                raise TritonError(f"指针 {node.args[0].id} 被 tl.atomic_add 写入，最终内容取决于"
+                                  f"调度顺序，不能出现在 ensures 里")
+            if isinstance(node, ast.Name) and node.id in body.tainted:
+                raise TritonError("tl.atomic_add 的返回值取决于调度顺序，不能出现在 ensures 里")
     body.spec_mode = True
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
@@ -1200,7 +1248,7 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             path.stmt(stmt)
         path_stores = [a for a in path.accesses if a.kind == "store"]
         if len({a.ptr for a in path_stores}) != len(path_stores):
-            raise TritonError("要求每条路径上每个指针参数最多写一次")
+            raise TritonError("要求每条路径上每个指针参数最多写一次（tl.atomic_add 不受限）")
         inl_paths.append(path)
     inl = inl_paths[0]
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
@@ -1218,8 +1266,9 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     copies = [f"{v}_1: int" for v in grid_names] + [f"{v}_2: int" for v in grid_names]
     differ = " || ".join(f"{v}_1 != {v}_2" for v in grid_names)
     exists = ", ".join(f"{v}: int" for v in grid_names)
-    inl_stores = [a for path in inl_paths for a in path.accesses if a.kind == "store"]
-    inl_loads = [a for path in inl_paths for a in path.accesses if a.kind == "load"]
+    # 原子操作既是写也是读：放进两个列表，冲突检查时两个都是原子就跳过
+    inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
+    inl_loads = [a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")]
 
     def lane_facts(suffix):
         """内核的前条件是对每个 (pid, lane) 说的：落在范围内就成立。"""
@@ -1237,6 +1286,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     # 不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)
     for k, a in enumerate(inl_stores, 1):
         for k2, b in enumerate(inl_stores, 1):
+            if a.kind == "atomic" and b.kind == "atomic":
+                continue   # 原子操作之间允许命中同一个地址
             name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
             lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
@@ -1266,6 +1317,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             size = sizes.get(ptr)
             if size is None:
                 continue
+            if all(a.kind == "atomic" for _, a in group):
+                continue   # 散射：不是每个地址都保证被写到
             if two_d:
                 raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {ptr} 的输出地址空间")
             addr, cond, free = "i", f"0 <= i && i < {size}", ["i"]
@@ -1329,6 +1382,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     # 读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取
     for li, l in enumerate(inl_loads, 1):
         for k, a in enumerate(inl_stores, 1):
+            if l.kind == "atomic" and a.kind == "atomic":
+                continue
             name = f"{kernel.name}_indep_{li}_{k}"
             lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
@@ -1352,6 +1407,9 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     if two_d:
         notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
                      "SMT 求解器无法判定。")
+    if any(a.kind == "atomic" for a in inl_stores):
+        notes.append("tl.atomic_add 只验证内存安全：越界，以及与非原子读写之间没有冲突；"
+                     "原子写入的指针的最终内容与原子操作的返回值不在验证范围内。")
     if overflow:
         notes.append(f"溢出检查按 {overflow} 范围进行：每个算术运算的结果都必须在范围内，"
                      f"保证机器上的回绕值与这里的数学整数一致。")

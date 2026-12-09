@@ -52,13 +52,14 @@ Boogie++ 分为核心层与领域扩展层。
 支持：
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
-- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示，循环体内不能有 `tl.store`）；
+- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示，循环体内不能有 `tl.store`）；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词；
 - 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些；
-- 循环里赋值的变量不能用在循环之后的地址或掩码里；循环体内读、循环外写同一个指针会被拒绝。
+- 循环里赋值的变量不能用在循环之后的地址或掩码里；循环体内读、循环外写同一个指针会被拒绝；
+- `tl.atomic_add` 只验证内存安全：越界、与非原子读写之间没有冲突；原子写入的指针的最终内容与原子操作的返回值不能出现在 `ensures` 里。
 
 扩展不是新的验证逻辑。前端把领域构造降级成核心层的 Boogie++ 过程，核心验证器只处理降级后的程序。Ascend/TileLang 风格的 `kernel`/`tile` 语法仍是后续方向。
 
@@ -259,7 +260,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 140 个单元测试覆盖：
+现有 145 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -285,18 +286,18 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 87 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 93 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
 - `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）；
 - `add2d`、`transpose`：全部一致；
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
-- `gather`、`vector_add_ovf`、`maxpool1d`：全部一致；
+- `gather`、`vector_add_ovf`、`maxpool1d`、`atomic_scatter_add`：全部一致；
 
 ### 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，157 个拒收、34 个前端拒绝、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，157 个拒收、34 个前端拒绝、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark

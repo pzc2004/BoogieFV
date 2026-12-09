@@ -87,5 +87,11 @@ maxpool1d            127                 0 处不符  一致 OK
 maxpool1d            128                 0 处不符  一致 OK
 maxpool1d            129                 0 处不符  一致 OK
 maxpool1d           1000                 0 处不符  一致 OK
+atomic_scatter_add     0                 0 处不符  一致 OK
+atomic_scatter_add     1                 0 处不符  一致 OK
+atomic_scatter_add   127                 0 处不符  一致 OK
+atomic_scatter_add   128                 0 处不符  一致 OK
+atomic_scatter_add   129                 0 处不符  一致 OK
+atomic_scatter_add  1000                 0 处不符  一致 OK
 
-共 87 组，0 组不符期望
+共 93 组，0 组不符期望

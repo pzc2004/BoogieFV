@@ -27,6 +27,8 @@ from boogiefv.parser import ParseError                      # noqa: E402
 from boogiefv.triton_frontend import TritonError, find_kernel, verify_triton  # noqa: E402
 
 EXAMPLES = ROOT / "examples" / "triton"
+# 只列功能规约被验证的内核。atomic_scatter_add 只验证内存安全（没有后条件），
+# 改掉下标算法不会被告警，所以不在功能检出率的统计里。
 KERNELS = ["vector_add", "vector_add_ovf", "scale", "relu", "inplace_add",
            "add2d", "transpose", "gather", "maxpool1d"]
 MAX_PER_KERNEL = 200

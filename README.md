@@ -88,6 +88,8 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 所有指针共用一张内存图，地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
 
+`tl.atomic_add` 只验证内存安全：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子写入的指针的最终内容是所有命中该地址的 lane 之和，原子操作的返回值取决于调度顺序，这两者都不能出现在 `ensures` 里。
+
 二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
 
 ```python
@@ -145,11 +147,11 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 87 组）见 `docs/gpu-diff-output.txt`：9 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新。
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 93 组）见 `docs/gpu-diff-output.txt`：10 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
 
 ## 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（9 个内核，193 个变异体）见 `docs/mutation-output.txt`：157 个被验证器给出反例拒收，34 个被前端拒绝，2 个漏过。漏过的两个是等价变异体，在 GPU 上与参考实现比对 0 处不符。
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（9 个内核，193 个变异体）见 `docs/mutation-output.txt`：157 个被验证器给出反例拒收，34 个被前端拒绝，2 个漏过。漏过的两个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 只验证内存安全、没有后条件，改掉下标算法不会被告警，所以不在这项统计里。
 
 ```bash
 uv run python tools/mutate.py            # 只跑验证器
@@ -212,7 +214,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **140 个单元测试全部通过**。`examples/triton/` 下 13 个内核里 9 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **145 个单元测试全部通过**。`examples/triton/` 下 14 个内核里 10 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

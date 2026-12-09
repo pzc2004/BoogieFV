@@ -459,6 +459,70 @@ class TestTritonAliasing(unittest.TestCase):
             verify_triton(kernel(COPY_BODY, doc))
 
 
+class TestTritonAtomic(unittest.TestCase):
+    def test_atomic_scatter_add_passes_safety(self):
+        report, program = verify_triton(source("atomic_scatter_add.py"))
+        self.assertEqual(report.status, "PASS")
+        # 原子操作之间不生成冲突旁条件；它与两次普通读取之间各有一条
+        self.assertEqual([name for name, _ in program.procedures],
+                         ["atomic_scatter_add_kernel_lane",
+                          "atomic_scatter_add_kernel_indep_1_1",
+                          "atomic_scatter_add_kernel_indep_2_1"])
+        self.assertTrue(any("atomic" in note for note in program.notes))
+
+    def test_ensures_cannot_read_atomic_written_pointer(self):
+        text = source("atomic_scatter_add.py").replace(
+            "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n",
+            "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n"
+            "    ensures: read(out_ptr, 0) == 0\n")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
+    def test_ensures_cannot_use_atomic_result(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                "    old = tl.atomic_add(out_ptr + offs, x, mask=mask)\n"
+                "    tl.store(x_ptr + offs, old, mask=mask)\n")
+        doc = ("    const: BLOCK = 8\n"
+               "    size: x_ptr = n\n"
+               "    size: out_ptr = n\n"
+               "    disjoint: x_ptr out_ptr\n"
+               "    ensures: read(x_ptr, offs) == old\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, doc))
+
+    ATOMIC_BODY = ("    pid = tl.program_id(axis=0)\n"
+                   "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                   "    mask = offs < n\n"
+                   "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                   "    old = tl.atomic_add(out_ptr + offs, x, mask=mask)\n"
+                   "    tl.store(out_ptr + offs, old, mask=mask)\n")
+    ATOMIC_DOC = ("    const: BLOCK = 8\n"
+                  "    size: x_ptr = n\n"
+                  "    size: out_ptr = n\n"
+                  "    disjoint: x_ptr out_ptr\n"
+                  "    assumes: n >= 0\n"
+                  "    assumes: n <= n_programs0 * 8\n")
+
+    def test_atomic_then_plain_store_on_own_address_passes(self):
+        # 每个 lane 先原子加、再普通写到自己的地址：不同 lane 之间没有冲突
+        report, _ = verify_triton(kernel(self.ATOMIC_BODY, self.ATOMIC_DOC))
+        self.assertEqual(report.status, "PASS")
+
+    def test_shifted_plain_store_conflicts_with_atomic(self):
+        # 普通写的地址比原子加的地址大 1：别的 lane 的普通写会命中本 lane 的原子加
+        body = self.ATOMIC_BODY.replace("tl.store(out_ptr + offs, old, mask=mask)",
+                                        "tl.store(out_ptr + offs + 1, old, mask=mask)")
+        doc = self.ATOMIC_DOC.replace("    size: out_ptr = n\n", "    size: out_ptr = n + 1\n")
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertTrue(any("[k_disjoint_1_2]" in d for d in failed))   # 原子写与普通写
+        self.assertTrue(any("[k_indep_2_2]" in d for d in failed))     # 原子读与普通写
+
+
 class TestTritonBranches(unittest.TestCase):
     DOC = ("    const: BLOCK = 8\n"
            "    size: x_ptr = n\n"

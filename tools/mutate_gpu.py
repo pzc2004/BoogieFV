@@ -31,7 +31,11 @@ def main(path):
                       if isinstance(n, ast.FunctionDef))
         runner, inputs = runners[item["name"]]
         rng = random.Random(20261209)
-        bad = sum(runner(kernel, value, rng) for _label, value in inputs)
+        try:
+            bad = sum(runner(kernel, value, rng) for _label, value in inputs)
+        except Exception as e:   # 变异体可能编译不过（例如块长不是 2 的幂）
+            print(f"  {item['name']:<16}GPU: 无法运行（{type(e).__name__}），不计入")
+            continue
         missed += bad > 0
         print(f"  {item['name']:<16}GPU: {bad} 处不符（{'等价' if bad == 0 else '漏检'}）")
     print(f"\nGPU 上确有差异的漏检：{missed} 个")
