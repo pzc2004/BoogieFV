@@ -176,7 +176,22 @@ def sum_to(n: int) -> int:
 
 `list[int]` 的模型是一张整数 map 加一个长度变量 `a__len`：按下标读写，`append` 就是在 `a__len` 处写入再把长度加一，列表参数自动带上 `a__len >= 0`。列表按值传递，没有别名（`b = a`、函数返回列表都不支持）。下标读写带越界断言，失败时定位到那一行；`assert` 不成立和溢出也定位到具体的语句行。被调用的函数要写 `ensures:`，调用按契约验证。
 
-不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 11 个例子，9 个验证通过，2 个故意写错的被拒收。
+不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 12 个例子：10 个验证通过（其中 `grow_forever.py` 是“不终止查不出”的反例），2 个故意写错的被拒收。
+
+## TensorLean bug 模式的交叉核验
+
+TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kernel 的生产内核里报了 66 个此前未知的 bug，分八类。BoogieFV 能查其中五类。`examples/tensorlean/` 给每类写了一个最小的 Triton 复现内核和一个修好的版本：
+
+| TensorLean 的类别 | 最小复现 | BoogieFV 的结论 | 修好后 |
+|---|---|---|---|
+| 数据竞争：尾块写进下一组（DeepGEMM） | `grouped_tiles.py` | FAIL，不重叠旁条件 | PASS |
+| 数据竞争：缓存槽位写溢出（FlashAttention-3） | `kv_cache_spill.py` | FAIL，不重叠旁条件 | PASS |
+| 内存访问错误：布局算错 | `layout_oob.py` | FAIL，访存越界或后条件不成立 | PASS |
+| 未初始化 / 输出没写到 | `unwritten_tail.py` | FAIL，覆盖性旁条件 | PASS |
+| 数值：-inf 减 -inf 得 NaN（Liger Kernel） | `softmax_rescale.py` | FAIL，浮点结果不是有限值 | PASS |
+| 不终止 / 死锁 | `examples/python/grow_forever.py` | PASS（只验证部分正确性，查不出） | — |
+
+这些是最小复现，不是那些生产内核本身：它们用 CUDA C++ / CuTe DSL、TMA、warp 特化、`tl.dot`、exp 等，超出本项目的 Triton 子集。
 
 ## GPU 对照测试
 
@@ -257,7 +272,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 - 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递。
 
-现有 **229 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 11 个函数文件里 9 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **229 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -36,6 +36,7 @@ class FunctionTranslator:
         self.spec_mode = False
         self.used_sums = False                # 规约里用到了 sum(a, lo, hi)
         self.loop_sums = []                   # 正在翻译的不变式里出现的 sum(a, lo, hi)
+        self.cond_mode = False                # 正在翻译 while 的条件：里面不能读内存或调用函数
         self.requires_texts = []
         loops = [n for n in ast.walk(ast.Module(body=info.body, type_ignores=[]))
                  if isinstance(n, (ast.While, ast.For))]
@@ -163,6 +164,11 @@ class FunctionTranslator:
 
     def _call_value(self, node):
         fname = _func_name(node.func)
+        if self.cond_mode and fname not in ("len", "old", "sum"):
+            # while 的条件文本在循环头里每轮重新求值，但读内存和函数调用会被提升成循环前的一条语句，
+            # 只求值一次，语义不对；请把它们放进循环体
+            raise PythonError("while 的条件里不能读内存或调用函数（它们每轮都要重新求值）："
+                              "请把读取放进循环体")
         if fname == "len":
             if len(node.args) != 1 or not (isinstance(node.args[0], ast.Name)
                                            and self.env.get(node.args[0].id) == "list"):
@@ -453,7 +459,11 @@ class FunctionTranslator:
                 for name, lo, hi in sums]
 
     def _while(self, node):
-        cond = self.boolean(node.test)
+        self.cond_mode = True
+        try:
+            cond = self.boolean(node.test)
+        finally:
+            self.cond_mode = False
         invariants, sums = self._loop_invariants(None, assigned_names(node.body))
         self.emit(f"while ({cond})")
         for text in invariants:

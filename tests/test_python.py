@@ -32,8 +32,8 @@ def failed(report):
 
 class TestPythonExamples(unittest.TestCase):
     def test_examples_pass(self):
-        for name in ("abs_value", "clamp", "count_even", "fib", "is_even", "is_sorted",
-                     "max_list", "sum_list", "sum_to"):
+        for name in ("abs_value", "clamp", "count_even", "fib", "grow_forever", "is_even",
+                     "is_sorted", "max_list", "sum_list", "sum_to"):
             with self.subTest(name):
                 self.assertEqual(verify(source(f"{name}.py")).status, "PASS")
 
@@ -208,6 +208,14 @@ class TestPythonRejects(unittest.TestCase):
                                      ["invariant: i >= 0"]),
             "overflow 类型不对": fn("return x", ["overflow: f16"]),
             "规约表达式语法错": fn("return x", ["ensures: result == "]),
+            "while 条件里调用函数": ("def g(y: int) -> int:\n"
+                                '    """ensures: result == y"""\n'
+                                "    return y\n"
+                                "def f(x: int) -> int:\n"
+                                '    """ensures: result >= 0"""\n'
+                                "    while g(x) > 0:\n"
+                                "        x = x + 1\n"
+                                "    return x\n"),
             "规约里调用函数": ("def g(y: int) -> int:\n"
                           '    """ensures: result == y"""\n'
                           "    return y\n"
