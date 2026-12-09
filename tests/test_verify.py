@@ -642,5 +642,85 @@ class TestFloat(unittest.TestCase):
                 verify_source(src)
 
 
+class TestFunctions(unittest.TestCase):
+    """未解释函数与公理：function f(...): T;  axiom forall ... :: P;"""
+
+    SUM = ("function sum(m: [int]int, lo: int, hi: int): int;\n"
+           "function sum1(m: [int]int, lo: int, hi: int): int;\n"
+           "axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;\n"
+           "axiom forall m: [int]int, lo: int, hi: int ::"
+           " lo < hi ==> sum(m, lo, hi) == sum1(m, lo, hi - 1) + m[hi - 1];\n")
+
+    def loop(self, body="s := s + a[i];"):
+        return self.SUM + (
+            "procedure total(a: [int]int, n: int) returns (s: int)\n"
+            "  requires n >= 0 && n <= 8;\n"
+            "  ensures s == sum(a, 0, n);\n"
+            "{ var i: int; i := 0; s := 0;\n"
+            "  while (i < n)\n"
+            "    invariant 0 <= i && i <= n;\n"
+            "    invariant s == sum(a, 0, i);\n"
+            f"  {{ assume sum1(a, 0, i) == sum(a, 0, i); {body} i := i + 1; }} }}")
+
+    def test_sum_loop(self):
+        self.assertEqual(verify_source(self.loop()).status, "PASS")
+        self.assertEqual(verify_example("ghost_sum.bpl").status, "PASS")
+
+    def test_wrong_accumulation_fails(self):
+        report = verify_source(self.loop("s := s + a[i] + 1;"))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "preserve")   # 不变式 s == sum(a, 0, i) 保持不住
+        self.assertTrue(failed[0].precondition_satisfied)
+
+    def test_axiom_is_a_premise(self):
+        # 去掉公理之后不变式保持不住：公理是每条 VC 的前提
+        report = verify_source(self.loop().replace(
+            "axiom forall m: [int]int, lo: int, hi: int ::"
+            " lo < hi ==> sum(m, lo, hi) == sum1(m, lo, hi - 1) + m[hi - 1];\n", ""))
+        self.assertEqual(report.status, "FAIL")
+
+    def test_function_in_callee_and_caller(self):
+        src = self.SUM + (
+            "procedure part(a: [int]int, n: int) returns (s: int)\n"
+            "  requires n >= 0 && n <= 8;\n"
+            "  ensures s == sum(a, 0, n);\n"
+            "{ s := sum(a, 0, n); }\n"
+            "procedure main(a: [int]int) returns (t: int)\n"
+            "  requires true;\n"
+            "  ensures t == sum(a, 0, 4) + sum(a, 0, 8);\n"
+            "{ var p: int; var q: int; call p := part(a, 4); call q := part(a, 8); t := p + q; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_rejected(self):
+        cases = {
+            "未声明的函数": "procedure f() returns (r: int) ensures r == g(1); { r := 0; }",
+            "参数个数不对": self.SUM + "procedure f() returns (r: int) ensures r == sum(0); { r := 0; }",
+            "参数类型不对": self.SUM + "procedure f(b: bool) returns (r: int)"
+                                  " ensures r == sum(b, 0, 1); { r := 0; }",
+            "返回 bool": "function p(x: int): bool;\nprocedure f() returns () { }",
+            "公理里有自由变量": "function g(x: int): int;\naxiom g(0) == y;\nprocedure f() returns () { }",
+            "函数声明在使用之后": "procedure f() returns (r: int) ensures r == g(1); { r := 0; }\n"
+                                "function g(x: int): int;",
+            "函数名与全局变量重名": "var g: int;\nfunction g(x: int): int;\nprocedure f() returns () { }",
+            "函数名重复": "function g(x: int): int;\nfunction g(y: int): int;\nprocedure f() returns () { }",
+            "过程名与函数重名": "function g(x: int): int;\nprocedure g() returns () { }",
+        }
+        for name, src in cases.items():
+            with self.subTest(name), self.assertRaises(ParseError):
+                verify_source(src)
+
+    def test_spec_hash_covers_functions_and_axioms(self):
+        from boogiefv.boogie_parser import parse_boogie
+        from boogiefv.speclock import boogie_spec_hash
+        base = self.loop()
+        self.assertEqual(boogie_spec_hash(parse_boogie(base)),
+                         boogie_spec_hash(parse_boogie(self.loop("s := s + a[i];  assert i >= 0;"))))
+        changed = base.replace("m[hi - 1]", "m[hi - 1] + 1")
+        self.assertNotEqual(boogie_spec_hash(parse_boogie(base)),
+                            boogie_spec_hash(parse_boogie(changed)))
+
+
 if __name__ == "__main__":
     unittest.main()

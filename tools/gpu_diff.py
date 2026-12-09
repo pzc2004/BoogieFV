@@ -284,6 +284,33 @@ def run_tile_max(kernel, M, rng):
     return count_bad(out, expected)
 
 
+def run_row_sum(kernel, M, rng):
+    """row_sum.py：每个程序处理 16 行 x 16 列，out[r * 32] = 这一行 16 列之和。"""
+    x = matrix(rng)
+    dx, dout = to_device(x), to_device([SENTINEL] * (STRIDE * STRIDE))
+    kernel[(triton.cdiv(M, 16),)](dx, dout, M, BLOCK_M=16, BLOCK_N=16, STRIDE=STRIDE)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+    out = from_device(dout)
+    expected = [SENTINEL] * (STRIDE * STRIDE)
+    for r in range(M):
+        expected[r * STRIDE] = sum(x[r * STRIDE + n] for n in range(16))
+    dx.free(); dout.free()
+    return count_bad(out, expected)
+
+
+def run_blocksum(kernel, n, rng):
+    """blocksum.py：每个程序把 128 个元素相加，out[pid] = 这一块的和。"""
+    x = random_values(n, rng)
+    blocks = triton.cdiv(n, BLOCK)
+    dx, dout = to_device(x), to_device([SENTINEL] * blocks)
+    kernel[(blocks,)](dx, dout, n, BLOCK_SIZE=BLOCK)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+    out = from_device(dout)
+    bad = sum(1 for b in range(blocks) if out[b] != sum(x[b * BLOCK:(b + 1) * BLOCK]))
+    dx.free(); dout.free()
+    return bad
+
+
 def run_multi_kernel(kernels, n, rng):
     """multi_kernel.py：第一阶段 scale，第二阶段 add 与 relu（读写不同的缓冲区）。"""
     x, y = random_values(n, rng), random_values(n, rng)
@@ -384,6 +411,9 @@ CASES = [
     ("clamp", "clamp_kernel", run_clamp, "一致", VECTOR),
     ("add_f32", "add_f32_kernel", run_add_f32, "一致", VECTOR),
     ("relu_f32", "relu_f32_kernel", run_relu_f32, "一致", VECTOR),
+    ("row_sum", "row_sum_kernel", run_row_sum, "一致", [("16", 16), ("32", 32)]),
+    ("blocksum", "blocksum_kernel", run_blocksum, "一致",
+     [("0", 0), ("128", 128), ("256", 256), ("1024", 1024)]),
 ]
 
 

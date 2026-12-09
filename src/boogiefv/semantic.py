@@ -17,12 +17,16 @@ f32 是 IEEE 754 单精度浮点：+ - * / 按就近舍入（roundTiesToEven）�
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
-                        BoolVar, Call, Cmp, FloatLit, FloatPred, Havoc, If, Imp, Not, Num, Old,
-                        Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
+                        BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Not, Num,
+                        Old, Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
                         split_map_type)
 from .parser import ParseError
 
 BV_WIDTHS = {"bv8": 8, "bv16": 16, "bv32": 32, "bv64": 64}
+
+# 未解释函数的声明：类型检查时由 check_boogie_program 填好，供 FuncApp 查返回类型。
+# 检查是单线程的一次性过程，这里只是省去给每个递归调用多传一个参数。
+_FUNCTIONS = {}
 
 
 def _is_bv(ty: str) -> bool:
@@ -37,10 +41,19 @@ def _bv_range(ty: str):
 def check_boogie_program(program: Program) -> dict:
     for name, ty in program.globals.items():
         _check_type(name, ty)
+    for name, decl in program.functions.items():
+        if decl.ret == "bool":
+            raise ParseError(f"函数 {name} 的返回类型暂不支持 bool")
+        for pname, pty in decl.params:
+            _check_type(pname, pty)
+    _FUNCTIONS.clear()
+    _FUNCTIONS.update(program.functions)
+    for i, axiom in enumerate(program.axioms, 1):
+        _check_bexpr(axiom.formula, {})
     procs = {}
     for proc in program.procedures:
-        if proc.name in procs or proc.name in program.globals:
-            raise ParseError(f"过程名重复或与全局变量重名: {proc.name}")
+        if proc.name in procs or proc.name in program.globals or proc.name in program.functions:
+            raise ParseError(f"过程名重复或与全局变量、函数重名: {proc.name}")
         procs[proc.name] = proc
 
     decls = dict(program.globals)
@@ -189,6 +202,17 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
         return "int"
     if isinstance(expr, FloatLit):
         return "f32"
+    if isinstance(expr, FuncApp):
+        decl = _FUNCTIONS.get(expr.name)
+        if decl is None:
+            raise ParseError(f"调用了未声明的函数 {expr.name}（函数要声明在使用它的过程之前）")
+        if len(expr.args) != len(decl.params):
+            raise ParseError(f"函数 {expr.name} 需要 {len(decl.params)} 个参数，调用给了 {len(expr.args)} 个")
+        for arg, (pname, pty) in zip(expr.args, decl.params):
+            actual = _type_of(arg, declared, allow_old)
+            if actual != pty and not (_is_bv(pty) and _fits(arg, pty)):
+                raise ParseError(f"函数 {expr.name} 的参数 {pname} 是 {pty}，实参是 {actual}")
+        return decl.ret
     if isinstance(expr, Old):
         if not allow_old:
             raise ParseError("old(...) 只能出现在 ensures 里")

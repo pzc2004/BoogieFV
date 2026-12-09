@@ -457,6 +457,63 @@ class TestTritonReduce(unittest.TestCase):
                 verify_triton(text)
 
 
+class TestTritonSum(unittest.TestCase):
+    """tl.sum 与规约里的 sum(p, a, b)：p[a] + … + p[b-1]。"""
+
+    def test_row_sum(self):
+        report, program = verify_triton(source("row_sum.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("sum(p, a, b)" in note for note in program.notes))
+
+    def test_blocksum(self):
+        report, _ = verify_triton(source("blocksum.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_wrong_sum_fails(self):
+        text = source("blocksum.py").replace("s = tl.sum(x, axis=0)", "s = tl.sum(x, axis=0) + 1")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertIn("blocksum_kernel_lane", failed[0].vc.description)
+
+    def test_sum_of_another_range_fails(self):
+        # 后条件说成另一段的和：x_ptr 的元素没被读到
+        text = source("blocksum.py").replace("sum(x_ptr, pid * 128, pid * 128 + 128)",
+                                             "sum(x_ptr, 0, 128)")
+        report, _ = verify_triton(text)
+        self.assertNotEqual(report.status, "PASS")
+
+    def test_float_sum_rejected(self):
+        # 浮点求和：公理里带 fp.add，Z3 在浮点理论下判不了，直接拒绝
+        text = source("row_sum.py").replace(
+            "    size: x_ptr = 1024\n", "    dtype: x_ptr = f32\n    size: x_ptr = 1024\n")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+        with self.assertRaises(TritonError):
+            verify_triton(source("blocksum.py").replace(
+                "    size: x_ptr = n_elements\n", "    dtype: x_ptr = f32\n    size: x_ptr = n_elements\n"))
+
+    def test_rejected(self):
+        base = source("blocksum.py")
+        load = "    x = tl.load(x_ptr + offsets)\n"
+        cases = {
+            "步长不是 1": base.replace("x_ptr + offsets", "x_ptr + offsets * 2"),
+            "带掩码的输入": base.replace(load, "    x = tl.load(x_ptr + offsets, mask=mask)\n"),
+            "sum 的第一个参数不是指针": base.replace("sum(x_ptr, pid * 128, pid * 128 + 128)",
+                                            "sum(pid, pid * 128, pid * 128 + 128)"),
+            "sum 的参数个数不对": base.replace("sum(x_ptr, pid * 128, pid * 128 + 128)",
+                                      "sum(x_ptr, pid * 128)"),
+            "sum 的边界是浮点": base.replace("sum(x_ptr, pid * 128, pid * 128 + 128)",
+                                     "sum(x_ptr, pid * 128, pid * 128 + 128.0)"),
+            "规约里出现 tl.sum": base.replace("sum(x_ptr, pid * 128, pid * 128 + 128)",
+                                      "tl.sum(x, axis=0)"),
+        }
+        for name, text in cases.items():
+            assert text != base, name
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
+
 class TestTritonFloat(unittest.TestCase):
     """dtype: <指针> = f32：IEEE 754 单精度。"""
 

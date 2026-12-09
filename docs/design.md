@@ -35,6 +35,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；f32 的谓词 `isnan(e)` / `isinf(e)` / `isfinite(e)` / `samebits(a, b)`；
 - 语句：赋值（int 与 bool）、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
 - 过程：多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、`invariant`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；
+- 未解释函数与公理：`function f(x: int): int;` 声明函数，`axiom forall x: int :: P;` 给出公理；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；公理是每条 VC 的前提（`公理 ⇒ VC`），也进规约 hash；
 - 声明、作用域与类型检查；量词绑定变量不得与已声明变量重名。
 
 表达式解析是统一的：括号里的内容先按完整表达式解析，再由外层上下文决定它是算术还是布尔，不靠异常回退。
@@ -53,7 +54,7 @@ Boogie++ 分为核心层与领域扩展层。
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）；
-- 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词；
+- 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`、`tl.max` / `tl.min` / `tl.sum`（沿一条轴归约）；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，用 `sum(p, a, b)` 表示 `p[a] + … + p[b-1]`；
 - 元素类型：指针默认是 int，`dtype: <指针> = f32` 声明为 IEEE 754 单精度（`dtype: <标量> = f32` 声明浮点标量）；f32 支持 `+ - * /`、比较、`tl.where`、`tl.maximum` / `tl.minimum`（maxNum / minNum）、`tl.full`、`tl.atomic_add`；整数字面量可以提升，int 变量不能；浮点 tile 的 `tl.max` / `tl.min` 不支持；`overflow: f32` 为每个浮点运算的结果插入有限性断言；
 - 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint` / `dtype`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
@@ -189,6 +190,8 @@ while 必须提供不变式 I：
 
 含 f32 的过程按顶层合取项把 VC 拆开（`Imp(c, A ∧ B)` 拆成 `Imp(c, A) ∧ Imp(c, B)`，再取顶层合取项），并先做常量折叠：浮点理论下 Z3 对大公式会超时。
 
+公理是每条 VC 的前提：`公理₁ ∧ … ∧ 公理ₙ ⇒ VC`。递归公理要写成“只展开一步”的形式：递归出现的位置用另一个未解释函数，循环体里 `assume` 桥接等式把两者在用到的那个参数上接起来；否则求解器会沿着递归无限实例化而超时。
+
 ## 6. 求解与结果
 
 每条 VC 翻译成 SMT-LIB，检查其否定：
@@ -268,7 +271,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 190 个单元测试覆盖：
+现有 202 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -289,6 +292,8 @@ agent 不得修改：
 - 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
 - 循环：maxpool1d 验证通过（入口、保持、退出三条 VC）；循环体内写入（loop_store）验证通过，地址依赖循环变量、循环内读过的指针又被写、循环内外各写一次都被拒绝；循环次数写错在退出 VC 上失败；缺不变式、循环体内写入、循环变量被赋值、步长非正整数常量、边界依赖循环里会变的量、多个循环没写明循环变量都被拒绝；`all` / `any` 生成式的误用被拒绝。
 - 内建归约：`tl.max` / `tl.min` 展开成带量词不变式的循环，tile_max 验证通过；换成 `tl.min` 在退出 VC 上失败；输入带掩码、不是直接来自 `tl.load`、axis 越界或非常量、tile 值加下标都被拒绝；归约后写回一行的冗余写入按良性处理，同一地址写入不同的值被判为冲突；每个程序写一个标量（`tiles:` 提示里没有 lane）验证通过。
+- 未解释函数与公理：循环累加等于 `sum(a, 0, n)` 验证通过；累加写错在保持 VC 上失败；去掉公理后失败；被调用过程与调用方都能用函数；未声明的函数、参数个数或类型不对、返回 bool、公理里有自由变量、函数声明在使用之后、重名被拒绝；规约 hash 覆盖函数与公理。
+- `tl.sum`：row_sum / blocksum 验证通过；多加了 1、后条件写成另一段的和都不通过；lane 步长不是 1、输入带掩码、`sum` 的参数不对、浮点 tile 被拒绝。
 - f32：核心层的字面量、算术、比较、NaN / 无穷谓词、`samebits`、map、循环、过程调用与 `old`；字面量按单精度舍入（2^24 + 1 舍入回 2^24）、舍入破坏结合律、溢出成无穷、NaN 使 `==` 不成立；int 与 f32 混用、`/` 用在 int 上、`div` 用在 f32 上被拒绝。Triton 前端：clamp / add_f32 / relu_f32 验证通过；去掉输入范围后报“浮点运算结果不是有限值”并定位到 `tl.store`；maxNum 忽略单个 NaN、两个 NaN 时结果仍是 NaN；整数字面量提升；浮点值写入 int 指针、浮点地址偏移、int 标量与浮点混用、浮点 tile 归约、`dtype` 写错被拒绝。
 - 多内核：`launch:` 的阶段与并发、`disjoint:` 的文件级声明；并发内核读写同一缓冲区被拒收并列出全部冲突；内核自己的错误照常被检出。
 - 指针重叠：所有指针共用一张内存图；未声明 `disjoint:` 的指针对按可能重叠处理并生成跨指针旁条件（错位重叠的拷贝被拒收）；声明 `disjoint:`、或用 `assumes` 说明两个指针同基址后通过。
@@ -298,7 +303,7 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 125 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 131 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
@@ -307,10 +312,11 @@ agent 不得修改：
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
 - `gather`、`vector_add_ovf`、`maxpool1d`、`loop_store`、`atomic_scatter_add`、`multi_kernel`、`tile_max`：全部一致；
 - `clamp`、`add_f32`、`relu_f32`（f32，与 numpy 的 float32 参考值比对）：全部一致；
+- `row_sum`、`blocksum`（`tl.sum`）：全部一致；
 
 ### 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：296 个变异体，237 个拒收、53 个前端拒绝、6 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：340 个变异体，263 个拒收、69 个前端拒绝、8 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark

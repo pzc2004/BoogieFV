@@ -19,7 +19,8 @@ ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在
 from dataclasses import dataclass
 
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
-                        BitsEq, Call, Cmp, FloatLit, FloatPred, Havoc, If, Imp, Not, Num, Old, Or,
+                        BitsEq, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Not, Num,
+                        Old, Or,
                         Program,
                         Quantifier,
                         Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
@@ -34,6 +35,7 @@ class VC:
     line: int = 0
     decls: dict = None          # 这条 VC 里出现的名字 -> 类型
     precondition: BExpr = None  # 所在过程的前条件，求解器用它精化反例
+    functions: dict = None      # 未解释函数：函数名 -> FuncDecl
 
 
 @dataclass
@@ -149,6 +151,8 @@ def _rename_expr(e, mapping: dict):
                      _rename_expr(e.value, mapping))
     if isinstance(e, Old):
         return _rename_expr(e.expr, {})   # 入口时的值：保持调用前的名字
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [_rename_expr(arg, mapping) for arg in e.args])
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -196,6 +200,9 @@ def _expr_nodes(e):
         yield from _expr_nodes(e.value)
     elif isinstance(e, Old):
         yield from _expr_nodes(e.expr)
+    elif isinstance(e, FuncApp):
+        for arg in e.args:
+            yield from _expr_nodes(arg)
 
 
 def _replace_old(b: BExpr, snaps: dict) -> BExpr:
@@ -224,6 +231,8 @@ def _replace_old_expr(e, snaps: dict):
         return _snap(e.expr, snaps)
     if isinstance(e, BinOp):
         return BinOp(e.op, _replace_old_expr(e.left, snaps), _replace_old_expr(e.right, snaps))
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [_replace_old_expr(arg, snaps) for arg in e.args])
     if isinstance(e, Select):
         return Select(_replace_old_expr(e.map, snaps), _replace_old_expr(e.index, snaps))
     if isinstance(e, Store):
@@ -239,6 +248,8 @@ def _snap(e, snaps: dict):
         return Var(snaps.get(e.name, e.name))
     if isinstance(e, BinOp):
         return BinOp(e.op, _snap(e.left, snaps), _snap(e.right, snaps))
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [_snap(arg, snaps) for arg in e.args])
     if isinstance(e, Select):
         return Select(_snap(e.map, snaps), _snap(e.index, snaps))
     if isinstance(e, Store):
@@ -339,12 +350,21 @@ def generate_vcs(program: Program) -> list:
         entry_line = next((s.line for s in body if s.line), 0)
         proc_vcs.insert(0, VC("entry", "前条件推出程序的 wp（含最内层不变式入口）",
                               Imp(proc.requires, main_wp), entry_line))
+        # 公理是每条 VC 的前提：公理 ⇒ VC
+        axioms = [axiom.formula for axiom in program.axioms]
+        if axioms:
+            premises = axioms[0]
+            for formula in axioms[1:]:
+                premises = And(premises, formula)
+            proc_vcs = [VC(vc.kind, vc.description, Imp(premises, vc.formula), vc.line)
+                        for vc in proc_vcs]
         # 浮点理论下 Z3 对大公式会超时：含 f32 的过程按合取项拆开，每条断言、每条后条件一条 VC
         if any("f32" in ty for ty in decls.values()):
             proc_vcs = [part for vc in proc_vcs for part in split_vc(vc)]
         for vc in proc_vcs:
             vc.decls = decls
             vc.precondition = proc.requires
+            vc.functions = dict(program.functions)
             if named:
                 vc.description = f"[{proc.name}] {vc.description}"
             vcs.append(vc)

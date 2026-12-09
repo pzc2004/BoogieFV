@@ -6,12 +6,12 @@ boogie_parser.BoogieParser 继承本类后补全。
 import re
 
 from .ast_nodes import (And, BExpr, BinOp, BitsEq, BoolLit, BoolVar, Cmp, Expr, FloatLit,
-                      FloatPred, Imp, Not, Num, Old, Or, Var)
+                      FloatPred, FuncApp, Imp, Not, Num, Old, Or, Var)
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
-            "div", "mod", "bv8", "bv16", "bv32", "bv64", "f32", "call"}
+            "div", "mod", "bv8", "bv16", "bv32", "bv64", "f32", "call", "function", "axiom"}
 # old 是上下文关键字：后面紧跟 ( 才是 old(...)；isnan / isinf / isfinite / samebits 同理
 FLOAT_PREDS = {"isnan", "isinf", "isfinite"}
 
@@ -62,6 +62,7 @@ class Parser:
         self.tokens, self.token_lines = tokenize(text)
         self.pos = 0
         self.declared = {}     # 变量名 -> 类型，解析时用来区分 int 变量和 bool 变量
+        self.functions = {}    # 已声明的未解释函数：函数名 -> FuncDecl
         self.bare_arith = 0    # > 0 表示在括号里：允许出现不带比较的算术表达式
 
     def peek(self):
@@ -241,6 +242,13 @@ class Parser:
             inner = self.parse_any()
             self.expect(")")
             return Old(inner)
+        if kind == "id" and val not in KEYWORDS and val in self.functions and self.peek()[1] == "(":
+            self.next()
+            args = [self.parse_aexpr()]
+            while self.accept(","):
+                args.append(self.parse_aexpr())
+            self.expect(")")
+            return FuncApp(val, args)
         if kind == "id" and val not in KEYWORDS:
             return self.variable(val)
         if val == "(":

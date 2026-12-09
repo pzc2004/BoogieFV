@@ -47,9 +47,12 @@ def collect_assumes(stmts) -> list:
 
 
 def boogie_spec_hash(program: Program) -> str:
-    """对外规约：全局变量、每个过程的签名、requires / ensures / modifies，以及过程体里的 assume。"""
+    """对外规约：全局变量、未解释函数与公理、每个过程的签名、requires / ensures / modifies，
+    以及过程体里的 assume。"""
     payload = canonical({
         "globals": program.globals,
+        "functions": program.functions,
+        "axioms": program.axioms,
         "procedures": [{
             "name": p.name,
             "params": p.params,

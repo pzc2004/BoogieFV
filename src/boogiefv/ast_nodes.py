@@ -37,6 +37,13 @@ class BinOp(Expr):
 
 
 @dataclass
+class FuncApp(Expr):
+    """未解释函数的应用：f(a, b)。函数的含义由 axiom 给出。"""
+    name: str
+    args: list
+
+
+@dataclass
 class Old(Expr):
     """old(e)：过程入口时 e 的值。只出现在 ensures 里。"""
     expr: Expr
@@ -211,10 +218,26 @@ class Procedure:
 
 
 @dataclass
+class FuncDecl:
+    """未解释函数的声明：function f(x: int, m: [int]int): int;"""
+    name: str
+    params: list = field(default_factory=list)      # [(参数名, 类型)]
+    ret: str = "int"
+
+
+@dataclass
+class Axiom:
+    """公理：axiom forall x: int :: P;（自由变量必须显式用 forall 绑定）。"""
+    formula: BExpr
+
+
+@dataclass
 class Program:
-    """一个源文件：全局变量 + 若干过程。最后一个过程是入口。"""
+    """一个源文件：全局变量 + 未解释函数与公理 + 若干过程。最后一个过程是入口。"""
     procedures: list = field(default_factory=list)
     globals: dict = field(default_factory=dict)     # 全局变量名 -> 类型
+    functions: dict = field(default_factory=dict)   # 函数名 -> FuncDecl
+    axioms: list = field(default_factory=list)      # [Axiom]
     decls: dict = field(default_factory=dict)       # 所有名字 -> 类型，由语义检查填充
 
 
@@ -251,6 +274,11 @@ def names_expr(e: Expr) -> set:
         return names_expr(e.map) | names_expr(e.index) | names_expr(e.value)
     if isinstance(e, Old):
         return names_expr(e.expr)
+    if isinstance(e, FuncApp):
+        out = set()
+        for arg in e.args:
+            out |= names_expr(arg)
+        return out
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -310,6 +338,8 @@ def subst_expr(e: Expr, var: str, replacement: Expr) -> Expr:
                      subst_expr(e.value, var, replacement))
     if isinstance(e, Old):
         return Old(subst_expr(e.expr, var, replacement))
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [subst_expr(arg, var, replacement) for arg in e.args])
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -330,6 +360,8 @@ def rename_expr(e: Expr, name: str, fresh: str) -> Expr:
                      rename_expr(e.value, name, fresh))
     if isinstance(e, Old):
         return Old(rename_expr(e.expr, name, fresh))
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [rename_expr(arg, name, fresh) for arg in e.args])
     raise TypeError(f"未知表达式节点: {e!r}")
 
 

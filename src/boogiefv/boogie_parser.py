@@ -20,9 +20,9 @@ procedure f(x: int, y: int) returns (r: int)
 表达式支持 map 读取 a[i] 与更新 a[i := v]；布尔表达式支持 forall/exists。
 单过程模型没有全局变量，modifies 子句没有意义，直接报错而不是悄悄忽略。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BoolAssign, BoolLit, Call,
-                        Havoc, If, Imp, Procedure, Program, Quantifier, Select, Skip,
-                        Store, Var, VarDecl, While)
+from .ast_nodes import (And, Assert, Assign, Assume, Axiom, BExpr, BoolAssign, BoolLit, Call,
+                        FuncDecl, Havoc, If, Imp, Procedure, Program, Quantifier, Select, Skip,
+                        Store, Var, VarDecl, While, free_vars)
 from .parser import KEYWORDS, ParseError, Parser
 from .semantic import check_boogie_program
 
@@ -150,10 +150,39 @@ class BoogieParser(Parser):
         return Procedure(name, params, returns, _conj(requires), _conj(ensures), modifies, body, line)
 
     def parse_program(self) -> Program:
-        """一个源文件：全局变量声明 + 若干过程。最后一个过程是入口。"""
+        """一个源文件：全局变量声明 + 未解释函数与公理 + 若干过程。最后一个过程是入口。
+
+        函数要声明在使用它的过程和公理之前。公理里的自由变量必须显式用 forall 绑定。
+        """
         program = Program()
         while self.peek()[0] != "eof":
-            if self.peek()[1] == "var":
+            if self.peek()[1] == "function":
+                self.next()
+                kind, name = self.next()
+                if kind != "id" or name in KEYWORDS:
+                    raise ParseError(f"function 后应为函数名，遇到 {name!r}")
+                self.expect("(")
+                saved, self.declared = self.declared, {}
+                params = self.parse_typed_vars()
+                self.declared = saved
+                self.expect(")")
+                self.expect(":")
+                ret = self.parse_type()
+                self.expect(";")
+                if name in program.functions or name in program.globals:
+                    raise ParseError(f"函数名重复或与全局变量重名: {name}")
+                program.functions[name] = FuncDecl(name, params, ret)
+                self.functions[name] = program.functions[name]
+            elif self.peek()[1] == "axiom":
+                self.next()
+                self.declared = dict(program.globals)
+                formula = self.parse_bexpr()
+                self.expect(";")
+                unbound = free_vars(formula) - set(program.globals)
+                if unbound:
+                    raise ParseError(f"axiom 里的自由变量 {', '.join(sorted(unbound))} 要用 forall 显式声明")
+                program.axioms.append(Axiom(formula))
+            elif self.peek()[1] == "var":
                 self.next()
                 kind, name = self.next()
                 if kind != "id" or name in KEYWORDS:
@@ -164,7 +193,7 @@ class BoogieParser(Parser):
             elif self.peek()[1] == "procedure":
                 program.procedures.append(self.parse_procedure(program.globals))
             else:
-                raise ParseError(f"顶层只支持 var 和 procedure，遇到 {self.peek()[1]!r}")
+                raise ParseError(f"顶层只支持 var、function、axiom 和 procedure，遇到 {self.peek()[1]!r}")
         if not program.procedures:
             raise ParseError("至少需要一个 procedure")
         return program

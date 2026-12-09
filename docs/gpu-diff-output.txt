@@ -119,6 +119,12 @@ relu_f32             127                 0 处不符  一致 OK
 relu_f32             128                 0 处不符  一致 OK
 relu_f32             129                 0 处不符  一致 OK
 relu_f32            1000                 0 处不符  一致 OK
+row_sum               16                 0 处不符  一致 OK
+row_sum               32                 0 处不符  一致 OK
+blocksum               0                 0 处不符  一致 OK
+blocksum             128                 0 处不符  一致 OK
+blocksum             256                 0 处不符  一致 OK
+blocksum            1024                 0 处不符  一致 OK
 multi_kernel           0                 0 处不符  一致 OK
 multi_kernel           1                 0 处不符  一致 OK
 multi_kernel         127                 0 处不符  一致 OK
@@ -126,4 +132,4 @@ multi_kernel         128                 0 处不符  一致 OK
 multi_kernel         129                 0 处不符  一致 OK
 multi_kernel        1000                 0 处不符  一致 OK
 
-共 125 组，0 组不符期望
+共 131 组，0 组不符期望

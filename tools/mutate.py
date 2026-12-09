@@ -31,7 +31,7 @@ EXAMPLES = ROOT / "examples" / "triton"
 # 改掉下标算法不会被告警，所以不在功能检出率的统计里。
 KERNELS = ["vector_add", "vector_add_ovf", "scale", "relu", "inplace_add",
            "add2d", "transpose", "gather", "maxpool1d", "loop_store", "tile_max",
-           "clamp", "add_f32", "relu_f32"]
+           "clamp", "add_f32", "relu_f32", "row_sum", "blocksum"]
 MAX_PER_KERNEL = 200
 
 BIN_OPS = [ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod]
@@ -40,7 +40,7 @@ BIN_NAME = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.M
 CMP_SWAP = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt,
             ast.Eq: ast.NotEq, ast.NotEq: ast.Eq}
 FUNC_SWAP = {"tl.maximum": "tl.minimum", "tl.minimum": "tl.maximum",
-             "tl.max": "tl.min", "tl.min": "tl.max"}
+             "tl.max": "tl.min", "tl.min": "tl.max", "tl.sum": "tl.max"}
 
 
 def func_name(node):

@@ -22,9 +22,9 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标
   （二维内核里裸的 tl.arange 只能单独用于一维的地址、掩码或值）、
-  tl.full、tl.maximum / tl.minimum、tl.max / tl.min（沿一条轴归约，参数必须直接是
+  tl.full、tl.maximum / tl.minimum、tl.max / tl.min / tl.sum（沿一条轴归约，参数必须直接是
   不带掩码的 tl.load 的结果）；规约里可以用 all(条件 for j in range(a, b)) 和
-  any(...) 写有界量词。
+  any(...) 写有界量词，用 sum(p, a, b) 表示 p[a] + … + p[b-1]。
 - 指针的元素类型默认是 int；dtype: <指针> = f32 声明为 IEEE 754 单精度浮点。f32 值支持
   + - * /（就近舍入）、比较、tl.where、tl.maximum / tl.minimum（按 maxNum / minNum）、
   tl.full、tl.atomic_add；浮点 tile 的 tl.max / tl.min 暂不支持。整数字面量可以直接出现在
@@ -97,6 +97,47 @@ BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.M
            ast.Div: "/"}
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
+
+# 规约里的 sum(p, a, b)：未解释函数 __sumi / __sumf 及其"展开一步"的版本 __sumi1 / __sumf1。
+# 递归出现的位置用另一个符号，只在需要的地方用桥接等式接上，避免求解器无限展开。
+SUM_NAMES = {"int": ("__sumi", "__sumi1"), "f32": ("__sumf", "__sumf1")}
+SUM_DECLS = {
+    "int": ("function __sumi(m: [int]int, lo: int, hi: int): int;\n"
+            "function __sumi1(m: [int]int, lo: int, hi: int): int;\n"
+            "axiom forall m: [int]int, lo: int :: __sumi(m, lo, lo) == 0;\n"
+            "axiom forall m: [int]int, lo: int, hi: int :: lo < hi ==>"
+            " __sumi(m, lo, hi) == __sumi1(m, lo, hi - 1) + m[hi - 1];\n"),
+    "f32": ("function __sumf(m: [int]f32, lo: int, hi: int): f32;\n"
+            "function __sumf1(m: [int]f32, lo: int, hi: int): f32;\n"
+            "axiom forall m: [int]f32, lo: int :: __sumf(m, lo, lo) == 0.0;\n"
+            "axiom forall m: [int]f32, lo: int, hi: int :: lo < hi ==>"
+            " __sumf(m, lo, hi) == __sumf1(m, lo, hi - 1) + m[hi - 1];\n"),
+}
+
+
+def _unit_step(offset: str, lane: str) -> bool:
+    """偏移表达式里 lane 是否恰好作为最外层加法的一项出现（步长为 1、没有乘法也没有减法）。"""
+    try:
+        node = ast.parse(offset, mode="eval").body
+    except SyntaxError:
+        return False
+    terms = []
+
+    def collect(n):
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            collect(n.left)
+            collect(n.right)
+        else:
+            terms.append(n)
+
+    collect(node)
+    if any(isinstance(t, ast.BinOp) and isinstance(t.op, ast.Sub) for t in terms):
+        return False
+    bare = [t for t in terms if isinstance(t, ast.Name) and t.id == lane]
+    if len(bare) != 1:
+        return False
+    return not any(lane in {n.id for n in ast.walk(t) if isinstance(n, ast.Name)}
+                   for t in terms if t is not bare[0])
 
 
 def _func_name(func) -> str:
@@ -446,7 +487,10 @@ class Translator:
         self.consts = consts
         self.sizes = sizes
         self.dtypes = dict(dtypes or {})       # 指针参数名 -> "f32"（缺省是 int）
-        self.view_ptrs = set()                 # ensures 里通过只读视图 memf_r 读取的指针
+        self.view_ptrs = set()                 # ensures 里通过只读视图 mem_r / memf_r 读取的指针
+        self.used_sums = set()                 # 用到的求和函数："int" / "f32"
+        self.sum_ptrs = set()                  # tl.sum 的输入指针与规约里 sum(p, a, b) 的指针
+        self.bridges = []                      # tl.sum 循环体里 assume 的桥接等式（只用于说明）
         self.float_check = float_check         # 浮点溢出检查：每个浮点运算的结果必须是有限值
         self.inline = inline
         self.two_d = two_d
@@ -542,11 +586,13 @@ class Translator:
                     and self.dtypes.get(node.args[0].id) == "f32"
             if fname == "tl.load":
                 return bool(node.args) and self.dtypes.get(self.base_pointer(node.args[0])) == "f32"
+            if fname == "sum":
+                return isinstance(node.args[0], ast.Name) and self.dtypes.get(node.args[0].id) == "f32"
             if fname == "tl.where":
                 return self.is_float(node.args[1]) or self.is_float(node.args[2])
             if fname in ("tl.maximum", "tl.minimum", "tl.atomic_add", "tl.full"):
                 return self.is_float(node.args[1])
-            if fname in ("tl.max", "tl.min"):
+            if fname in ("tl.max", "tl.min", "tl.sum"):
                 return self.is_float(node.args[0])
         return False
 
@@ -794,11 +840,12 @@ class Translator:
         return out
 
     def eval_reduce(self, node, fname):
-        """tl.max(x, axis=d) / tl.min(x, axis=d)：展开成带量词不变式的循环。
+        """tl.max / tl.min / tl.sum(x, axis=d)：展开成循环。
 
         x 必须直接来自不带掩码的 tl.load（掩码外的值在不变式里表达不了）。每个 lane 各自算一遍。
         结果与 Triton 一致，去掉被归约的那一维：一维 tile 归约成标量，二维 tile 归约成一行或一列。
         要写回二维地址，需要给结果加下标补维，而 tile 变量的下标本前端不支持。
+        max / min 的不变式用有界量词；sum 的不变式用未解释函数 __sumi / __sumf。
         """
         if len(node.args) < 1:
             raise TritonError(f"{fname} 需要 (tile, axis)")
@@ -811,7 +858,7 @@ class Translator:
         if not isinstance(src, ast.Name):
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
         if self.is_float(src):
-            raise TritonError(f"{fname} 暂不支持浮点 tile：带量词的不变式在浮点理论下求解器判不了")
+            raise TritonError(f"{fname} 暂不支持浮点 tile：带量词的不变式或公理在浮点理论下求解器判不了")
         if src.id not in self.loads:
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
         ptr, arg_node, mask_node, x_shape = self.loads[src.id]
@@ -824,20 +871,21 @@ class Translator:
         if lane not in self.grid:
             raise TritonError(f"{fname} 的 axis={axis}：tile 没有这一维")
         shape = tuple(d for i, d in enumerate(x_shape) if i != axis)   # 与 Triton 一致：去掉这一维
-        # 结果是把 lane 换成循环变量 j 之后读到的那些元素的最大/最小值，与被归约的 lane 无关
+        # 结果只依赖把 lane 换成循环变量 j 之后读到的那些元素，与被归约的 lane 无关
+        ty = "f32" if self.is_float(src) else "int"
         replaying = self.inline or self.inline_view   # 内联重放：不产生语句，只给出依赖集合
         self.inline_view = True
         try:
-            _ptr, index, _index_shape, _offset = self.pointer_expr(arg_node)
+            _ptr, index, _index_shape, offset = self.pointer_expr(arg_node)
         finally:
             self.inline_view = False
         self.last_support = self.expr_support(index, arg_node) - {lane}
         if replaying:
             if src.id not in self.env:
                 raise TritonError(f"未定义的变量 {src.id}")
-            return "0", shape
+            return self.zero(ty), shape
         if self.spec_mode:
-            raise TritonError("tl.max / tl.min 不能出现在规约里")
+            raise TritonError(f"{fname} 不能出现在规约里")
         bound = self.grid[lane]
         is_max = fname == "tl.max"
         identity = "-2147483648" if is_max else "2147483647"
@@ -847,6 +895,8 @@ class Translator:
         def at(var):
             return _substitute(index, {lane: var})
 
+        if fname == "tl.sum":
+            return self._sum_loop(ptr, offset, lane, bound, shape, ty, res, k, tmp, at)
         self.emit(f"var {res}: int;")
         self.emit(f"var {k}: int;")
         self.emit(f"var {tmp}: int;")
@@ -877,6 +927,55 @@ class Translator:
         self.emit(f"  if ({tmp} {better} {res}) {{ {res} := {tmp}; }}")
         self.trace.append(("if", f"({tmp} {better} {res})",
                            [("assign", res, tmp, "int")], [("assign", res, res, "int")]))
+        self.emit(f"  {k} := {k} + 1;")
+        self.emit("}")
+        body_trace = self.trace[start:]
+        del self.trace[start:]
+        self.trace.append(("loop", k, bound, "1", body_trace))
+        return res, shape
+
+    def _sum_loop(self, ptr, offset, lane, bound, shape, ty, res, k, tmp, at):
+        """tl.sum 的循环：res 依次加上 mem[at(0)] … mem[at(bound-1)]，不变式是 res == __sum(mem, at(0), at(0) + k)。
+
+        __sum 是未解释函数，由两条公理刻画（见 SUM_DECLS）。公理里递归出现的位置换成另一个符号
+        __sum1，循环体里 assume 桥接等式 __sum1(mem, at(0), at(0) + k) == __sum(mem, at(0), at(0) + k)：
+        它只把"展开一步"用到的那个参数接上，求解器不会沿着"和的前缀"无限实例化下去。
+        """
+        if not _unit_step(offset, lane):
+            raise TritonError("tl.sum 暂只支持地址里 lane 步长为 1 的 tile")
+        mem = self.mem(ptr)
+        at0 = at("0")
+        sum_name, sum1_name = SUM_NAMES[ty]
+        self.used_sums.add(ty)
+        self.sum_ptrs.add(ptr)
+        bridge = f"{sum1_name}({mem}, {at0}, {at0} + {k}) == {sum_name}({mem}, {at0}, {at0} + {k})"
+        self.bridges.append(bridge)
+        self.emit(f"var {res}: {ty};")
+        self.emit(f"var {k}: int;")
+        self.emit(f"var {tmp}: {ty};")
+        self.emit(f"{res} := {self.zero(ty)};")
+        self.emit(f"{k} := 0;")
+        self.emit(f"while ({k} < {bound})")
+        self.emit(f"  invariant 0 <= {k} && {k} <= {bound};")
+        size = self.sizes.get(ptr)
+        if size is not None:
+            self.emit(f"  invariant forall j: int :: 0 <= j && j < {bound} ==>"
+                      f" 0 <= {at('j')} - {ptr} && {at('j')} - {ptr} < {size};")
+        total = f"{sum_name}({mem}, {at0}, {at0} + {k})"
+        self.emit(f"  invariant {f'samebits({res}, {total})' if ty == 'f32' else f'{res} == {total}'};")
+        for text in self.auto_invariants({res, k, tmp}, False):
+            self.emit(f"  invariant {text};")
+        self.emit("{")
+        start = len(self.trace)
+        self.emit(f"  assume {bridge};")   # 展开一步：__sum1 在循环变量的这个参数上等于 __sum
+        if size is not None:
+            cond = f"0 <= {at(k)} - {ptr} && {at(k)} - {ptr} < {size}"
+            self.emit(f"  assert {cond};")
+            self.trace.append(("assert", ptr, cond, self.src_line))
+        self.emit(f"  {tmp} := {mem}[{at(k)}];")
+        self.trace.append(("assign", tmp, f"{mem}[{at(k)}]", ty))
+        self.emit(f"  {res} := {res} + {tmp};")
+        self.trace.append(("assign", res, f"{res} + {tmp}", ty))
         self.emit(f"  {k} := {k} + 1;")
         self.emit("}")
         body_trace = self.trace[start:]
@@ -1121,8 +1220,28 @@ class Translator:
                                    [("assign", tmp, zero, ty)]))
             self.tainted.add(tmp)
             return tmp, shape
-        if fname in ("tl.max", "tl.min"):
+        if fname in ("tl.max", "tl.min", "tl.sum"):
             return self.eval_reduce(node, fname)
+        if fname == "sum":
+            if len(node.args) != 3:
+                raise TritonError("sum 需要 (指针, 下界, 上界) 三个参数")
+            ptr = node.args[0]
+            if not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
+                raise TritonError("sum 的第一个参数必须是指针参数")
+            if self.is_float(node.args[1]) or self.is_float(node.args[2]):
+                raise TritonError("sum 的下界和上界必须是整数")
+            if self.dtypes.get(ptr.id) == "f32":
+                raise TritonError("sum(p, a, b) 暂不支持 f32 指针：浮点求和在浮点理论下求解器判不了")
+            ty = "int"
+            # 下界、上界是相对指针的偏移，与 read(p, off) 一致
+            lo = f"({ptr.id} + {self.arith(node.args[1])})"
+            hi = f"({ptr.id} + {self.arith(node.args[2])})"
+            mem = self.mem(ptr.id)
+            if ptr.id in self.view_ptrs:
+                mem = f"{mem}_r"   # 只读视图：等于写之前的内存
+            self.used_sums.add(ty)
+            self.sum_ptrs.add(ptr.id)
+            return f"{SUM_NAMES[ty][0]}({mem}, {lo}, {hi})", ()
         if fname == "tl.full":
             if len(node.args) != 3:
                 raise TritonError("tl.full 需要 (形状, 值, dtype)")
@@ -1809,8 +1928,23 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     if overflow is not None and overflow not in OVERFLOW_RANGES and overflow != "f32":
         raise TritonError(f"overflow: 只支持 int32 / int64 / f32，遇到 {overflow!r}")
     fresh = ["mem == mem__old"] + (["memf == memf__old"] if floats else [])
+    # 只读视图：ensures 里读"没被写、且与所有被写指针声明了不重叠"的指针时，读写之前的内存
+    # （f32 指针总是这样读；int 指针只在用 sum(p, a, b) 时这样读）。视图与内存相等这件事
+    # 也要进循环不变式，所以先用空跑的结果把视图定下来。
+    probe_written = {a.ptr for a in probe.accesses if a.kind in ("store", "atomic")}
+    declared = {frozenset(pair) for pair in spec["disjoint"]}
+
+    def viewable(p, written, sum_ptrs):
+        return (p not in written and (dtypes.get(p) == "f32" or p in sum_ptrs)
+                and all(frozenset((p, q)) in declared for q in written))
+
+    def view_facts(ptrs):
+        return ((["memf_r == memf"] if any(dtypes.get(p) == "f32" for p in ptrs) else [])
+                + (["mem_r == mem"] if any(dtypes.get(p) != "f32" for p in ptrs) else []))
+
+    probe_views = {p for p in pointers if viewable(p, probe_written, probe.sum_ptrs)}
     pre_texts = [f"0 <= {v} && {v} < {grid[v]}" for v in grid]
-    pre_texts += fresh + requires + assumes
+    pre_texts += fresh + view_facts(probe_views) + requires + assumes
     body = Translator(pointers, consts, sizes, two_d=two_d,
                       overflow=OVERFLOW_RANGES.get(overflow),
                       float_check=(overflow == "f32"),
@@ -1824,9 +1958,9 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     # ensures 里读"没被写、且与所有被写指针声明了不重叠"的 f32 指针时，读只读视图 memf_r
     # （它等于写之前的 memf）。直接读写后的 memf 会让 Z3 在"读-写-读"上时快时慢。
     written = {a.ptr for a in stores}
-    declared = {frozenset(pair) for pair in spec["disjoint"]}
-    body.view_ptrs = {p for p in floats if p not in written
-                      and all(frozenset((p, q)) in declared for q in written)}
+    body.view_ptrs = {p for p in pointers if viewable(p, written, body.sum_ptrs)}
+    float_view = any(dtypes.get(p) == "f32" for p in body.view_ptrs)
+    int_view = any(dtypes.get(p) != "f32" for p in body.view_ptrs)
     for text in spec["ensures"]:
         for node in ast.walk(_parse_expr(text)):
             if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read") \
@@ -1851,11 +1985,12 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     decl += ["mem: [int]int", "mem__old: [int]int"]
     if floats:
         decl += ["memf: [int]f32", "memf__old: [int]f32"]
-    if body.view_ptrs:
+    if float_view:
         decl += ["memf_r: [int]f32"]
+    if int_view:
+        decl += ["mem_r: [int]int"]
     pre = [f"0 <= {v} && {v} < {grid[v]}" for v in grid_names]
-    pre += fresh + (["memf_r == memf"] if body.view_ptrs else []) \
-        + requires + assumes + disjoint_facts
+    pre += fresh + view_facts(body.view_ptrs) + requires + assumes + disjoint_facts
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ensures + frames]
@@ -1864,8 +1999,11 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     main.append(body_text)
     main.append("}")
     # main 此时是 [过程头, 规约…, "{", 函数体, "}"]，函数体第一行的行号是 len(main) - 2
-    line_maps = {f"{kernel.name}_lane": {n + len(main) - 2: src for n, src in body_lines.items()}}
-    procedures = [(f"{kernel.name}_lane", "\n".join(main))]
+    sum_decls = "".join(SUM_DECLS[ty] for ty in sorted(body.used_sums))
+    shift = sum_decls.count("\n") + 1 if sum_decls else 0
+    line_maps = {f"{kernel.name}_lane": {n + len(main) - 2 + shift: src
+                                         for n, src in body_lines.items()}}
+    procedures = [(f"{kernel.name}_lane", sum_decls + "\n".join(main))]
 
     # 旁条件：按分支组合逐条路径在内联模式下重放，拿到只含参数和网格变量的地址表达式
     inl_paths = []
@@ -2073,6 +2211,9 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     if floats:
         notes.append("f32 指针按 IEEE 754 单精度建模：+ - * / 就近舍入，比较遇 NaN 为假；"
                      "tl.maximum / tl.minimum 按 maxNum / minNum（只有一个操作数是 NaN 时返回另一个）。")
+    if body.used_sums:
+        notes.append("sum(p, a, b) 表示 p[a] + … + p[b-1]，按 lane 从小到大依次相加；"
+                     "tl.sum 的输入 tile 在地址里必须步长为 1，只支持 int 指针。")
     notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in pointers:
         if ptr not in sizes:

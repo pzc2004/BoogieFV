@@ -16,8 +16,8 @@ from fractions import Fraction
 
 import z3
 
-from .ast_nodes import (And, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred, Imp, Not,
-                      Num, Or, Quantifier, Select, Store, Var, free_vars, split_map_type)
+from .ast_nodes import (And, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred, FuncApp,
+                      Imp, Not, Num, Or, Quantifier, Select, Store, Var, free_vars, split_map_type)
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
@@ -79,8 +79,9 @@ def z3_sort(ty: str):
     return z3.ArraySort(z3_sort(key), z3_sort(value))
 
 
-def expr_type(e, env: dict) -> str:
+def expr_type(e, env: dict, funcs: dict = None) -> str:
     """表达式在类型环境 env 下的类型。整数字面量默认是 int，碰到 bv32 时跟着变成 bv32。"""
+    funcs = funcs or {}
     if isinstance(e, Num):
         return "int"
     if isinstance(e, FloatLit):
@@ -88,8 +89,10 @@ def expr_type(e, env: dict) -> str:
     if isinstance(e, Var):
         return env.get(e.name, "int")
     if isinstance(e, BinOp):
-        types = (expr_type(e.left, env), expr_type(e.right, env))
+        types = (expr_type(e.left, env, funcs), expr_type(e.right, env, funcs))
         return next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
+    if isinstance(e, FuncApp):
+        return funcs[e.name].ret
     if isinstance(e, Select):
         parts = split_map_type(expr_type(e.map, env))
         return parts[1] if parts else "int"
@@ -98,9 +101,10 @@ def expr_type(e, env: dict) -> str:
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
-def expr_smt(e, env: dict = None, expect: str = None) -> str:
+def expr_smt(e, env: dict = None, expect: str = None, funcs: dict = None) -> str:
     """算术表达式的 SMT-LIB 文本。expect 是上下文要求的类型，用来决定字面量按 int 还是 bv32 写。"""
     env = env or {}
+    funcs = funcs or {}
     if isinstance(e, Num):
         if expect and expect.startswith("bv") and expect[2:].isdigit():
             return f"(_ bv{e.value % (1 << int(expect[2:]))} {expect[2:]})"
@@ -110,63 +114,70 @@ def expr_smt(e, env: dict = None, expect: str = None) -> str:
     if isinstance(e, FloatLit):
         return float_smt(e.text, e.bits)
     if isinstance(e, BinOp):
-        ty = expr_type(e, env)
+        ty = expr_type(e, env, funcs)
         if ty == "f32":
-            return (f"({FP_BINOP[e.op]} RNE {expr_smt(e.left, env, ty)}"
-                    f" {expr_smt(e.right, env, ty)})")
+            return (f"({FP_BINOP[e.op]} RNE {expr_smt(e.left, env, ty, funcs)}"
+                    f" {expr_smt(e.right, env, ty, funcs)})")
         op = BV_BINOP[e.op] if ty.startswith("bv") else e.op
-        return f"({op} {expr_smt(e.left, env, ty)} {expr_smt(e.right, env, ty)})"
+        return f"({op} {expr_smt(e.left, env, ty, funcs)} {expr_smt(e.right, env, ty, funcs)})"
+    if isinstance(e, FuncApp):
+        decl = funcs[e.name]
+        args = " ".join(expr_smt(arg, env, pty, funcs) for arg, (_, pty) in zip(e.args, decl.params))
+        return f"({e.name} {args})"
     if isinstance(e, Select):
-        parts = split_map_type(expr_type(e.map, env))
+        parts = split_map_type(expr_type(e.map, env, funcs))
         key = parts[0] if parts else None
-        return f"(select {expr_smt(e.map, env)} {expr_smt(e.index, env, key)})"
+        return f"(select {expr_smt(e.map, env, None, funcs)} {expr_smt(e.index, env, key, funcs)})"
     if isinstance(e, Store):
-        parts = split_map_type(expr_type(e.map, env))
+        parts = split_map_type(expr_type(e.map, env, funcs))
         key, value = parts if parts else (None, None)
-        return (f"(store {expr_smt(e.map, env)} {expr_smt(e.index, env, key)}"
-                f" {expr_smt(e.value, env, value)})")
+        return (f"(store {expr_smt(e.map, env, None, funcs)} {expr_smt(e.index, env, key, funcs)}"
+                f" {expr_smt(e.value, env, value, funcs)})")
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
-def bexpr_smt(b, env: dict = None) -> str:
+def bexpr_smt(b, env: dict = None, funcs: dict = None) -> str:
     env = env or {}
+    funcs = funcs or {}
     if isinstance(b, BoolLit):
         return "true" if b.value else "false"
     if isinstance(b, BoolVar):
         return b.name
     if isinstance(b, Cmp):
-        types = (expr_type(b.left, env), expr_type(b.right, env))
+        types = (expr_type(b.left, env, funcs), expr_type(b.right, env, funcs))
         ty = next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
         if ty == "f32":
-            left, right = expr_smt(b.left, env, ty), expr_smt(b.right, env, ty)
+            left = expr_smt(b.left, env, ty, funcs)
+            right = expr_smt(b.right, env, ty, funcs)
             if b.op == "!=":
                 return f"(not (fp.eq {left} {right}))"
             return f"({FP_CMP[b.op]} {left} {right})"
         op = (BV_CMP if ty.startswith("bv") else CMP_OP)[b.op]
-        return f"({op} {expr_smt(b.left, env, ty)} {expr_smt(b.right, env, ty)})"
+        return f"({op} {expr_smt(b.left, env, ty, funcs)} {expr_smt(b.right, env, ty, funcs)})"
     if isinstance(b, FloatPred):
-        inner = expr_smt(b.expr, env, "f32")
+        inner = expr_smt(b.expr, env, "f32", funcs)
         if b.kind == "isnan":
             return f"(fp.isNaN {inner})"
         if b.kind == "isinf":
             return f"(fp.isInfinite {inner})"
         return f"(and (not (fp.isNaN {inner})) (not (fp.isInfinite {inner})))"
     if isinstance(b, BitsEq):
-        left, right = expr_smt(b.left, env, "f32"), expr_smt(b.right, env, "f32")
+        left = expr_smt(b.left, env, "f32", funcs)
+        right = expr_smt(b.right, env, "f32", funcs)
         return f"(= ((_ to_ieee_bv) {left}) ((_ to_ieee_bv) {right}))"
     if isinstance(b, And):
-        return f"(and {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
+        return f"(and {bexpr_smt(b.left, env, funcs)} {bexpr_smt(b.right, env, funcs)})"
     if isinstance(b, Or):
-        return f"(or {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
+        return f"(or {bexpr_smt(b.left, env, funcs)} {bexpr_smt(b.right, env, funcs)})"
     if isinstance(b, Not):
-        return f"(not {bexpr_smt(b.operand, env)})"
+        return f"(not {bexpr_smt(b.operand, env, funcs)})"
     if isinstance(b, Imp):
-        return f"(=> {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
+        return f"(=> {bexpr_smt(b.left, env, funcs)} {bexpr_smt(b.right, env, funcs)})"
     if isinstance(b, Quantifier):
         binders = " ".join(f"({name} {smt_sort(ty)})" for name, ty in b.vars)
         inner = dict(env)
         inner.update({name: ty for name, ty in b.vars})
-        return f"({b.kind} ({binders}) {bexpr_smt(b.body, inner)})"
+        return f"({b.kind} ({binders}) {bexpr_smt(b.body, inner, funcs)})"
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -176,13 +187,18 @@ def vc_script(vc: VC, extra=None, decls=None) -> str:
     names = set(free_vars(vc.formula))
     if extra is not None:
         names |= free_vars(extra)
+    funcs = vc.functions or {}
     decls_text = "\n".join(
         f"(declare-const {name} {smt_sort((decls or {}).get(name, 'int'))})"
         for name in sorted(names))
+    decls_text += "\n" + "\n".join(
+        f"(declare-fun {name} ({' '.join(smt_sort(ty) for _, ty in decl.params)})"
+        f" {smt_sort(decl.ret)})"
+        for name, decl in sorted(funcs.items()))
     env = decls or {}
-    script = f"{decls_text}\n(assert (not {bexpr_smt(vc.formula, env)}))\n"
+    script = f"{decls_text}\n(assert (not {bexpr_smt(vc.formula, env, funcs)}))\n"
     if extra is not None:
-        script += f"(assert {bexpr_smt(extra, env)})\n"
+        script += f"(assert {bexpr_smt(extra, env, funcs)})\n"
     return script
 
 
