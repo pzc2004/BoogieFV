@@ -56,6 +56,7 @@ SMT-LIB → Z3
 - `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较遇 NaN 为假；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
 - `assert`、`assume`、`havoc`；
 - `function` / `axiom`：未解释函数与公理（`function sum(m: [int]int, lo: int, hi: int): int;`、`axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;`），公理是每条 VC 的前提；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；
+- `ite(c, a, b)`：算术表达式里的条件选择；
 - map、数组读写和 `forall`/`exists` 量词。
 
 Boogie++ 面向通用代码验证，领域扩展是可选的前端层。首个领域扩展是 **Triton 子集前端**。
@@ -92,7 +93,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 一个文件里可以有多个内核。文件开头的 docstring 用 `launch:` 声明启动顺序：分号分隔阶段，阶段之间顺序执行，同一阶段里的内核并发执行。并发阶段里的内核，一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明它们不重叠；否则直接拒收并列出所有冲突的缓冲区。顺序启动的内核之间没有竞争。
 
-`tl.atomic_add` 只验证内存安全：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子写入的指针的最终内容是所有命中该地址的 lane 之和，原子操作的返回值取决于调度顺序，这两者都不能出现在 `ensures` 里。
+`tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子操作的返回值取决于调度顺序，不能出现在 `ensures` 里。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum(a, k)`，每一步把 `__asum` 展开一次；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
 
 二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
 
@@ -161,7 +162,7 @@ cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 
 ## 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（16 个内核，340 个变异体）见 `docs/mutation-output.txt`：263 个被验证器给出反例拒收，69 个被前端拒绝，8 个漏过。漏过的八个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 只验证内存安全、没有后条件，改掉下标算法不会被告警，所以不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（16 个内核，340 个变异体）见 `docs/mutation-output.txt`：263 个被验证器给出反例拒收，69 个被前端拒绝，8 个漏过。漏过的八个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 的功能规约里每个 lane 的贡献取自内核的原子加语句，规约不独立于实现，改掉下标算法不会被告警，所以不在这项统计里。
 
 ```bash
 uv run python tools/mutate.py            # 只跑验证器
@@ -224,7 +225,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **202 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **212 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

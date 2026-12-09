@@ -776,18 +776,81 @@ class TestTritonMultiKernel(unittest.TestCase):
 
 
 class TestTritonAtomic(unittest.TestCase):
-    def test_atomic_scatter_add_passes_safety(self):
+    FUNCTIONAL = ("    ensures: all(read(out_ptr, i) == old_read(out_ptr, i)"
+                  " + atomic_sum(out_ptr, i) for i in range(n_vocab))\n")
+
+    def safety_only(self):
+        """去掉功能规约的版本：只验证内存安全。"""
+        return "".join(line for line in source("atomic_scatter_add.py").splitlines(keepends=True)
+                       if not line.startswith("    ensures:"))
+
+    def test_atomic_scatter_add_passes(self):
         report, program = verify_triton(source("atomic_scatter_add.py"))
         self.assertEqual(report.status, "PASS")
-        # 原子操作之间不生成冲突旁条件；它与两次普通读取之间各有一条
+        # 原子操作之间不生成冲突旁条件；它与两次普通读取之间各有一条；功能规约在顺序化的整核过程里
+        self.assertEqual([name for name, _ in program.procedures],
+                         ["atomic_scatter_add_kernel_lane",
+                          "atomic_scatter_add_kernel_atomic",
+                          "atomic_scatter_add_kernel_indep_1_1",
+                          "atomic_scatter_add_kernel_indep_2_1"])
+        self.assertTrue(any("atomic_sum" in note for note in program.notes))
+
+    def test_safety_only_without_atomic_sum(self):
+        report, program = verify_triton(self.safety_only())
+        self.assertEqual(report.status, "PASS")
         self.assertEqual([name for name, _ in program.procedures],
                          ["atomic_scatter_add_kernel_lane",
                           "atomic_scatter_add_kernel_indep_1_1",
                           "atomic_scatter_add_kernel_indep_2_1"])
-        self.assertTrue(any("atomic" in note for note in program.notes))
+        self.assertTrue(any("只验证内存安全" in note for note in program.notes))
+
+    def test_malformed_functional_spec_rejected(self):
+        text = source("atomic_scatter_add.py").replace(
+            "old_read(out_ptr, i) + atomic_sum(out_ptr, i)", "old_read(out_ptr, i) + atomic_sum(out_ptr, i) + 1")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
+    def test_contribution_depending_on_atomic_result_rejected(self):
+        text = source("atomic_scatter_add.py").replace(
+            "    tl.atomic_add(out_ptr + idx, x, mask=mask)",
+            "    first = tl.atomic_add(out_ptr + idx, x, mask=mask)\n"
+            "    tl.atomic_add(out_ptr + idx, first, mask=mask)")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
+    def test_atomic_sum_must_be_a_balance(self):
+        # atomic_sum 目前只支持"最终值 = 旧值 + 贡献之和"这一种写法
+        text = source("atomic_scatter_add.py").replace(
+            "    ensures: all(read(out_ptr, i) == old_read(out_ptr, i)"
+            " + atomic_sum(out_ptr, i) for i in range(n_vocab))\n",
+            "    ensures: all(atomic_sum(out_ptr, i) >= 0 for i in range(n_vocab))\n")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
+    def test_atomic_sum_rejected(self):
+        cases = {
+            "atomic_sum 用在没被原子加写的指针上": self.safety_only().replace(
+                "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n",
+                "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n"
+                "    ensures: read(x_ptr, 0) == atomic_sum(x_ptr, 0)\n"),
+            "atomic_sum 的参数个数不对": source("atomic_scatter_add.py").replace(
+                "atomic_sum(out_ptr, i)", "atomic_sum(out_ptr)"),
+            "内核里还有 tl.store": source("atomic_scatter_add.py").replace(
+                "    tl.atomic_add(out_ptr + idx, x, mask=mask)",
+                "    tl.atomic_add(out_ptr + idx, x, mask=mask)\n    tl.store(x_ptr + offsets, x, mask=mask)"),
+            "浮点指针": source("atomic_scatter_add.py").replace(
+                "    size: out_ptr = n_vocab\n", "    dtype: out_ptr = f32\n    size: out_ptr = n_vocab\n"),
+            "没有声明 size": "".join(line for line in source("atomic_scatter_add.py").splitlines(keepends=True)
+                                 if not line.startswith("    size: out_ptr")),
+            "读写的指针没有声明不重叠": source("atomic_scatter_add.py").replace(
+                "    disjoint: x_ptr idx_ptr out_ptr\n", "    disjoint: x_ptr idx_ptr\n"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
 
     def test_ensures_cannot_read_atomic_written_pointer(self):
-        text = source("atomic_scatter_add.py").replace(
+        text = self.safety_only().replace(
             "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n",
             "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n"
             "    ensures: read(out_ptr, 0) == 0\n")

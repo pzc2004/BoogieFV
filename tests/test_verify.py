@@ -642,6 +642,54 @@ class TestFloat(unittest.TestCase):
                 verify_source(src)
 
 
+class TestIte(unittest.TestCase):
+    """ite(c, a, b)：算术表达式里的条件选择。"""
+
+    def verify(self, clauses, body, params="x: f32, y: f32", returns="r: f32"):
+        head = f"procedure f({params}) returns ({returns})\n"
+        return verify_source(head + "".join(f"  {c}\n" for c in clauses) + "{ " + body + " }")
+
+    def test_ite(self):
+        src = ("procedure f(x: int) returns (r: int)\n"
+               "  requires x >= 0;\n"
+               "  ensures r >= 0 && (x > 0 ==> r == x) && (x <= 0 ==> r == 0);\n"
+               "{ r := ite(x > 0, x, 0); }")
+        self.assertEqual(verify_source(src).status, "PASS")
+        src = ("procedure f(x: int) returns (r: int)\n"
+               "  requires true;\n"
+               "  ensures r == x;\n"
+               "{ r := ite(x > 0, x, 0); }")
+        self.assertEqual(verify_source(src).status, "FAIL")
+
+    def test_ite_with_old_and_bool_variable(self):
+        src = ("procedure f(x: int, b: bool) returns (r: int)\n"
+               "  requires true;\n"
+               "  ensures r == ite(old(x) < 0 || b, 1, 2);\n"
+               "{ r := ite(x < 0 || b, 1, 2); x := 5; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_ite_in_loop_and_map(self):
+        src = ("procedure f(a: [int]int, n: int) returns (s: int)\n"
+               "  requires n >= 0 && n <= 8;\n"
+               "  ensures s >= 0;\n"
+               "{ var i: int; i := 0; s := 0;\n"
+               "  while (i < n)\n"
+               "    invariant 0 <= i && i <= n;\n"
+               "    invariant s >= 0;\n"
+               "  { s := s + ite(a[i] > 0, a[i], 0); i := i + 1; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_float_ite(self):
+        report = self.verify(["requires x >= 0.0;", "ensures r >= 0.0;"],
+                             "r := ite(x > 0.0, x, 0.0);")
+        self.assertEqual(report.status, "PASS")
+
+    def test_type_errors(self):
+        for cond, then, other in (("x", "1", "2"), ("x > 0", "1", "1.5"), ("x > 0", "x", "true")):
+            with self.subTest(cond=cond, then=then), self.assertRaises(ParseError):
+                self.verify(["ensures r == x;"], f"r := ite({cond}, {then}, {other});")
+
+
 class TestFunctions(unittest.TestCase):
     """未解释函数与公理：function f(...): T;  axiom forall ... :: P;"""
 

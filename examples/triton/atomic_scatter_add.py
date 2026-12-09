@@ -13,6 +13,7 @@ def atomic_scatter_add_kernel(x_ptr, idx_ptr, out_ptr, n_elements, n_vocab, BLOC
     assumes: n_elements >= 0 and n_vocab >= 0
     assumes: n_elements <= n_programs0 * 128
     requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)
+    ensures: all(read(out_ptr, i) == old_read(out_ptr, i) + atomic_sum(out_ptr, i) for i in range(n_vocab))
     """
     pid = tl.program_id(axis=0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)

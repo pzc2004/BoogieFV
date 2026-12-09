@@ -19,8 +19,8 @@ ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在
 from dataclasses import dataclass
 
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
-                        BitsEq, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Not, Num,
-                        Old, Or,
+                        BitsEq, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
+                        Num, Old, Or,
                         Program,
                         Quantifier,
                         Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
@@ -153,6 +153,9 @@ def _rename_expr(e, mapping: dict):
         return _rename_expr(e.expr, {})   # 入口时的值：保持调用前的名字
     if isinstance(e, FuncApp):
         return FuncApp(e.name, [_rename_expr(arg, mapping) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(_rename(e.cond, mapping), _rename_expr(e.then, mapping),
+                   _rename_expr(e.else_, mapping))
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -164,6 +167,8 @@ def _old_names(b: BExpr) -> set:
         for node in _expr_nodes(e):
             if isinstance(node, Old):
                 out.update(m.name for m in _expr_nodes(node.expr) if isinstance(m, Var))
+            elif isinstance(node, Ite):
+                walk(node.cond)   # ite 的条件里也可能有 old(...)
 
     def walk(node):
         if isinstance(node, Cmp):
@@ -174,6 +179,10 @@ def _old_names(b: BExpr) -> set:
         elif isinstance(node, BitsEq):
             collect(node.left)
             collect(node.right)
+        elif isinstance(node, Ite):
+            walk(node.cond)
+            collect(node.then)
+            collect(node.else_)
         elif isinstance(node, (And, Or, Imp)):
             walk(node.left)
             walk(node.right)
@@ -203,6 +212,9 @@ def _expr_nodes(e):
     elif isinstance(e, FuncApp):
         for arg in e.args:
             yield from _expr_nodes(arg)
+    elif isinstance(e, Ite):
+        yield from _expr_nodes(e.then)
+        yield from _expr_nodes(e.else_)
 
 
 def _replace_old(b: BExpr, snaps: dict) -> BExpr:
@@ -233,6 +245,9 @@ def _replace_old_expr(e, snaps: dict):
         return BinOp(e.op, _replace_old_expr(e.left, snaps), _replace_old_expr(e.right, snaps))
     if isinstance(e, FuncApp):
         return FuncApp(e.name, [_replace_old_expr(arg, snaps) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(_replace_old(e.cond, snaps), _replace_old_expr(e.then, snaps),
+                   _replace_old_expr(e.else_, snaps))
     if isinstance(e, Select):
         return Select(_replace_old_expr(e.map, snaps), _replace_old_expr(e.index, snaps))
     if isinstance(e, Store):
@@ -250,6 +265,8 @@ def _snap(e, snaps: dict):
         return BinOp(e.op, _snap(e.left, snaps), _snap(e.right, snaps))
     if isinstance(e, FuncApp):
         return FuncApp(e.name, [_snap(arg, snaps) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(_replace_old(e.cond, snaps), _snap(e.then, snaps), _snap(e.else_, snaps))
     if isinstance(e, Select):
         return Select(_snap(e.map, snaps), _snap(e.index, snaps))
     if isinstance(e, Store):

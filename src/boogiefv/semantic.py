@@ -17,8 +17,8 @@ f32 是 IEEE 754 单精度浮点：+ - * / 按就近舍入（roundTiesToEven）�
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
-                        BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Not, Num,
-                        Old, Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
+                        BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
+                        Num, Old, Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
                         split_map_type)
 from .parser import ParseError
 
@@ -202,6 +202,11 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
         return "int"
     if isinstance(expr, FloatLit):
         return "f32"
+    if isinstance(expr, Ite):
+        _check_bexpr(expr.cond, declared, allow_old)
+        left = _type_of(expr.then, declared, allow_old)
+        right = _type_of(expr.else_, declared, allow_old)
+        return _unify(left, right, expr.then, expr.else_, "ite 的两个分支")
     if isinstance(expr, FuncApp):
         decl = _FUNCTIONS.get(expr.name)
         if decl is None:

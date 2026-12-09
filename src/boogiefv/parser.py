@@ -6,7 +6,7 @@ boogie_parser.BoogieParser 继承本类后补全。
 import re
 
 from .ast_nodes import (And, BExpr, BinOp, BitsEq, BoolLit, BoolVar, Cmp, Expr, FloatLit,
-                      FloatPred, FuncApp, Imp, Not, Num, Old, Or, Var)
+                      FloatPred, FuncApp, Imp, Ite, Not, Num, Old, Or, Var)
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
@@ -230,6 +230,15 @@ class Parser:
             inner = self.parse_aexpr()
             self.expect(")")
             return FloatPred(val, inner)
+        if kind == "id" and val == "ite" and self.peek()[1] == "(":
+            self.next()
+            cond = self.parse_bexpr()
+            self.expect(",")
+            then = self.parse_aexpr()
+            self.expect(",")
+            other = self.parse_aexpr()
+            self.expect(")")
+            return Ite(cond, then, other)
         if kind == "id" and val == "samebits" and self.peek()[1] == "(":
             self.next()
             left = self.parse_aexpr()

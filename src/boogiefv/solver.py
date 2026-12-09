@@ -17,7 +17,8 @@ from fractions import Fraction
 import z3
 
 from .ast_nodes import (And, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred, FuncApp,
-                      Imp, Not, Num, Or, Quantifier, Select, Store, Var, free_vars, split_map_type)
+                      Imp, Ite, Not, Num, Or, Quantifier, Select, Store, Var, free_vars,
+                      split_map_type)
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
@@ -93,6 +94,8 @@ def expr_type(e, env: dict, funcs: dict = None) -> str:
         return next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
     if isinstance(e, FuncApp):
         return funcs[e.name].ret
+    if isinstance(e, Ite):
+        return expr_type(e.then, env, funcs)
     if isinstance(e, Select):
         parts = split_map_type(expr_type(e.map, env))
         return parts[1] if parts else "int"
@@ -124,6 +127,10 @@ def expr_smt(e, env: dict = None, expect: str = None, funcs: dict = None) -> str
         decl = funcs[e.name]
         args = " ".join(expr_smt(arg, env, pty, funcs) for arg, (_, pty) in zip(e.args, decl.params))
         return f"({e.name} {args})"
+    if isinstance(e, Ite):
+        ty = expr_type(e, env, funcs)
+        return (f"(ite {bexpr_smt(e.cond, env, funcs)} {expr_smt(e.then, env, ty, funcs)}"
+                f" {expr_smt(e.else_, env, ty, funcs)})")
     if isinstance(e, Select):
         parts = split_map_type(expr_type(e.map, env, funcs))
         key = parts[0] if parts else None

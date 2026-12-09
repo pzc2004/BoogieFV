@@ -44,6 +44,14 @@ class FuncApp(Expr):
 
 
 @dataclass
+class Ite(Expr):
+    """ite(c, a, b)：c 为真时取 a，否则取 b（a、b 同类型）。"""
+    cond: "BExpr"   # BExpr 在下面定义
+    then: Expr
+    else_: Expr
+
+
+@dataclass
 class Old(Expr):
     """old(e)：过程入口时 e 的值。只出现在 ensures 里。"""
     expr: Expr
@@ -279,6 +287,8 @@ def names_expr(e: Expr) -> set:
         for arg in e.args:
             out |= names_expr(arg)
         return out
+    if isinstance(e, Ite):
+        return free_vars(e.cond) | names_expr(e.then) | names_expr(e.else_)
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -340,6 +350,9 @@ def subst_expr(e: Expr, var: str, replacement: Expr) -> Expr:
         return Old(subst_expr(e.expr, var, replacement))
     if isinstance(e, FuncApp):
         return FuncApp(e.name, [subst_expr(arg, var, replacement) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(subst(e.cond, var, replacement), subst_expr(e.then, var, replacement),
+                   subst_expr(e.else_, var, replacement))
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -362,6 +375,9 @@ def rename_expr(e: Expr, name: str, fresh: str) -> Expr:
         return Old(rename_expr(e.expr, name, fresh))
     if isinstance(e, FuncApp):
         return FuncApp(e.name, [rename_expr(arg, name, fresh) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(rename_bound(e.cond, name, fresh), rename_expr(e.then, name, fresh),
+                   rename_expr(e.else_, name, fresh))
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -435,6 +451,27 @@ def subst(b: BExpr, var: str, replacement: Expr) -> BExpr:
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
+def _subst_bool_expr(e: Expr, var: str, cond: BExpr) -> Expr:
+    """算术表达式里的 ite 条件可能含 bool 变量：递归代入。"""
+    if isinstance(e, (Num, FloatLit, Var)):
+        return e
+    if isinstance(e, BinOp):
+        return BinOp(e.op, _subst_bool_expr(e.left, var, cond), _subst_bool_expr(e.right, var, cond))
+    if isinstance(e, Select):
+        return Select(_subst_bool_expr(e.map, var, cond), _subst_bool_expr(e.index, var, cond))
+    if isinstance(e, Store):
+        return Store(_subst_bool_expr(e.map, var, cond), _subst_bool_expr(e.index, var, cond),
+                     _subst_bool_expr(e.value, var, cond))
+    if isinstance(e, Old):
+        return Old(_subst_bool_expr(e.expr, var, cond))
+    if isinstance(e, FuncApp):
+        return FuncApp(e.name, [_subst_bool_expr(arg, var, cond) for arg in e.args])
+    if isinstance(e, Ite):
+        return Ite(subst_bool(e.cond, var, cond), _subst_bool_expr(e.then, var, cond),
+                   _subst_bool_expr(e.else_, var, cond))
+    raise TypeError(f"未知表达式节点: {e!r}")
+
+
 def subst_bool(b: BExpr, var: str, cond: BExpr) -> BExpr:
     """把 b 中自由出现的 bool 变量 var 换成 cond，必要时给量词改名以避免变量捕获。"""
     if isinstance(b, BoolLit):
@@ -442,9 +479,11 @@ def subst_bool(b: BExpr, var: str, cond: BExpr) -> BExpr:
     if isinstance(b, BoolVar):
         return cond if b.name == var else b
     if isinstance(b, Cmp):
-        return b  # 算术比较里不会出现布尔变量
-    if isinstance(b, (FloatPred, BitsEq)):
-        return b  # 浮点谓词里不会出现布尔变量
+        return Cmp(b.op, _subst_bool_expr(b.left, var, cond), _subst_bool_expr(b.right, var, cond))
+    if isinstance(b, FloatPred):
+        return FloatPred(b.kind, _subst_bool_expr(b.expr, var, cond))
+    if isinstance(b, BitsEq):
+        return BitsEq(_subst_bool_expr(b.left, var, cond), _subst_bool_expr(b.right, var, cond))
     if isinstance(b, (And, Or, Imp)):
         return type(b)(subst_bool(b.left, var, cond), subst_bool(b.right, var, cond))
     if isinstance(b, Not):

@@ -70,6 +70,7 @@ class Access:
     path: tuple = ()     # 到达这次访存要经过的分支条件（Boogie++ 布尔文本）
     offset: str = ""     # 相对指针的偏移（Boogie++ 文本，不含指针参数本身）
     support: frozenset = None   # 这次写入依赖哪些 (pid, lane) 变量；None 表示全都依赖
+    value: str = ""             # 写入的值（原子加用），内联文本
 
 
 @dataclass
@@ -491,6 +492,8 @@ class Translator:
         self.used_sums = set()                 # 用到的求和函数："int" / "f32"
         self.sum_ptrs = set()                  # tl.sum 的输入指针与规约里 sum(p, a, b) 的指针
         self.bridges = []                      # tl.sum 循环体里 assume 的桥接等式（只用于说明）
+        self.atomic_ptrs = set()               # 被 tl.atomic_add 写入的指针
+        self.atomic_total = ""                 # 原子加的总 lane 数：n_programs0 * BLOCK
         self.float_check = float_check         # 浮点溢出检查：每个浮点运算的结果必须是有限值
         self.inline = inline
         self.two_d = two_d
@@ -1200,7 +1203,7 @@ class Translator:
             shape = _broadcast(value_shape, index_shape)
             mask, mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
             self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
-                                        tuple(self.path_conds), offset))
+                                        tuple(self.path_conds), offset, None, value))
             if self.inline or self.inline_view:
                 self.inline_stores += 1
                 return self.zero(ty), shape
@@ -1242,6 +1245,17 @@ class Translator:
             self.used_sums.add(ty)
             self.sum_ptrs.add(ptr.id)
             return f"{SUM_NAMES[ty][0]}({mem}, {lo}, {hi})", ()
+        if fname == "atomic_sum":
+            if len(node.args) != 2:
+                raise TritonError("atomic_sum 需要 (指针, 地址) 两个参数")
+            ptr = node.args[0]
+            if not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
+                raise TritonError("atomic_sum 的第一个参数必须是指针参数")
+            if ptr.id not in self.atomic_ptrs:
+                raise TritonError(f"atomic_sum 只能用在被 tl.atomic_add 写入的指针上：{ptr.id} 没有被原子加写入")
+            if self.is_float(node.args[1]):
+                raise TritonError("atomic_sum 的地址必须是整数")
+            return f"__asum(({ptr.id} + {self.arith(node.args[1])}), {self.atomic_total})", ()
         if fname == "tl.full":
             if len(node.args) != 3:
                 raise TritonError("tl.full 需要 (形状, 值, dtype)")
@@ -1844,6 +1858,126 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
     return ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
 
 
+def _is_atomic_balance(text: str, ptr: str) -> bool:
+    """ensures 里的每个 atomic_sum(p, e) 是否都写成 read(p, e) == old_read(p, e) + atomic_sum(p, e)。
+
+    外面可以套 all(... for i in range(...)) 这样的有界量词。
+    """
+    node = _parse_expr(text)
+
+    def call(n, name):
+        return (isinstance(n, ast.Call) and _func_name(n.func) == name and len(n.args) == 2
+                and isinstance(n.args[0], ast.Name) and n.args[0].id == ptr)
+
+    balanced = set()
+    for sub in ast.walk(node):
+        if not (isinstance(sub, ast.Compare) and len(sub.ops) == 1 and isinstance(sub.ops[0], ast.Eq)):
+            continue
+        left, right = sub.left, sub.comparators[0]
+        if not (isinstance(right, ast.BinOp) and isinstance(right.op, ast.Add)):
+            continue
+        if call(left, "read") and call(right.left, "old_read") and call(right.right, "atomic_sum") \
+                and ast.dump(right.left.args[1]) == ast.dump(left.args[1]) \
+                == ast.dump(right.right.args[1]):
+            balanced.add(id(right.right))
+    total = sum(1 for sub in ast.walk(node)
+                if isinstance(sub, ast.Call) and _func_name(sub.func) == "atomic_sum")
+    return total > 0 and len(balanced) == total
+
+
+def _check_atomic_functional(kernel, body, dtypes, sizes, declared, grid):
+    """atomic_sum 功能规约目前只支持：只用原子加写入、没有循环、一维 grid、一个被写的 int 指针。"""
+    if any(isinstance(n, ast.Call) and _func_name(n.func) == "tl.store" for n in ast.walk(kernel)):
+        raise TritonError("atomic_sum 暂只支持只用 tl.atomic_add 写入的内核（没有 tl.store）")
+    if any(isinstance(n, ast.For) for n in ast.walk(kernel)):
+        raise TritonError("atomic_sum 暂不支持带循环的内核")
+    if set(grid) != {"__pid0", "__lane0"}:
+        raise TritonError("atomic_sum 暂只支持一维 grid 的内核")
+    atomic = sorted({a.ptr for a in body.accesses if a.kind == "atomic"})
+    if len(atomic) != 1:
+        raise TritonError("atomic_sum 暂只支持恰好一个被 tl.atomic_add 写入的指针")
+    ptr = atomic[0]
+    if ptr not in sizes:
+        raise TritonError(f"atomic_sum 需要先用 size: 声明 {ptr} 的大小")
+    if dtypes.get(ptr) == "f32":
+        raise TritonError("atomic_sum 暂不支持浮点指针：浮点加法不满足结合律，结果取决于执行顺序")
+    for a in body.accesses:
+        if a.kind == "load" and a.ptr != ptr and frozenset((a.ptr, ptr)) not in declared:
+            raise TritonError(f"atomic_sum 需要用 disjoint: 声明 {a.ptr} 与 {ptr} 不重叠")
+        if a.kind == "atomic" and any(re.search(r"\b" + re.escape(name) + r"\b", a.value)
+                                       for name in body.tainted):
+            raise TritonError("atomic_sum 暂不支持依赖前一次 tl.atomic_add 返回值的贡献："
+                              "那个值取决于执行顺序")
+
+
+def _atomic_procedure(name, scalars, scalar_decl, dtypes, sizes, grid, assumes, disjoint_facts,
+                      requires, ensures, body_text, inl_paths, ptr):
+    """顺序化的整核过程：把 (pid, lane) 按固定顺序逐个执行一遍逐 lane 的读-改-写。
+
+    未解释函数 __asum(a, k) 是"前 k 个 lane 对地址 a 的贡献之和"：循环不变式说 mem[a] 等于旧值加上
+    __asum1(a, k)，每一步用 assume 的公理把它展开一次（递归出现的位置是 __asum1，避免无限展开）。
+    因为 int 加法可交换，顺序化的结果与原子操作的真实执行顺序无关。
+    """
+    block = grid["__lane0"]
+    total = f"(n_programs0 * {block})"
+    k = "__k"
+    decode = {"__pid0": f"({k} div {block})", "__lane0": f"({k} mod {block})"}
+    terms = []
+    for path in inl_paths:
+        for a in path.accesses:
+            if a.kind != "atomic":
+                continue
+            cond = " && ".join(f"({c})" for c in list(a.path) + ([a.mask] if a.mask else [])) or "true"
+            terms.append(_substitute(f"ite(({cond}) && ({a.index} == a), {a.value}, 0)", decode))
+    contrib = " + ".join(terms) or "0"
+    size = sizes[ptr]
+    lane_requires = " && ".join(f"({text})" for text in requires)
+    decl = [scalar_decl(p) for p in scalars] + ["__pid0: int", "__lane0: int", "n_programs0: int",
+                                               "n_programs1: int", "mem: [int]int", "mem__old: [int]int"]
+    pre = [f"0 <= __pid0 && __pid0 < n_programs0", f"0 <= __lane0 && __lane0 < {block}",
+           "mem == mem__old"] + assumes + disjoint_facts
+    pre.append(f"forall a: int :: __asum1(a, {total}) == __asum(a, {total})")
+    frame = f"forall a: int :: a < {ptr} || {ptr} + {size} <= a ==> mem[a] == mem__old[a]"
+    # 每个 lane 的前条件：第 j 个 lane 就是 (j div BLOCK, j mod BLOCK)
+    lane_inv = (f"forall j: int :: 0 <= j && j < {total} ==> "
+                f"({_substitute(lane_requires, {'__pid0': f'(j div {block})', '__lane0': f'(j mod {block})'})})"
+                if lane_requires else None)
+    if lane_inv:
+        pre.append(lane_inv)
+    out = ["function __asum(a: int, k: int): int;", "function __asum1(a: int, k: int): int;",
+           f"procedure {name}_atomic({', '.join(decl)})"]
+    out += [f"  requires {c};" for c in pre]
+    out += [f"  ensures {c};" for c in ensures + [frame]]
+    out.append("{")
+    out.append("  assume forall a: int :: __asum1(a, 0) == 0;")
+    out.append(f"  var {k}: int;")
+    out.append(f"  {k} := 0;")
+    out.append(f"  while ({k} < {total})")
+    out.append(f"    invariant 0 <= {k} && {k} <= {total};")
+    out.append(f"    invariant forall a: int :: {ptr} <= a && a < {ptr} + {size} ==>"
+               f" mem[a] == mem__old[a] + __asum1(a, {k});")
+    out.append(f"    invariant {frame};")
+    out.append(f"    invariant forall a: int :: __asum1(a, {total}) == __asum(a, {total});")
+    if lane_inv:
+        out.append(f"    invariant {lane_inv};")
+    for text in assumes + disjoint_facts:
+        out.append(f"    invariant {text};")
+    out.append("  {")
+    # 展开一步的公理与桥接等式都针对当前这一轮的 __k，所以放在循环体里 assume
+    out.append(f"    assume forall a: int :: 0 <= {k} && {k} < {total} ==>"
+               f" __asum1(a, {k} + 1) == __asum(a, {k}) + ({contrib});")
+    out.append(f"    assume forall a: int :: __asum1(a, {k}) == __asum(a, {k});")   # 桥接：展开一步
+    out.append(f"    __pid0 := {k} div {block};")
+    out.append(f"    __lane0 := {k} mod {block};")
+    if lane_requires:
+        out.append(f"    assume {_substitute(lane_requires, decode)};")   # 当前 lane 的前条件
+    out.append(body_text)
+    out.append(f"    {k} := {k} + 1;")
+    out.append("  }")
+    out.append("}")
+    return "\n".join(out)
+
+
 def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram:
     two_d = _uses_two_d(kernel)
     params = [a.arg for a in kernel.args.args]
@@ -1958,15 +2092,26 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     # ensures 里读"没被写、且与所有被写指针声明了不重叠"的 f32 指针时，读只读视图 memf_r
     # （它等于写之前的 memf）。直接读写后的 memf 会让 Z3 在"读-写-读"上时快时慢。
     written = {a.ptr for a in stores}
+    # ensures 里用 atomic_sum(p, i) 时，功能规约放到顺序化的整核过程里证明（见 _atomic_procedure）
+    functional = any("atomic_sum(" in text for text in spec["ensures"])
+    if functional:
+        _check_atomic_functional(kernel, body, dtypes, sizes, declared, grid)
+        for text in spec["ensures"]:
+            if "atomic_sum(" in text and not _is_atomic_balance(text, next(iter(atomic_ptrs))):
+                raise TritonError("atomic_sum(p, i) 目前只能写成 read(p, i) == old_read(p, i)"
+                                  " + atomic_sum(p, i)：它说明每个地址的最终值等于旧值加上命中它的贡献之和")
+        body.atomic_ptrs = set(atomic_ptrs)
+        body.atomic_total = f"(n_programs0 * {grid['__lane0']})"
     body.view_ptrs = {p for p in pointers if viewable(p, written, body.sum_ptrs)}
     float_view = any(dtypes.get(p) == "f32" for p in body.view_ptrs)
     int_view = any(dtypes.get(p) != "f32" for p in body.view_ptrs)
     for text in spec["ensures"]:
         for node in ast.walk(_parse_expr(text)):
             if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read") \
-                    and isinstance(node.args[0], ast.Name) and node.args[0].id in atomic_ptrs:
+                    and isinstance(node.args[0], ast.Name) and node.args[0].id in atomic_ptrs \
+                    and not functional:
                 raise TritonError(f"指针 {node.args[0].id} 被 tl.atomic_add 写入，最终内容取决于"
-                                  f"调度顺序，不能出现在 ensures 里")
+                                  f"调度顺序，不能出现在 ensures 里（用 atomic_sum 给出功能规约）")
             if isinstance(node, ast.Name) and node.id in body.tainted:
                 raise TritonError("tl.atomic_add 的返回值取决于调度顺序，不能出现在 ensures 里")
     body.spec_mode = True
@@ -1993,7 +2138,7 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     pre += fresh + view_facts(body.view_ptrs) + requires + assumes + disjoint_facts
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
-    main += [f"  ensures {c};" for c in ensures + frames]
+    main += [f"  ensures {c};" for c in ([] if functional else ensures) + frames]
     main.append("{")
     body_text, body_lines = _render(body.stmts)
     main.append(body_text)
@@ -2018,6 +2163,14 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
             raise TritonError("要求每条路径上每个指针参数最多写一次（tl.atomic_add 不受限）")
         inl_paths.append(path)
     inl = inl_paths[0]
+    if functional:
+        atomic_name = f"{kernel.name}_atomic"
+        atomic_line = next(a.line for a in body.accesses if a.kind == "atomic")
+        atomic_text = _atomic_procedure(kernel.name, scalars, scalar_decl, dtypes, sizes, grid,
+                                        assumes, disjoint_facts, requires, ensures, body_text,
+                                        inl_paths, atomic_ptrs.pop())
+        procedures.append((atomic_name, atomic_text))
+        line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
     # 内存图只在地址依赖读入的数据、或前条件提到内存时才需要声明。
     texts = [text for path in inl_paths for a in path.accesses
@@ -2199,7 +2352,13 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     if two_d:
         notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
                      "SMT 求解器无法判定。")
-    if any(a.kind == "atomic" for a in inl_stores):
+    if functional:
+        notes.append("atomic_sum(p, i) 表示内核里所有命中 p + i 的 tl.atomic_add 的贡献之和。功能规约按顺序化验证："
+                     "把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，证明每个地址的最终值等于旧值"
+                     "加上这些贡献之和、没有改到别处（int 加法可交换，与实际执行顺序无关）；"
+                     "贡献的地址和值取自内核的原子加语句，规约本身不对它们另提要求；"
+                     "原子操作的返回值仍不在验证范围内。")
+    elif any(a.kind == "atomic" for a in inl_stores):
         notes.append("tl.atomic_add 只验证内存安全：越界，以及与非原子读写之间没有冲突；"
                      "原子写入的指针的最终内容与原子操作的返回值不在验证范围内。")
     if overflow == "f32":
