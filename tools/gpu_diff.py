@@ -208,6 +208,19 @@ def run_scatter_add(kernel, n, rng):
     return count_bad(out, expected)
 
 
+def run_window_sum(kernel, n, rng):
+    """窗口为 4 的滑动求和：循环里每轮写同一个地址。"""
+    x = random_values(n + 3, rng)
+    dx, dout = to_device(x), to_device(padded(n, rng))
+    kernel[(triton.cdiv(n, 4),)](dx, dout, n, BLOCK=4)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != sum(x[i:i + 4]))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
 def run_multi_kernel(kernels, n, rng):
     """multi_kernel.py：第一阶段 scale，第二阶段 add 与 relu（读写不同的缓冲区）。"""
     x, y = random_values(n, rng), random_values(n, rng)
@@ -303,6 +316,7 @@ CASES = [
     ("scatter_add", "scatter_add_kernel", run_scatter_add, "丢更新", VECTOR),
     ("maxpool1d", "maxpool1d_kernel", run_maxpool1d, "一致", VECTOR),
     ("atomic_scatter_add", "atomic_scatter_add_kernel", run_scatter_add, "一致", VECTOR),
+    ("loop_store", "window_sum_kernel", run_window_sum, "一致", VECTOR),
 ]
 
 

@@ -93,6 +93,12 @@ atomic_scatter_add   127                 0 处不符  一致 OK
 atomic_scatter_add   128                 0 处不符  一致 OK
 atomic_scatter_add   129                 0 处不符  一致 OK
 atomic_scatter_add  1000                 0 处不符  一致 OK
+loop_store             0                 0 处不符  一致 OK
+loop_store             1                 0 处不符  一致 OK
+loop_store           127                 0 处不符  一致 OK
+loop_store           128                 0 处不符  一致 OK
+loop_store           129                 0 处不符  一致 OK
+loop_store          1000                 0 处不符  一致 OK
 multi_kernel           0                 0 处不符  一致 OK
 multi_kernel           1                 0 处不符  一致 OK
 multi_kernel         127                 0 处不符  一致 OK
@@ -100,4 +106,4 @@ multi_kernel         128                 0 处不符  一致 OK
 multi_kernel         129                 0 处不符  一致 OK
 multi_kernel        1000                 0 处不符  一致 OK
 
-共 99 组，0 组不符期望
+共 105 组，0 组不符期望

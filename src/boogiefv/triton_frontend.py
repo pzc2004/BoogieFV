@@ -17,7 +17,8 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 - 参数：指针（默认按 _ptr 后缀识别，或用 pointers: 列出）、int 标量、
   tl.constexpr 常量（必须用 const: 给出具体值，覆盖性证明需要）。
 - 语句：赋值、if/else、tl.load、tl.store、tl.atomic_add、tl.where、pass、
-  for k in range(...)（必须给出 invariant: 提示；循环体里不能有 tl.store）。
+  for k in range(...)（必须给出 invariant: 提示；循环体里可以 tl.store，但地址和掩码不能
+  依赖循环变量或循环里赋值的变量；循环体里读取的指针不能再被写入）。
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标、
   tl.full、tl.maximum / tl.minimum；规约里可以用 all(条件 for j in range(a, b)) 和
@@ -304,7 +305,15 @@ def _path_decisions(stmts, limit=16):
     """枚举内核体的全部分支组合。每条路径是一串 True/False，顺序与重放时遇到 if 的顺序一致。"""
     results = [[]]
     for stmt in stmts:
-        if isinstance(stmt, ast.If):
+        if isinstance(stmt, ast.For):
+            expanded = []
+            for prefix in results:
+                for tail in _path_decisions(stmt.body):
+                    expanded.append(prefix + tail)
+            results = expanded
+            if len(results) > limit:
+                raise TritonError(f"分支组合超过 {limit} 条")
+        elif isinstance(stmt, ast.If):
             expanded = []
             for prefix in results:
                 for decision in (True, False):
@@ -330,7 +339,8 @@ class Translator:
 
     def __init__(self, pointers, consts, sizes, inline=False, two_d=False,
                  freeze_at_load=False, decisions=None, overflow=None,
-                 invariants=None, single_loop=True, preconditions=None):
+                 invariants=None, single_loop=True, preconditions=None,
+                 disjoint_facts=None):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
@@ -348,13 +358,16 @@ class Translator:
         self.invariants = list(invariants or [])   # [(循环变量或 None, 表达式文本)]
         self.single_loop = single_loop
         self.preconditions = list(preconditions or [])   # 逐 lane 过程的前条件文本
+        self.disjoint_facts = list(disjoint_facts or [])  # disjoint: 声明的区间不重叠
         self.defs = {}           # 变量名 -> (定义它的表达式, "int" | "flag")，循环入口处成立
         self.params = set()
         self.poisoned = set()      # 内联重放时跳过的循环里赋值的变量：之后不能用在地址或掩码里
         self.inline_stores = 0     # 内联重放里已经遇到几次写入
         self.tainted = set()       # 原子操作的返回值：取决于调度顺序，不能进规约
-        self.loop_loads = set()    # 被跳过的循环体里读取过的指针
-        self.loop_depth = 0
+        self.loop_loads = set()    # 循环体里读取过的指针
+        self.loop_names = []       # 内联重放时所处的循环：循环变量与循环里赋值的变量
+        self.check_poison = False  # 正在算地址、掩码或分支条件：这时不允许用上面那些变量
+        self.relaxed = False       # 循环里的读取：地址可以随迭代变化，不检查
         self.spec_mode = False
         self.stmts = []       # (Boogie++ 文本, 内核源码行号)
         self.src_line = 0     # 当前正在翻译的内核语句的行号
@@ -422,8 +435,8 @@ class Translator:
         if isinstance(node, ast.Name):
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
-            if node.id in self.poisoned:
-                raise TritonError(f"循环里赋值的变量 {node.id} 不能用在循环之后的访存地址或掩码里")
+            if self.check_poison and node.id in self.poisoned:
+                raise TritonError(f"循环变量或循环里赋值的变量 {node.id} 不能用在写入地址或掩码里")
             text, kind, shape = self.env[node.id]
             if kind != "int":
                 raise TritonError(f"布尔变量 {node.id} 不能用在算术表达式里")
@@ -502,8 +515,8 @@ class Translator:
         if isinstance(node, ast.Name):
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
-            if node.id in self.poisoned:
-                raise TritonError(f"循环里赋值的变量 {node.id} 不能用在循环之后的访存地址或掩码里")
+            if self.check_poison and node.id in self.poisoned:
+                raise TritonError(f"循环变量或循环里赋值的变量 {node.id} 不能用在写入地址或掩码里")
             text, kind, shape = self.env[node.id]
             if kind == "flag":
                 return f"({text} == 1)", shape
@@ -613,11 +626,28 @@ class Translator:
         for term in terms:
             if term is bases[0]:
                 continue
-            text, term_shape = self.eval_arith(term)
+            if not self.relaxed:
+                self.check_poison = True
+            try:
+                text, term_shape = self.eval_arith(term)
+            finally:
+                self.check_poison = False
             parts.append(text)
             shape = _broadcast(shape, term_shape)
         offset = " + ".join(parts)
         return ptr, f"({ptr} + {offset})", shape, offset
+
+    def eval_mask(self, mask_node, index_shape):
+        """掩码：形状要与地址一致；内联重放时不允许依赖循环变量或循环里赋值的变量。"""
+        if mask_node is None:
+            return None, ()
+        self.check_poison = True
+        try:
+            mask, mask_shape = self.eval_bool(mask_node)
+        finally:
+            self.check_poison = False
+        _broadcast(mask_shape, index_shape)
+        return mask, mask_shape
 
     def bounds_assert(self, ptr, index, mask):
         size = self.sizes.get(ptr)
@@ -660,12 +690,18 @@ class Translator:
                 return "0", ()
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
+            if self.inline and self.loop_names:
+                # 循环里的读取：地址可以随迭代变化，不进旁条件，只记下读了哪个指针
+                self.check_poison, self.relaxed = False, True
+                try:
+                    ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
+                finally:
+                    self.relaxed = False
+                self.loop_loads.add(ptr)
+                return "0", index_shape
             ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
             mask_node = self.keyword(node, "mask")
-            mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
-                                else (None, ()))
-            if mask is not None:
-                _broadcast(mask_shape, index_shape)
+            mask, mask_shape = self.eval_mask(mask_node, index_shape)
             other_node = self.keyword(node, "other")
             other, other_shape = (self.eval_arith(other_node) if other_node is not None
                                   else ("0", ()))
@@ -711,11 +747,7 @@ class Translator:
             ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
             value, value_shape = self.eval_arith(node.args[1])
             shape = _broadcast(value_shape, index_shape)
-            mask_node = self.keyword(node, "mask")
-            mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
-                                else (None, ()))
-            if mask is not None:
-                _broadcast(mask_shape, index_shape)
+            mask, mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
             self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
                                         tuple(self.path_conds), offset))
             if self.inline:
@@ -799,26 +831,12 @@ class Translator:
     def store(self, call):
         if self.frozen:
             return
-        if self.loop_depth:
-            raise TritonError("暂不支持循环体内的 tl.store：旁条件无法覆盖循环里的写入")
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
         ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
-        if self.inline:
-            # 内联重放只需要值的形状：循环里赋值的变量可以出现在值里，不能出现在地址和掩码里
-            saved, self.poisoned = self.poisoned, set()
-            try:
-                value, value_shape = self.eval_arith(call.args[1])
-            finally:
-                self.poisoned = saved
-        else:
-            value, value_shape = self.eval_arith(call.args[1])
+        value, value_shape = self.eval_arith(call.args[1])
         _broadcast(value_shape, index_shape)
-        mask_node = self.keyword(call, "mask")
-        mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
-                            else (None, ()))
-        if mask is not None:
-            _broadcast(mask_shape, index_shape)
+        mask, mask_shape = self.eval_mask(self.keyword(call, "mask"), index_shape)
         if ptr in self.loop_loads:
             raise TritonError(f"循环体内读取了 {ptr}，循环外又写入 {ptr}，无法生成读写独立旁条件")
         self.accesses.append(Access("store", ptr, index, mask, self.src_line,
@@ -868,13 +886,14 @@ class Translator:
             if var in assigned:
                 raise TritonError(f"循环变量 {var} 不能在循环体里赋值")
             if self.inline:
-                # 旁条件不重放循环体：循环里赋值的变量之后不能用，循环里的读取单独记下来
+                # 旁条件只重放一遍循环体：循环里的读取不参与旁条件（地址随迭代变化），
+                # 循环里的写入要求地址和掩码与迭代无关；循环里赋值的变量之后不能用。
                 self.poisoned |= set(assigned) | {var}
-                for inner in ast.walk(ast.Module(body=node.body, type_ignores=[])):
-                    if isinstance(inner, ast.Call) and _func_name(inner.func) == "tl.load" \
-                            and inner.args:
-                        self.loop_loads |= {n.id for n in ast.walk(inner.args[0])
-                                            if isinstance(n, ast.Name) and n.id in self.pointers}
+                self.env[var] = (var, "int", ())   # 循环变量在内联重放里只是一个符号名
+                self.loop_names.append(set(assigned) | {var})
+                for inner_stmt in node.body:
+                    self.stmt(inner_stmt)
+                self.loop_names.pop()
                 return
             hints = [text for name, text in self.invariants
                      if name == var or (name is None and self.single_loop)]
@@ -909,9 +928,16 @@ class Translator:
                                      f" && ((({name} == 1)) ==> (({text})))")
                 else:
                     inv_texts.append(f"({name} == {text})")
-            # 循环体不改写前条件里用到的变量，也不写内存（循环体内不允许 tl.store），
-            # 所以这些前条件在循环里一直成立，自动补进不变式
-            inv_texts += [text for text in self.preconditions if not mentions_loop(text)]
+            # 循环体不改写前条件里用到的变量，所以这些前条件在循环里一直成立，自动补进不变式。
+            # 循环体写内存时，涉及内存的前条件（mem == mem__old）不再成立，不补；
+            # disjoint: 声明的区间不重叠则要补上：证明循环里的写入不影响不变式里读到的其他地址。
+            writes_mem = any(isinstance(n, ast.Call) and _func_name(n.func) in ("tl.store", "tl.atomic_add")
+                             for n in ast.walk(ast.Module(body=node.body, type_ignores=[])))
+            inv_texts += [text for text in self.preconditions
+                          if not mentions_loop(text)
+                          and not (writes_mem and re.search(r"\bmem(__old)?\b", text))]
+            if writes_mem:
+                inv_texts += self.disjoint_facts
             # 布尔 tile 用 0/1 整数表示：循环入口处它们只能是 0 或 1，这条也自动补进不变式
             inv_texts += [f"({text} == 0 || {text} == 1)"
                           for text, kind, _ in self.env.values() if kind == "flag"]
@@ -919,9 +945,7 @@ class Translator:
             for text in inv_texts:
                 self.emit(f"  invariant {text};")
             self.emit("{")
-            self.loop_depth += 1
             body_stmts, body_trace = self.block_stmts(node.body)
-            self.loop_depth -= 1
             self.stmts += body_stmts
             self.trace.append(("loop", var, hi_text, str(step), body_trace))
             self.src_line = node.lineno
@@ -939,7 +963,11 @@ class Translator:
                 if not self.decisions:
                     raise TritonError("分支组合超过上限")
                 decision = self.decisions.pop(0)
-                cond = self.boolean(node.test)
+                self.check_poison = True
+                try:
+                    cond = self.boolean(node.test)
+                finally:
+                    self.check_poison = False
                 self.path_conds.append(cond if decision else f"!({cond})")
                 for stmt in (node.body if decision else node.orelse):
                     self.stmt(stmt)
@@ -1296,12 +1324,11 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     if overflow is not None and overflow not in OVERFLOW_RANGES:
         raise TritonError(f"overflow: 只支持 int32 / int64，遇到 {overflow!r}")
     pre_texts = [f"0 <= {v} && {v} < {grid[v]}" for v in grid]
-    pre_texts += ["mem == mem__old"]
-    pre_texts += requires + assumes
+    pre_texts += ["mem == mem__old"] + requires + assumes
     body = Translator(pointers, consts, sizes, two_d=two_d,
                       overflow=OVERFLOW_RANGES.get(overflow),
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                      preconditions=pre_texts)
+                      preconditions=pre_texts, disjoint_facts=disjoint_facts)
     body.setup(params)
     for stmt in kernel.body:
         body.stmt(stmt)

@@ -304,7 +304,32 @@ class TestTritonLoops(unittest.TestCase):
         with self.assertRaises(TritonError):
             verify_triton(kernel(COUNT_BODY, "    const: BLOCK = 4\n"))
 
-    def test_store_in_loop_rejected(self):
+    def test_store_in_loop_with_invariant_address(self):
+        body = COUNT_BODY.replace("    tl.store(out_ptr + offs, acc)\n", "").replace(
+            "        acc = acc + 1\n", "        acc = acc + 1\n        tl.store(out_ptr + offs, acc)\n")
+        # 循环里写了内存：不变式要说清楚循环结束时内存里是什么
+        doc = COUNT_DOC.replace("    invariant: 0 <= i and i <= 4 and acc == i\n",
+                                "    invariant: 0 <= i and i <= 4 and acc == i\n"
+                                "    invariant: i == 0 or read(out_ptr, offs) == acc\n")
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+
+    def test_store_in_loop_with_loop_dependent_address_rejected(self):
+        body = COUNT_BODY.replace("        acc = acc + 1\n",
+                                  "        acc = acc + 1\n        tl.store(out_ptr + offs + i, acc)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, COUNT_DOC))
+
+    def test_store_in_loop_to_pointer_loaded_in_loop_rejected(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    for i in range(BLOCK):\n"
+                "        x = tl.load(x_ptr + offs + i)\n"
+                "        tl.store(x_ptr + offs, x)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, COUNT_DOC))
+
+    def test_store_in_loop_and_after_loop_rejected(self):
         body = COUNT_BODY.replace("        acc = acc + 1\n",
                                   "        acc = acc + 1\n        tl.store(out_ptr + offs, acc)\n")
         with self.assertRaises(TritonError):

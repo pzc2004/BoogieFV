@@ -52,7 +52,7 @@ Boogie++ 分为核心层与领域扩展层。
 支持：
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
-- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示，循环体内不能有 `tl.store`）；
+- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词；
 - 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
@@ -262,7 +262,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 156 个单元测试覆盖：
+现有 159 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -281,7 +281,7 @@ agent 不得修改：
 - `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性；
 - Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同一路径两次写、缺 `tl.arange`、未知函数）报错；内核体分支、按分支只写一部分、二维 tile 验证通过。
 - 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
-- 循环：maxpool1d 验证通过（入口、保持、退出三条 VC）；循环次数写错在退出 VC 上失败；缺不变式、循环体内写入、循环变量被赋值、步长非正整数常量、边界依赖循环里会变的量、多个循环没写明循环变量都被拒绝；`all` / `any` 生成式的误用被拒绝。
+- 循环：maxpool1d 验证通过（入口、保持、退出三条 VC）；循环体内写入（loop_store）验证通过，地址依赖循环变量、循环内读过的指针又被写、循环内外各写一次都被拒绝；循环次数写错在退出 VC 上失败；缺不变式、循环体内写入、循环变量被赋值、步长非正整数常量、边界依赖循环里会变的量、多个循环没写明循环变量都被拒绝；`all` / `any` 生成式的误用被拒绝。
 - 多内核：`launch:` 的阶段与并发、`disjoint:` 的文件级声明；并发内核读写同一缓冲区被拒收并列出全部冲突；内核自己的错误照常被检出。
 - 指针重叠：所有指针共用一张内存图；未声明 `disjoint:` 的指针对按可能重叠处理并生成跨指针旁条件（错位重叠的拷贝被拒收）；声明 `disjoint:`、或用 `assumes` 说明两个指针同基址后通过。
 - 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`；反例里的 map 变量是结构化的 `{else, 下标: 值}`。
@@ -290,18 +290,18 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 99 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 105 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
 - `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）；
 - `add2d`、`transpose`：全部一致；
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
-- `gather`、`vector_add_ovf`、`maxpool1d`、`atomic_scatter_add`、`multi_kernel`：全部一致；
+- `gather`、`vector_add_ovf`、`maxpool1d`、`loop_store`、`atomic_scatter_add`、`multi_kernel`：全部一致；
 
 ### 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，157 个拒收、34 个前端拒绝、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：209 个变异体，170 个拒收、36 个前端拒绝、3 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark
