@@ -29,9 +29,9 @@ Boogie++ 分为核心层与领域扩展层。
 
 已实现：
 
-- 类型：`int`、`bool`（标量）、`[int]int` 及其嵌套（map，键和值只支持 int）；
-- 算术：`+ - *`、`div` / `mod`（除数必须是正整数常量）、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；
-- 比较：`< <= > >= == !=`；
+- 类型：`int`、`bool`、`bv32`（标量），以及键为 `int` / `bv32`、值为 `int` / `bv32` 的 map 及其嵌套；
+- 算术：`+ - *`、`div` / `mod`（除数必须是正整数常量，不支持 `bv32`）、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；`bv32` 的算术按 32 位补码回绕；
+- 比较：`< <= > >= == !=`（`bv32` 按有符号数比较）；
 - 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；
 - 语句：赋值（int 与 bool）、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
 - 过程：单个 `procedure`、`requires`、`ensures`、`invariant`；
@@ -54,7 +54,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）；
-- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些。
@@ -63,7 +63,7 @@ Boogie++ 分为核心层与领域扩展层。
 
 ## 3. 语义约定
 
-- 整数默认为数学整数，不模拟机器溢出；
+- 整数默认为数学整数，不模拟机器溢出；`bv32` 类型按 32 位补码回绕；Triton 前端的 `overflow: int32` 为每个算术结果插入范围断言；
 - 验证部分正确性：若执行终止，则后条件成立；
 - map 更新按函数式语义理解：`a[i := v]` 产生一个新 map；
 - `assert P` 要求证明 P；
@@ -72,7 +72,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 替换避免变量捕获：代入量词内部时，若被代入表达式的自由变量会被量词绑定，先给绑定变量改名；
 - 真实硬件与 Boogie++ 模型之间的语义提取属于独立信任边界。
 
-后续可增加位向量模式，用 `bv32`/`bv64` 检查定宽整数溢出。
+位向量模式已有 `bv32`；后续可加 `bv64` 与无符号位向量。
 
 ## 4. Triton 逐 lane 降级
 
@@ -254,11 +254,12 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 110 个单元测试覆盖：
+现有 120 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
 - `div` / `mod` 及其除数限制；
+- `bv32` 的回绕、有符号比较、map，以及与 int 混用、字面量越界被拒绝；Triton 的 `overflow: int32` 范围检查；
 - off-by-one 和 assert 违反的失败路径；
 - 反例满足前条件且确实违反 VC；
 - 算术/布尔括号解析回退；
@@ -277,14 +278,14 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 75 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 81 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
 - `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）；
 - `add2d`、`transpose`：全部一致；
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
-- `gather`：全部一致；
+- `gather`、`vector_add_ovf`：全部一致；
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark

@@ -6,12 +6,18 @@ vector_add           127                 0 处不符  一致 OK
 vector_add           128                 0 处不符  一致 OK
 vector_add           129                 0 处不符  一致 OK
 vector_add          1000                 0 处不符  一致 OK
+vector_add_ovf         0                 0 处不符  一致 OK
+vector_add_ovf         1                 0 处不符  一致 OK
+vector_add_ovf       127                 0 处不符  一致 OK
+vector_add_ovf       128                 0 处不符  一致 OK
+vector_add_ovf       129                 0 处不符  一致 OK
+vector_add_ovf      1000                 0 处不符  一致 OK
 vector_add_bug         0                 0 处不符  不一致 OK
 vector_add_bug         1                 1 处不符  不一致 OK
 vector_add_bug       127               127 处不符  不一致 OK
-vector_add_bug       128               127 处不符  不一致 OK
+vector_add_bug       128               128 处不符  不一致 OK
 vector_add_bug       129               129 处不符  不一致 OK
-vector_add_bug      1000               999 处不符  不一致 OK
+vector_add_bug      1000              1000 处不符  不一致 OK
 scale                  0                 0 处不符  一致 OK
 scale                  1                 0 处不符  一致 OK
 scale                127                 0 处不符  一致 OK
@@ -71,9 +77,9 @@ gather               129                 0 处不符  一致 OK
 gather              1000                 0 处不符  一致 OK
 scatter_add            0                 0 处不符  丢更新 OK
 scatter_add            1                 0 处不符  丢更新 OK
-scatter_add          127                37 处不符  丢更新 OK
-scatter_add          128                35 处不符  丢更新 OK
-scatter_add          129                38 处不符  丢更新 OK
+scatter_add          127                38 处不符  丢更新 OK
+scatter_add          128                41 处不符  丢更新 OK
+scatter_add          129                42 处不符  丢更新 OK
 scatter_add         1000                64 处不符  丢更新 OK
 
-共 75 组，0 组不符期望
+共 81 组，0 组不符期望

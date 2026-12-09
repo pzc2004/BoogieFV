@@ -9,7 +9,7 @@
 注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
 pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
 
-期望：7 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+期望：8 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
 oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）；add2d_bug 漏写最后几列，
 漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上；scatter_add 在两个 lane 命中
 同一个下标时丢更新（同一 warp 内先读后写，结果与顺序参考不符）。
@@ -258,6 +258,7 @@ VECTOR = [(str(n), n) for n in SIZES]
 MATRIX = [(f"{m}x{n}", (m, n)) for m, n in SHAPES]
 CASES = [
     ("vector_add", "add_kernel", run_vector_add, "一致", VECTOR),
+    ("vector_add_ovf", "add_kernel", run_vector_add, "一致", VECTOR),
     ("vector_add_bug", "add_kernel", run_vector_add, "不一致", VECTOR),
     ("scale", "scale_kernel", run_scale, "一致", VECTOR),
     ("relu", "relu_kernel", run_relu, "一致", VECTOR),
