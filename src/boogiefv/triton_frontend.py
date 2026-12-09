@@ -20,8 +20,10 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   for k in range(...)（必须给出 invariant: 提示；循环体里可以 tl.store，但地址和掩码不能
   依赖循环变量或循环里赋值的变量；循环体里读取的指针不能再被写入）。
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
-  tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标、
-  tl.full、tl.maximum / tl.minimum；规约里可以用 all(条件 for j in range(a, b)) 和
+  tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标
+  （二维内核里裸的 tl.arange 只能单独用于一维的地址、掩码或值）、
+  tl.full、tl.maximum / tl.minimum、tl.max / tl.min（沿一条轴归约，参数必须直接是
+  不带掩码的 tl.load 的结果）；规约里可以用 all(条件 for j in range(a, b)) 和
   any(...) 写有界量词。
 - tl.atomic_add 只验证内存安全：越界，以及它与非原子读写之间没有冲突。两个原子操作之间
   允许冲突。原子写入的指针的最终内容、原子操作的返回值都取决于调度顺序，不能出现在规约里。
@@ -59,6 +61,7 @@ class Access:
     line: int = 0        # 内核源码里的行号
     path: tuple = ()     # 到达这次访存要经过的分支条件（Boogie++ 布尔文本）
     offset: str = ""     # 相对指针的偏移（Boogie++ 文本，不含指针参数本身）
+    support: frozenset = None   # 这次写入依赖哪些 (pid, lane) 变量；None 表示全都依赖
 
 
 @dataclass
@@ -230,6 +233,9 @@ def _subscript_axis(slice_node) -> int:
 
 def _broadcast(a: tuple, b: tuple) -> tuple:
     """按 NumPy 规则右对齐广播；形状里放的是长度文本，只用于比较。"""
+    if len(a) != len(b) and min(len(a), len(b)) > 0:
+        raise TritonError("一维 tile 与二维 tile 混用时 Triton 按右对齐广播；"
+                          "请给 tl.arange 写上 [:, None] 或 [None, :]")
     n = max(len(a), len(b))
     pa = (1,) * (n - len(a)) + a
     pb = (1,) * (n - len(b)) + b
@@ -364,6 +370,11 @@ class Translator:
         self.poisoned = set()      # 内联重放时跳过的循环里赋值的变量：之后不能用在地址或掩码里
         self.inline_stores = 0     # 内联重放里已经遇到几次写入
         self.tainted = set()       # 原子操作的返回值：取决于调度顺序，不能进规约
+        self.loads = {}            # 变量名 -> (指针, 地址表达式节点, 掩码节点, 形状)：直接来自 tl.load 的变量
+        self.support = {}          # 变量名 -> 它的值依赖哪些 (pid, lane) 变量
+        self.last_support = None   # 刚算完的右值的依赖集合（tl.max / tl.min 会显式给出）
+        self.inline_view = False   # 用内联方式再算一遍表达式（不产生语句）
+        self.inline_env = {}       # 变量名 -> (内联文本, 形状)
         self.loop_loads = set()    # 循环体里读取过的指针
         self.loop_names = []       # 内联重放时所处的循环：循环变量与循环里赋值的变量
         self.check_poison = False  # 正在算地址、掩码或分支条件：这时不允许用上面那些变量
@@ -386,6 +397,7 @@ class Translator:
         for name in params:
             text = str(self.consts[name]) if name in self.consts else name
             self.env[name] = (text, "int", ())
+            self.inline_env[name] = (text, ())
         # 前端引入的符号量：程序号、lane 下标、启动的程序数
         for name in ("__pid0", "__pid1", "__lane0", "__lane1",
                      "n_programs0", "n_programs1"):
@@ -437,6 +449,8 @@ class Translator:
                 raise TritonError(f"未定义的变量 {node.id}")
             if self.check_poison and node.id in self.poisoned:
                 raise TritonError(f"循环变量或循环里赋值的变量 {node.id} 不能用在写入地址或掩码里")
+            if self.inline_view and node.id in self.inline_env:
+                return self.inline_env[node.id]
             text, kind, shape = self.env[node.id]
             if kind != "int":
                 raise TritonError(f"布尔变量 {node.id} 不能用在算术表达式里")
@@ -467,7 +481,7 @@ class Translator:
 
     def check_range(self, text):
         """溢出检查：算术结果必须落在机器整数的范围内，否则机器上的回绕值与这里的数学整数不同。"""
-        if not self.overflow or self.inline or self.spec_mode:
+        if not self.overflow or self.inline or self.inline_view or self.spec_mode:
             return
         lo, hi = self.overflow
         cond = f"({lo} <= {text} && {text} < {hi})"
@@ -480,12 +494,8 @@ class Translator:
         if isinstance(value, ast.Call) and _func_name(value.func) == "tl.arange":
             length = self._arange_length(value)
             return self._lane(axis, length), ((length, 1) if axis == 0 else (1, length))
-        text, shape = self.eval_arith(value)
-        if len(shape) == 1:
-            return text, ((shape[0], 1) if axis == 0 else (1, shape[0]))
-        if len(shape) == 2:
-            return text, ((shape[0], 1) if axis == 0 else (1, shape[1]))
-        raise TritonError("下标只能用在 tile 上")
+        raise TritonError("下标只能用在 tl.arange 上：tile 变量的下标会改变每个 lane 取到的元素，"
+                          "本前端不支持")
 
     def _arange_length(self, call) -> str:
         if len(call.args) != 2:
@@ -517,6 +527,8 @@ class Translator:
                 raise TritonError(f"未定义的变量 {node.id}")
             if self.check_poison and node.id in self.poisoned:
                 raise TritonError(f"循环变量或循环里赋值的变量 {node.id} 不能用在写入地址或掩码里")
+            if self.inline_view and node.id in self.inline_env:
+                return self.inline_env[node.id]
             text, kind, shape = self.env[node.id]
             if kind == "flag":
                 return f"({text} == 1)", shape
@@ -556,6 +568,121 @@ class Translator:
 
     def boolean(self, node) -> str:
         return self.eval_bool(node)[0]
+
+    def auto_invariants(self, loop_names: set, writes_mem: bool) -> list:
+        """循环里一直成立、不用人写的事实：循环之前变量的定义式、前条件、布尔 tile 的 0/1 范围。
+
+        loop_names 是循环体里会赋值的变量（含循环变量）；循环体写内存时，涉及内存的前条件
+        （mem == mem__old）不再成立，换成 disjoint: 声明的区间不重叠。
+        """
+        def mentions(text):
+            return bool(loop_names & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)))
+
+        out = []
+        for name, (text, kind) in self.defs.items():
+            if name in loop_names or mentions(text):
+                continue
+            if kind == "flag":
+                out.append(f"((({text})) ==> (({name} == 1))) && ((({name} == 1)) ==> (({text})))")
+            else:
+                out.append(f"({name} == {text})")
+        out += [text for text in self.preconditions
+                if not mentions(text)
+                and not (writes_mem and re.search(r"\bmem(__old)?\b", text))]
+        if writes_mem:
+            out += self.disjoint_facts
+        out += [f"({text} == 0 || {text} == 1)"
+                for text, kind, _ in self.env.values() if kind == "flag"]
+        return out
+
+    def eval_reduce(self, node, fname):
+        """tl.max(x, axis=d) / tl.min(x, axis=d)：展开成带量词不变式的循环。
+
+        x 必须直接来自不带掩码的 tl.load（掩码外的值在不变式里表达不了）。每个 lane 各自算一遍。
+        结果与 Triton 一致，去掉被归约的那一维：一维 tile 归约成标量，二维 tile 归约成一行或一列。
+        要写回二维地址，需要给结果加下标补维，而 tile 变量的下标本前端不支持。
+        """
+        if len(node.args) < 1:
+            raise TritonError(f"{fname} 需要 (tile, axis)")
+        src = node.args[0]
+        axis_node = node.args[1] if len(node.args) > 1 else self.keyword(node, "axis")
+        if not (isinstance(axis_node, ast.Constant) and isinstance(axis_node.value, int)
+                and not isinstance(axis_node.value, bool)):
+            raise TritonError(f"{fname} 的 axis 必须是整数常量")
+        axis = axis_node.value
+        if not isinstance(src, ast.Name):
+            raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        if src.id not in self.loads:
+            raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        ptr, arg_node, mask_node, x_shape = self.loads[src.id]
+        if mask_node is not None:
+            raise TritonError(f"{fname} 的输入 {src.id} 带掩码：不变式里表达不了掩码外的值，"
+                              f"请保证整个 tile 在界内")
+        if axis < 0 or axis >= len(x_shape):
+            raise TritonError(f"{fname} 的 axis={axis} 超出 tile 的维数")
+        lane = f"__lane{axis}"
+        if lane not in self.grid:
+            raise TritonError(f"{fname} 的 axis={axis}：tile 没有这一维")
+        shape = tuple(d for i, d in enumerate(x_shape) if i != axis)   # 与 Triton 一致：去掉这一维
+        # 结果是把 lane 换成循环变量 j 之后读到的那些元素的最大/最小值，与被归约的 lane 无关
+        replaying = self.inline or self.inline_view   # 内联重放：不产生语句，只给出依赖集合
+        self.inline_view = True
+        try:
+            _ptr, index, _index_shape, _offset = self.pointer_expr(arg_node)
+        finally:
+            self.inline_view = False
+        self.last_support = self.expr_support(index, arg_node) - {lane}
+        if replaying:
+            if src.id not in self.env:
+                raise TritonError(f"未定义的变量 {src.id}")
+            return "0", shape
+        if self.spec_mode:
+            raise TritonError("tl.max / tl.min 不能出现在规约里")
+        bound = self.grid[lane]
+        is_max = fname == "tl.max"
+        identity = "-2147483648" if is_max else "2147483647"
+        better = ">" if is_max else "<"
+        res, k, tmp = self.fresh(), self.fresh(), self.fresh()
+
+        def at(var):
+            return _substitute(index, {lane: var})
+
+        self.emit(f"var {res}: int;")
+        self.emit(f"var {k}: int;")
+        self.emit(f"var {tmp}: int;")
+        self.emit(f"{res} := {identity};")
+        self.emit(f"{k} := 0;")
+        self.emit(f"while ({k} < {bound})")
+        self.emit(f"  invariant 0 <= {k} && {k} <= {bound};")
+        size = self.sizes.get(ptr)
+        if size is not None:
+            self.emit(f"  invariant forall j: int :: 0 <= j && j < {bound} ==>"
+                      f" 0 <= {at('j')} - {ptr} && {at('j')} - {ptr} < {size};")
+        self.emit(f"  invariant {res} {better}= {identity};")
+        self.emit(f"  invariant {k} == 0 ==> {res} == {identity};")
+        self.emit(f"  invariant forall j: int :: 0 <= j && j < {k} ==> {res} {better}= mem[{at('j')}];")
+        # 见证：要么还是初始值（所有元素都不比它更“好”），要么等于某个已经看过的元素
+        self.emit(f"  invariant {k} > 0 ==> ({res} == {identity} ||"
+                  f" exists j: int :: 0 <= j && j < {k} && {res} == mem[{at('j')}]);")
+        for text in self.auto_invariants({res, k, tmp}, False):
+            self.emit(f"  invariant {text};")
+        self.emit("{")
+        start = len(self.trace)
+        if size is not None:
+            cond = f"0 <= {at(k)} - {ptr} && {at(k)} - {ptr} < {size}"
+            self.emit(f"  assert {cond};")
+            self.trace.append(("assert", ptr, cond, self.src_line))
+        self.emit(f"  {tmp} := mem[{at(k)}];")
+        self.trace.append(("assign", tmp, f"mem[{at(k)}]", "int"))
+        self.emit(f"  if ({tmp} {better} {res}) {{ {res} := {tmp}; }}")
+        self.trace.append(("if", f"({tmp} {better} {res})",
+                           [("assign", res, tmp, "int")], [("assign", res, res, "int")]))
+        self.emit(f"  {k} := {k} + 1;")
+        self.emit("}")
+        body_trace = self.trace[start:]
+        del self.trace[start:]
+        self.trace.append(("loop", k, bound, "1", body_trace))
+        return res, shape
 
     def eval_quantifier(self, kind, node):
         """all(条件 for j in range(a, b)) / any(...)：有界量词。"""
@@ -661,10 +788,8 @@ class Translator:
     def eval_call(self, node):
         fname = _func_name(node.func)
         if fname == "tl.arange":
-            length = self._arange_length(node)
-            if self.two_d:
-                raise TritonError("二维内核里 tl.arange 必须用 [:, None] 或 [None, :] 标明轴")
-            return self._lane(0, length), (length,)
+            # 裸的 tl.arange 是一维 tile，按第 0 维取值；二维内核里只能单独用于一维的地址、掩码或值
+            return self._lane(0, self._arange_length(node)), (self._arange_length(node),)
         if fname == "tl.program_id":
             axis = node.args[0] if node.args else self.keyword(node, "axis")
             if not (isinstance(axis, ast.Constant) and isinstance(axis.value, int)
@@ -690,6 +815,9 @@ class Translator:
                 return "0", ()
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
+            if self.inline_view:
+                _ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
+                return "0", index_shape
             if self.inline and self.loop_names:
                 # 循环里的读取：地址可以随迭代变化，不进旁条件，只记下读了哪个指针
                 self.check_poison, self.relaxed = False, True
@@ -733,7 +861,7 @@ class Translator:
             left, left_shape = self.eval_arith(node.args[1])
             right, right_shape = self.eval_arith(node.args[2])
             shape = _broadcast(_broadcast(left_shape, right_shape), cond_shape)
-            if self.inline:
+            if self.inline or self.inline_view:
                 return "0", shape
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
@@ -750,7 +878,7 @@ class Translator:
             mask, mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
             self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
                                         tuple(self.path_conds), offset))
-            if self.inline:
+            if self.inline or self.inline_view:
                 self.inline_stores += 1
                 return "0", shape
             self.bounds_assert(ptr, index, mask)
@@ -767,6 +895,8 @@ class Translator:
                                    [("assign", tmp, "0", "int")]))
             self.tainted.add(tmp)
             return tmp, shape
+        if fname in ("tl.max", "tl.min"):
+            return self.eval_reduce(node, fname)
         if fname == "tl.full":
             if len(node.args) != 3:
                 raise TritonError("tl.full 需要 (形状, 值, dtype)")
@@ -784,7 +914,7 @@ class Translator:
             left, left_shape = self.eval_arith(node.args[0])
             right, right_shape = self.eval_arith(node.args[1])
             shape = _broadcast(left_shape, right_shape)
-            if self.inline:
+            if self.inline or self.inline_view:
                 return "0", shape
             cond = f"({left} > {right})" if fname == "tl.maximum" else f"({left} < {right})"
             tmp = self.fresh()
@@ -797,9 +927,29 @@ class Translator:
 
     # ---- 语句 ----
 
+    def grid_vars(self, text):
+        """文本里出现的网格变量（__pid0 / __lane0 之类）。"""
+        return {v for v in self.grid if re.search(r"\b" + v + r"\b", text)}
+
+    def expr_support(self, text, node):
+        """一个表达式依赖哪些网格变量：文本里直接出现的，加上它引用的变量的依赖。"""
+        support = self.grid_vars(text)
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name):
+                support |= self.support.get(n.id, set())
+        return support
+
+    def access_support(self, acc):
+        """一次访存依赖哪些网格变量：地址、掩码、到达它的路径条件。"""
+        support = self.grid_vars(acc.index) | self.grid_vars(acc.mask or "")
+        for cond in acc.path:
+            support |= self.grid_vars(cond)
+        return support
+
     def assign(self, name, value):
         if self.frozen:
             return
+        self.last_support = None
         if (isinstance(value, ast.Call) and _func_name(value.func) == "tl.atomic_add") \
                 or any(isinstance(n, ast.Name) and n.id in self.tainted for n in ast.walk(value)):
             self.tainted.add(name)   # 原子操作的返回值及其派生值不能进规约
@@ -807,6 +957,7 @@ class Translator:
             text, shape = self.eval_bool(value)
             if self.frozen:   # 求值时遇到了第一次读内存：这个变量不算"读内存之前"能算出来的
                 return
+            self.support[name] = self.expr_support(text, value)
             if self.inline:
                 self.env[name] = (text, "formula", shape)
                 return
@@ -815,10 +966,23 @@ class Translator:
             self.env[name] = (name, "flag", shape)
             self.trace.append(("assign", name, text, "flag"))
             self.defs[name] = (text, "flag")
+            self.inline_env[name] = (self.inline_text(value, True), shape)
             return
         text, shape = self.eval_arith(value)
         if self.frozen:
             return
+        from_load = isinstance(value, ast.Call) and _func_name(value.func) == "tl.load" \
+            and self.accesses and self.accesses[-1].kind == "load"
+        if from_load:
+            self.loads[name] = (self.accesses[-1].ptr, value.args[0],
+                                self.keyword(value, "mask"), shape)
+            self.support[name] = self.access_support(self.accesses[-1])
+        else:
+            self.loads.pop(name, None)
+            if self.last_support is not None:
+                self.support[name] = set(self.last_support)   # tl.max / tl.min：与被归约的 lane 无关
+            else:
+                self.support[name] = self.expr_support(text, value)
         if self.inline:
             self.env[name] = (text, "int", shape)
             return
@@ -827,6 +991,15 @@ class Translator:
         self.env[name] = (name, "int", shape)
         self.trace.append(("assign", name, text, "int"))
         self.defs[name] = (text, "int")
+        self.inline_env[name] = (self.inline_text(value), shape)
+
+    def inline_text(self, value, is_bool=False):
+        """用内联方式再算一遍右值：变量换成定义式，读内存换成 0；不产生任何语句。"""
+        self.inline_view = True
+        try:
+            return (self.eval_bool(value) if is_bool else self.eval_arith(value))[0]
+        finally:
+            self.inline_view = False
 
     def store(self, call):
         if self.frozen:
@@ -834,13 +1007,23 @@ class Translator:
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
         ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
-        value, value_shape = self.eval_arith(call.args[1])
+        value_node = call.args[1]
+        value, value_shape = self.eval_arith(value_node)
+        if not index_shape and value_shape:
+            index_shape = value_shape   # 标量地址配 tile 值：地址广播成 tile，每个 lane 写同一个地址
         _broadcast(value_shape, index_shape)
         mask, mask_shape = self.eval_mask(self.keyword(call, "mask"), index_shape)
         if ptr in self.loop_loads:
             raise TritonError(f"循环体内读取了 {ptr}，循环外又写入 {ptr}，无法生成读写独立旁条件")
-        self.accesses.append(Access("store", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset))
+        if isinstance(value_node, ast.Name) and value_node.id in self.support:
+            support = set(self.support[value_node.id])
+        else:
+            support = self.expr_support(value, value_node)
+        acc = Access("store", ptr, index, mask, self.src_line,
+                     tuple(self.path_conds), offset, frozenset(support))
+        support |= self.access_support(acc)
+        acc.support = frozenset(support)
+        self.accesses.append(acc)
         if self.inline:
             self.inline_stores += 1
             return
@@ -919,28 +1102,9 @@ class Translator:
             def mentions_loop(text):
                 return bool(loop_names & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)))
 
-            # 循环之前定义、循环里不再改写的变量：定义式在循环里一直成立，自动补进不变式
-            for name, (text, kind) in self.defs.items():
-                if name in loop_names or mentions_loop(text):
-                    continue
-                if kind == "flag":
-                    inv_texts.append(f"((({text})) ==> (({name} == 1)))"
-                                     f" && ((({name} == 1)) ==> (({text})))")
-                else:
-                    inv_texts.append(f"({name} == {text})")
-            # 循环体不改写前条件里用到的变量，所以这些前条件在循环里一直成立，自动补进不变式。
-            # 循环体写内存时，涉及内存的前条件（mem == mem__old）不再成立，不补；
-            # disjoint: 声明的区间不重叠则要补上：证明循环里的写入不影响不变式里读到的其他地址。
             writes_mem = any(isinstance(n, ast.Call) and _func_name(n.func) in ("tl.store", "tl.atomic_add")
                              for n in ast.walk(ast.Module(body=node.body, type_ignores=[])))
-            inv_texts += [text for text in self.preconditions
-                          if not mentions_loop(text)
-                          and not (writes_mem and re.search(r"\bmem(__old)?\b", text))]
-            if writes_mem:
-                inv_texts += self.disjoint_facts
-            # 布尔 tile 用 0/1 整数表示：循环入口处它们只能是 0 或 1，这条也自动补进不变式
-            inv_texts += [f"({text} == 0 || {text} == 1)"
-                          for text, kind, _ in self.env.values() if kind == "flag"]
+            inv_texts += self.auto_invariants(loop_names, writes_mem)
             self.emit(f"while ({var} < {hi_text})")
             for text in inv_texts:
                 self.emit(f"  invariant {text};")
@@ -1151,8 +1315,10 @@ def _rename(expr: str, suffix: str, names) -> str:
 def _tile_offset(expr: str):
     """把内联后的 tile 偏移拆成 (程序号所在轴, lane 所在轴, 块长)。
 
-    接受 <程序号> * <常数> + <lane 下标>（两种顺序）、<程序号> + <lane 下标>（块长为 1）
-    和单独的 <lane 下标>；程序号所在轴为 None 表示偏移里没有程序号。不是这些形式时返回 None。
+    接受 <程序号> * <常数> + <lane 下标>（两种顺序）、<程序号> + <lane 下标>（块长为 1）、
+    单独的 <lane 下标>，以及没有 lane 的 <程序号> 和 <程序号> * <常数>（每个程序写一个地址）；
+    程序号所在轴为 None 表示偏移里没有程序号，lane 所在轴为 None 表示偏移里没有 lane。
+    不是这些形式时返回 None。
     """
     m = re.fullmatch(r"\(\(__pid(\d) \* (\d+)\) \+ __lane(\d)\)", expr)
     if m:
@@ -1166,6 +1332,12 @@ def _tile_offset(expr: str):
     m = re.fullmatch(r"__lane(\d)", expr)
     if m:
         return None, int(m.group(1)), 1
+    m = re.fullmatch(r"__pid(\d)", expr)
+    if m:
+        return int(m.group(1)), None, 1
+    m = re.fullmatch(r"\(__pid(\d) \* (\d+)\)", expr)
+    if m:
+        return int(m.group(1)), None, int(m.group(2))
     return None
 
 
@@ -1391,6 +1563,17 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
 
     copies = [f"{v}_1: int" for v in grid_names] + [f"{v}_2: int" for v in grid_names]
     differ = " || ".join(f"{v}_1 != {v}_2" for v in grid_names)
+
+    def differ_for(*accesses):
+        """写-写冲突只可能发生在两次写入依赖的网格变量不同的那些 (pid, lane) 之间。
+
+        一次写入的地址、掩码和值都与某些 lane 无关时（比如按行归约后写回一行），这些 lane
+        写的是同一个地址、同一个值，不算冲突；所以只对相关的变量要求"不同的元组写不同的地址"。
+        """
+        used = set()
+        for a in accesses:
+            used |= set(a.support) if a.support is not None else set(grid_names)
+        return " || ".join(f"{v}_1 != {v}_2" for v in grid_names if v in used) or "false"
     exists = ", ".join(f"{v}: int" for v in grid_names)
     # 原子操作既是写也是读：放进两个列表，冲突检查时两个都是原子就跳过
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
@@ -1418,7 +1601,7 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
             lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
             lines += [f"  requires {c};" for c in side_hyps + lane_facts("_1") + lane_facts("_2")]
-            lines.append(f"  ensures (({differ}) && ({guard(a, '_1')}) && ({guard(b, '_2')}))"
+            lines.append(f"  ensures (({differ_for(a, b)}) && ({guard(a, '_1')}) && ({guard(b, '_2')}))"
                          f" ==> ({_rename(a.index, '_1', grid_names)} != {_rename(b.index, '_2', grid_names)});")
             lines.append("{ }")
             procedures.append((name, "\n".join(lines)))
@@ -1470,6 +1653,13 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                 pid_axis, lane_axis, block = tile
                 if pid_axis is None:
                     parts = {f"__lane{lane_axis}": coord}
+                elif lane_axis is None:
+                    pvar = f"__wp{pid_axis}"
+                    bound = grid[f"__pid{pid_axis}"]
+                    decls += [f"  var {pvar}: int;"]
+                    setup += [f"  if ({coord} < {bound} * {block}) {{ {pvar} := {coord} div {block}; }}"
+                              f" else {{ {pvar} := {bound} - 1; }}"]
+                    parts = {f"__pid{pid_axis}": pvar}
                 else:
                     pvar, lvar = f"__wp{pid_axis}", f"__wl{lane_axis}"
                     bound = grid[f"__pid{pid_axis}"]
@@ -1530,6 +1720,11 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     else:
         notes = ["只访问了一个指针，不涉及指针之间的重叠。"]
     notes.append(f"块大小取具体值 {', '.join(blocks)}；覆盖性是在这些块大小下证明的。")
+    for a in inl_stores:
+        if a.kind == "store" and a.support is not None and a.support < set(grid_names):
+            free = "、".join(v for v in grid_names if v not in a.support)
+            notes.append(f"写入 {a.ptr} 的地址和值都与 {free} 无关：这些 lane 写同一个地址、同一个值，"
+                         f"按良性冗余写入处理，不要求它们的地址互不相同。")
     if two_d:
         notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
                      "SMT 求解器无法判定。")

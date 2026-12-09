@@ -129,6 +129,8 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
 
 内核体可以有 `for k in range(...)` 循环，循环不变式写在 docstring 的 `invariant:` 行里（多个循环时写成 `invariant <循环变量>: …`）。规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，所以 max / min 这类归约可以写成显式循环加量词不变式。循环之前定义且循环里不改写的变量、以及循环体不改写的前条件，会自动补进不变式。循环体里可以有 `tl.store`，但写入地址和掩码不能依赖循环变量或循环里赋值的变量；循环体里读过的指针不能再被写入。循环里写内存时，不变式要说明循环结束时的内存状态（包括被掩码屏蔽的地址没有变）。`examples/triton/maxpool1d.py` 和 `examples/triton/loop_store.py` 是两个完整的例子。
 
+内建归约 `tl.max(x, axis=d)` / `tl.min(x, axis=d)` 直接可用：输入必须直接来自不带掩码的 `tl.load`，前端把它展开成带量词不变式的循环（结果不小于 / 不大于每个元素，且等于某个元素或仍是初始值），结果形状与 Triton 一致——去掉被归约的那一维，一维 tile 归约成标量，二维 tile 归约成一行或一列。归约结果与被归约的 lane 无关：按行归约后写回一行的地址时，这一行上的各 lane 写的是同一个地址、同一个值，验证器按良性冗余写入处理，只要求相关的 (pid, lane) 不同的写入地址不同；`tl.store(out_ptr + pid, m)` 这种每个程序写一个标量的写法同理。`examples/triton/tile_max.py` 是完整的例子。
+
 docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢出检查：逐 lane 过程为每个算术运算的结果插入范围断言，结果落在 int32 范围内，机器上的回绕值才与这里的数学整数一致。输入数据或启动网格数没有上界时会报溢出，并定位到具体的语句行。
 
 失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。反例里的数组是结构化的值（`{else 0, [3] = 5}`）。
@@ -149,11 +151,11 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 105 组）见 `docs/gpu-diff-output.txt`：12 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 107 组）见 `docs/gpu-diff-output.txt`：13 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
 
 ## 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（10 个内核，209 个变异体）见 `docs/mutation-output.txt`：170 个被验证器给出反例拒收，36 个被前端拒绝，3 个漏过。漏过的三个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 只验证内存安全、没有后条件，改掉下标算法不会被告警，所以不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（11 个内核，242 个变异体）见 `docs/mutation-output.txt`：190 个被验证器给出反例拒收，47 个被前端拒绝，5 个漏过。漏过的五个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 只验证内存安全、没有后条件，改掉下标算法不会被告警，所以不在这项统计里。
 
 ```bash
 uv run python tools/mutate.py            # 只跑验证器
@@ -216,7 +218,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **162 个单元测试全部通过**。`examples/triton/` 下 17 个内核文件里 12 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **168 个单元测试全部通过**。`examples/triton/` 下 18 个内核文件里 13 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

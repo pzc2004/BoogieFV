@@ -138,8 +138,9 @@ class TestTriton2D(unittest.TestCase):
 
 
 class TestTriton2DRejects(unittest.TestCase):
-    def test_bare_arange_in_two_d_kernel_rejected(self):
-        body = ADD2D_BODY.replace("tl.arange(0, BLOCK_M)[:, None]", "tl.arange(0, BLOCK_M)")
+    def test_bare_arange_mixed_with_two_d_tile_rejected(self):
+        # 裸的 tl.arange 是一维 tile：与二维 tile 混用时 Triton 按右对齐广播，这里直接拒绝
+        body = ADD2D_BODY.replace("tl.arange(0, BLOCK_N)[None, :]", "tl.arange(0, BLOCK_N)")
         with self.assertRaises(TritonError):
             verify_triton(kernel2d(body, ADD2D_DOC))
 
@@ -371,6 +372,89 @@ class TestTritonLoops(unittest.TestCase):
                    f"    ensures: {cond}\n")
             with self.assertRaises(TritonError):
                 verify_triton(kernel(COUNT_BODY, doc))
+
+
+SCALAR_MAX = """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def scalar_max_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    \"\"\"triton-fv
+    const: BLOCK = 16
+    size: x_ptr = 256
+    size: out_ptr = 16
+    disjoint: x_ptr out_ptr
+    assumes: n_programs0 <= 16
+    covers: out_ptr = r where 0 <= r and r < n_programs0
+    tiles: r = pid
+    ensures: all(read(out_ptr, pid) >= read(x_ptr, pid * 16 + j) for j in range(16))
+    ensures: read(out_ptr, pid) == -2147483648 or any(read(out_ptr, pid) == read(x_ptr, pid * 16 + j) for j in range(16))
+    \"\"\"
+    pid = tl.program_id(axis=0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    m = tl.max(x, axis=0)
+    tl.store(out_ptr + pid, m)
+"""
+
+
+class TestTritonReduce(unittest.TestCase):
+    def test_tile_max(self):
+        report, _ = verify_triton(source("tile_max.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([r.vc.kind for r in report.results],
+                         ["entry", "preserve", "exit", "entry", "entry", "entry"])
+
+    def test_min_instead_of_max_fails(self):
+        text = source("tile_max.py").replace("tl.max(x, axis=1)", "tl.min(x, axis=1)")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "exit")
+        self.assertIn("[tile_max_kernel_lane]", failed[0].vc.description)
+
+    def test_scalar_store_of_uniform_value_passes(self):
+        """一维 tile 归约成标量后写到 out_ptr + pid：同一程序的所有 lane 写同一个地址、同一个值。"""
+        report, program = verify_triton(SCALAR_MAX)
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("与 __lane0 无关" in note for note in program.notes))
+
+    def test_scalar_store_of_lane_values_is_a_race(self):
+        """同样的写法，但每个 lane 写的值不同：不同 lane 写同一个地址，判为冲突。"""
+        text = SCALAR_MAX.replace("    tl.store(out_ptr + pid, m)\n", "    tl.store(out_ptr + pid, x)\n")
+        text = "".join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith("    ensures:"))   # 去掉功能后条件，只留内存安全
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "entry")
+        self.assertIn("[scalar_max_kernel_disjoint_1]", failed[0].vc.description)
+
+    def test_subscript_on_tile_value_rejected(self):
+        text = source("tile_max.py").replace(
+            "    tl.store(out_ptr + rows * STRIDE, m, mask=mask)\n",
+            "    tl.store(out_ptr + rows * STRIDE, m[None, :], mask=mask)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
+    def test_reduce_misuse_rejected(self):
+        cases = {
+            "带掩码的输入": "x = tl.load(x_ptr + offs_m * STRIDE + offs_n, mask=mask)",
+            "不是直接来自 tl.load": "m = tl.max(x + 0, axis=1)",
+            "axis 超出维数": "m = tl.max(x, axis=2)",
+            "axis 不是常量": "m = tl.max(x, axis=M)",
+        }
+        base = source("tile_max.py")
+        old_lines = ("    x = tl.load(x_ptr + offs_m * STRIDE + offs_n)\n"
+                     "    m = tl.max(x, axis=1)  # 每行在 16 列里取最大值，结果是一列\n")
+        for name, line in cases.items():
+            text = base.replace(old_lines, f"    {line}\n")
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
 
 
 class TestTritonOverflow(unittest.TestCase):

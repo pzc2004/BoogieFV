@@ -221,6 +221,20 @@ def run_window_sum(kernel, n, rng):
     return bad
 
 
+def run_tile_max(kernel, M, rng):
+    """tile_max.py：每个程序处理 16 行 x 16 列，out[r * 32] = 这一行 16 列里的最大值。"""
+    x = matrix(rng)
+    dx, dout = to_device(x), to_device([SENTINEL] * (STRIDE * STRIDE))
+    kernel[(triton.cdiv(M, 16),)](dx, dout, M, BLOCK_M=16, BLOCK_N=16, STRIDE=STRIDE)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+    out = from_device(dout)
+    expected = [SENTINEL] * (STRIDE * STRIDE)
+    for r in range(M):
+        expected[r * STRIDE] = max(x[r * STRIDE + n] for n in range(16))
+    dx.free(); dout.free()
+    return count_bad(out, expected)
+
+
 def run_multi_kernel(kernels, n, rng):
     """multi_kernel.py：第一阶段 scale，第二阶段 add 与 relu（读写不同的缓冲区）。"""
     x, y = random_values(n, rng), random_values(n, rng)
@@ -317,6 +331,7 @@ CASES = [
     ("maxpool1d", "maxpool1d_kernel", run_maxpool1d, "一致", VECTOR),
     ("atomic_scatter_add", "atomic_scatter_add_kernel", run_scatter_add, "一致", VECTOR),
     ("loop_store", "window_sum_kernel", run_window_sum, "一致", VECTOR),
+    ("tile_max", "tile_max_kernel", run_tile_max, "一致", [("16", 16), ("32", 32)]),
 ]
 
 
