@@ -9,8 +9,9 @@
 注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
 pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
 
-期望：4 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
-oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）。
+期望：6 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）；add2d_bug 漏写最后几列，
+漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上。
 """
 import ctypes
 import importlib.util
@@ -24,6 +25,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples" / "triton"
 BLOCK = 128
 SIZES = [0, 1, 127, 128, 129, 1000]
+BLOCK_M = BLOCK_N = 16
+STRIDE = 32
+SHAPES = [(0, 0), (1, 1), (15, 17), (16, 16), (17, 17), (18, 18), (20, 5), (5, 20), (32, 32)]
 PAD = 256            # 给越界内核预留的额外空间，避免真的写到未分配显存
 SENTINEL = -999999
 
@@ -171,13 +175,65 @@ def run_oob(kernel, n, rng):
     return touched
 
 
+def launch2d(kernel, args, M, N):
+    kernel[(triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))](
+        *args, M, N, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, STRIDE=STRIDE)
+    check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+
+
+def matrix(rng):
+    """32x32 的缓冲区，行跨度 32。"""
+    return random_values(STRIDE * STRIDE, rng)
+
+
+def count_bad(out, expected):
+    return sum(1 for a, b in zip(out, expected) if a != b)
+
+
+def run_add2d(kernel, shape, rng):
+    M, N = shape
+    x, y = matrix(rng), matrix(rng)
+    dx, dy, dout = to_device(x), to_device(y), to_device([SENTINEL] * (STRIDE * STRIDE))
+    launch2d(kernel, (dx, dy, dout), M, N)
+    out = from_device(dout)
+    expected = [x[i] + y[i] if i // STRIDE < M and i % STRIDE < N else SENTINEL
+                for i in range(STRIDE * STRIDE)]
+    dx.free(); dy.free(); dout.free()
+    return count_bad(out, expected)
+
+
+def run_transpose(kernel, shape, rng):
+    M, N = shape
+    x = matrix(rng)
+    dx, dout = to_device(x), to_device([SENTINEL] * (STRIDE * STRIDE))
+    launch2d(kernel, (dx, dout), M, N)
+    out = from_device(dout)
+    expected = [SENTINEL] * (STRIDE * STRIDE)
+    for m in range(M):
+        for n in range(N):
+            expected[n * STRIDE + m] = x[m * STRIDE + n]
+    dx.free(); dout.free()
+    return count_bad(out, expected)
+
+
+def missing_elements(shape):
+    """add2d_bug 的漏写量：列方向的程序只覆盖 [0, 程序数 + 块长 - 1)，之后的列没人写。"""
+    M, N = shape
+    return M * max(0, N - (triton.cdiv(N, BLOCK_N) + BLOCK_N - 1))
+
+
+VECTOR = [(str(n), n) for n in SIZES]
+MATRIX = [(f"{m}x{n}", (m, n)) for m, n in SHAPES]
 CASES = [
-    ("vector_add", "add_kernel", run_vector_add, "一致"),
-    ("vector_add_bug", "add_kernel", run_vector_add, "不一致"),
-    ("scale", "scale_kernel", run_scale, "一致"),
-    ("relu", "relu_kernel", run_relu, "一致"),
-    ("inplace_add", "inplace_add_kernel", run_inplace_add, "一致"),
-    ("oob", "oob_kernel", run_oob, "越界"),
+    ("vector_add", "add_kernel", run_vector_add, "一致", VECTOR),
+    ("vector_add_bug", "add_kernel", run_vector_add, "不一致", VECTOR),
+    ("scale", "scale_kernel", run_scale, "一致", VECTOR),
+    ("relu", "relu_kernel", run_relu, "一致", VECTOR),
+    ("inplace_add", "inplace_add_kernel", run_inplace_add, "一致", VECTOR),
+    ("oob", "oob_kernel", run_oob, "越界", VECTOR),
+    ("add2d", "add2d_kernel", run_add2d, "一致", MATRIX),
+    ("transpose", "transpose_kernel", run_transpose, "一致", MATRIX),
+    ("add2d_bug", "add2d_kernel", run_add2d, "漏写", MATRIX),
 ]
 
 
@@ -189,9 +245,10 @@ def main():
     rng = random.Random(20261208)
     failed = 0
     print(f"{'内核':<18}{'n':>6}{'结果':>8}  期望")
-    for module_name, kernel_name, runner, expect in CASES:
+    total = 0
+    for module_name, kernel_name, runner, expect, inputs in CASES:
         kernel = load_kernel(module_name, kernel_name)
-        for n in SIZES:
+        for label, n in inputs:
             value = runner(kernel, n, rng)
             if expect == "一致":
                 ok = value == 0
@@ -200,14 +257,19 @@ def main():
                 # n = 0 时没有任何元素可比，错误不会显现
                 ok = (value > 0) if n > 0 else (value == 0)
                 shown = f"{value} 处不符"
+            elif expect == "漏写":
+                expected = missing_elements(n)
+                ok = value == expected
+                shown = f"{value} 处不符（应为 {expected}）"
             else:
                 # 只有启动了的程序才会越界：n = 0 时网格为 0；n 是块大小整数倍时没有越界 lane
                 overflows = n > 0 and n % BLOCK != 0
                 ok = (value > 0) if overflows else (value == 0)
                 shown = f"改写 {value} 个哨兵"
+            total += 1
             failed += 0 if ok else 1
-            print(f"{module_name:<18}{n:>6}{shown:>14}  {expect} {'OK' if ok else '不符期望'}")
-    print(f"\n共 {len(CASES) * len(SIZES)} 组，{failed} 组不符期望")
+            print(f"{module_name:<18}{label:>6}{shown:>22}  {expect} {'OK' if ok else '不符期望'}")
+    print(f"\n共 {total} 组，{failed} 组不符期望")
     return 0 if failed == 0 else 1
 
 

@@ -1,40 +1,67 @@
 GPU: cuda 86，triton 3.0.0，BLOCK_SIZE=128
 内核                     n      结果  期望
-vector_add             0         0 处不符  一致 OK
-vector_add             1         0 处不符  一致 OK
-vector_add           127         0 处不符  一致 OK
-vector_add           128         0 处不符  一致 OK
-vector_add           129         0 处不符  一致 OK
-vector_add          1000         0 处不符  一致 OK
-vector_add_bug         0         0 处不符  不一致 OK
-vector_add_bug         1         1 处不符  不一致 OK
-vector_add_bug       127       127 处不符  不一致 OK
-vector_add_bug       128       127 处不符  不一致 OK
-vector_add_bug       129       129 处不符  不一致 OK
-vector_add_bug      1000       999 处不符  不一致 OK
-scale                  0         0 处不符  一致 OK
-scale                  1         0 处不符  一致 OK
-scale                127         0 处不符  一致 OK
-scale                128         0 处不符  一致 OK
-scale                129         0 处不符  一致 OK
-scale               1000         0 处不符  一致 OK
-relu                   0         0 处不符  一致 OK
-relu                   1         0 处不符  一致 OK
-relu                 127         0 处不符  一致 OK
-relu                 128         0 处不符  一致 OK
-relu                 129         0 处不符  一致 OK
-relu                1000         0 处不符  一致 OK
-inplace_add            0         0 处不符  一致 OK
-inplace_add            1         0 处不符  一致 OK
-inplace_add          127         0 处不符  一致 OK
-inplace_add          128         0 处不符  一致 OK
-inplace_add          129         0 处不符  一致 OK
-inplace_add         1000         0 处不符  一致 OK
-oob                    0      改写 0 个哨兵  越界 OK
-oob                    1    改写 127 个哨兵  越界 OK
-oob                  127      改写 1 个哨兵  越界 OK
-oob                  128      改写 0 个哨兵  越界 OK
-oob                  129    改写 127 个哨兵  越界 OK
-oob                 1000     改写 24 个哨兵  越界 OK
+vector_add             0                 0 处不符  一致 OK
+vector_add             1                 0 处不符  一致 OK
+vector_add           127                 0 处不符  一致 OK
+vector_add           128                 0 处不符  一致 OK
+vector_add           129                 0 处不符  一致 OK
+vector_add          1000                 0 处不符  一致 OK
+vector_add_bug         0                 0 处不符  不一致 OK
+vector_add_bug         1                 1 处不符  不一致 OK
+vector_add_bug       127               127 处不符  不一致 OK
+vector_add_bug       128               127 处不符  不一致 OK
+vector_add_bug       129               129 处不符  不一致 OK
+vector_add_bug      1000               999 处不符  不一致 OK
+scale                  0                 0 处不符  一致 OK
+scale                  1                 0 处不符  一致 OK
+scale                127                 0 处不符  一致 OK
+scale                128                 0 处不符  一致 OK
+scale                129                 0 处不符  一致 OK
+scale               1000                 0 处不符  一致 OK
+relu                   0                 0 处不符  一致 OK
+relu                   1                 0 处不符  一致 OK
+relu                 127                 0 处不符  一致 OK
+relu                 128                 0 处不符  一致 OK
+relu                 129                 0 处不符  一致 OK
+relu                1000                 0 处不符  一致 OK
+inplace_add            0                 0 处不符  一致 OK
+inplace_add            1                 0 处不符  一致 OK
+inplace_add          127                 0 处不符  一致 OK
+inplace_add          128                 0 处不符  一致 OK
+inplace_add          129                 0 处不符  一致 OK
+inplace_add         1000                 0 处不符  一致 OK
+oob                    0              改写 0 个哨兵  越界 OK
+oob                    1            改写 127 个哨兵  越界 OK
+oob                  127              改写 1 个哨兵  越界 OK
+oob                  128              改写 0 个哨兵  越界 OK
+oob                  129            改写 127 个哨兵  越界 OK
+oob                 1000             改写 24 个哨兵  越界 OK
+add2d                0x0                 0 处不符  一致 OK
+add2d                1x1                 0 处不符  一致 OK
+add2d              15x17                 0 处不符  一致 OK
+add2d              16x16                 0 处不符  一致 OK
+add2d              17x17                 0 处不符  一致 OK
+add2d              18x18                 0 处不符  一致 OK
+add2d               20x5                 0 处不符  一致 OK
+add2d               5x20                 0 处不符  一致 OK
+add2d              32x32                 0 处不符  一致 OK
+transpose            0x0                 0 处不符  一致 OK
+transpose            1x1                 0 处不符  一致 OK
+transpose          15x17                 0 处不符  一致 OK
+transpose          16x16                 0 处不符  一致 OK
+transpose          17x17                 0 处不符  一致 OK
+transpose          18x18                 0 处不符  一致 OK
+transpose           20x5                 0 处不符  一致 OK
+transpose           5x20                 0 处不符  一致 OK
+transpose          32x32                 0 处不符  一致 OK
+add2d_bug            0x0           0 处不符（应为 0）  漏写 OK
+add2d_bug            1x1           0 处不符（应为 0）  漏写 OK
+add2d_bug          15x17           0 处不符（应为 0）  漏写 OK
+add2d_bug          16x16           0 处不符（应为 0）  漏写 OK
+add2d_bug          17x17           0 处不符（应为 0）  漏写 OK
+add2d_bug          18x18         18 处不符（应为 18）  漏写 OK
+add2d_bug           20x5           0 处不符（应为 0）  漏写 OK
+add2d_bug           5x20         15 处不符（应为 15）  漏写 OK
+add2d_bug          32x32       480 处不符（应为 480）  漏写 OK
 
-共 36 组，0 组不符期望
+共 63 组，0 组不符期望

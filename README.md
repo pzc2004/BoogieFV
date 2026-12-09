@@ -51,6 +51,7 @@ SMT-LIB → Z3
 
 - `procedure`、`requires`、`ensures`（`modifies` 在单过程模型下直接报错，不静默忽略）；
 - 赋值、if、while、`invariant`；
+- `div` / `mod`（除数必须是正整数常量）；
 - `assert`、`assume`、`havoc`；
 - map、数组读写和 `forall`/`exists` 量词。
 
@@ -69,7 +70,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     size: y_ptr = n_elements
     size: out_ptr = n_elements
     assumes: n_elements >= 0
-    assumes: n_elements <= n_programs * 128
+    assumes: n_elements <= n_programs0 * 128
     ensures: not mask or read(out_ptr, offsets) == read(x_ptr, offsets) + read(y_ptr, offsets)
     """
     pid = tl.program_id(axis=0)
@@ -82,6 +83,36 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 ```
 
 前端用 Python 标准库 `ast` 解析内核，不依赖 Triton 本身。它引入符号 pid 与符号 lane，把每个 tile 值取成"第 lane 个元素"，于是内核体变成一段标量 Boogie++ 程序；再自动生成三条旁条件——写入地址互不重叠、输出区间被覆盖、同一指针上其他 lane 的写入不影响本 lane 的读取——以及掩码为假时不改写的 frame 条件。逐 lane 过程和旁条件都由同一个 wp/VC/Z3 内核验证。
+
+二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
+
+```python
+@triton.jit
+def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                     STRIDE: tl.constexpr):
+    """triton-fv
+    const: BLOCK_M = 16
+    const: BLOCK_N = 16
+    const: STRIDE = 32
+    size: x_ptr = 1024
+    size: out_ptr = 1024
+    assumes: M >= 0 and N >= 0
+    assumes: M <= n_programs0 * 16 and N <= n_programs1 * 16
+    assumes: M <= 32 and N <= 32
+    tiles: m = offs_m, n = offs_n
+    covers: out_ptr = n * 32 + m where 0 <= m and m < M and 0 <= n and n < N
+    ensures: not mask or read(out_ptr, offs_n * 32 + offs_m) == read(x_ptr, offs_m * 32 + offs_n)
+    """
+    pid_m = tl.program_id(axis=0)
+    pid_n = tl.program_id(axis=1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    mask = (offs_m < M) and (offs_n < N)
+    x = tl.load(x_ptr + offs_m * STRIDE + offs_n, mask=mask)
+    tl.store(out_ptr + offs_n * STRIDE + offs_m, x, mask=mask)
+```
+
+二维内核的步长要用 `const:` 固定：符号步长下地址是非线性约束，SMT 求解器判不了。
 
 ```bash
 uv run boogiefv --triton examples/triton/vector_add.py
@@ -99,7 +130,7 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组）见 `docs/gpu-diff-output.txt`：4 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素。
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 63 组）见 `docs/gpu-diff-output.txt`：6 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合。
 
 ## 规约锁定与 agent 权限
 
@@ -155,9 +186,9 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - map/数组读写与量词，替换避免变量捕获；
 - JSON 验证报告、源码行号与规约 hash；
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
-- Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件。
+- Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **65 个单元测试全部通过**。`examples/triton/` 下 6 个内核里 4 个验证通过，另外 2 个是故意写错的（运算符写错、无掩码越界），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **84 个单元测试全部通过**。`examples/triton/` 下 9 个内核里 6 个验证通过，另外 3 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
@@ -170,6 +201,7 @@ uv run boogiefv examples/boogie/double.bpl
 uv run boogiefv examples/boogie/array_fill.bpl   # 循环 + map + 量词不变式
 uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run boogiefv --triton examples/triton/vector_add.py
+uv run boogiefv --triton examples/triton/transpose.py   # 二维 tile
 uv run python -m unittest discover -s tests -v
 ```
 

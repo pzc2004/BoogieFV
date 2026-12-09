@@ -30,7 +30,7 @@ Boogie++ 分为核心层与领域扩展层。
 已实现：
 
 - 类型：`int`、`bool`（标量）、`[int]int` 及其嵌套（map，键和值只支持 int）；
-- 算术：`+ - *`、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；
+- 算术：`+ - *`、`div` / `mod`（除数必须是正整数常量）、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；
 - 比较：`< <= > >= == !=`；
 - 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；
 - 语句：赋值、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
@@ -48,13 +48,14 @@ Boogie++ 分为核心层与领域扩展层。
 
 首个领域扩展是 **Triton 子集前端**（`triton_frontend.py`，命令行 `--triton`）。选 Triton 而不是 CUDA 或 PTX，是因为内核本身就是 Python，可以用标准库 `ast` 解析，验证器不依赖 Triton；语义上 tile 是定长向量，逐 lane 符号化后就是一段标量程序。
 
-v1 支持：
+支持：
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`；
-- 表达式：`+ - *`、一元负号、比较、`and/or/not`、`tl.program_id(axis=0)`、`tl.arange(0, BLOCK)`；
-- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
-- 每个指针参数最多写一次；旁条件生成要求内核体没有分支。
+- 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 每个指针参数最多写一次；旁条件生成要求内核体没有分支；
+- 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`。
 
 扩展不是新的验证逻辑。前端把领域构造降级成核心层的 Boogie++ 过程，核心验证器只处理降级后的程序。Ascend/TileLang 风格的 `kernel`/`tile` 语法仍是后续方向。
 
@@ -85,11 +86,11 @@ out = x + y
 tl.store(out_ptr + offsets, out, mask=mask)
 ```
 
-前端引入符号 `__pid` 与符号 `__lane`（`0 <= __lane < BLOCK_SIZE`），把每个 tile 值取成"第 `__lane` 个元素"，内核体就降级成标量 Boogie++ 程序（布尔 tile 用 0/1 整数表示）：
+前端引入符号 `__pid0` 与符号 `__lane0`（`0 <= __lane0 < BLOCK_SIZE`），把每个 tile 值取成"第 `__lane0` 个元素"，内核体就降级成标量 Boogie++ 程序（布尔 tile 用 0/1 整数表示）：
 
 ```text
-var pid: int;      pid := __pid;
-var offsets: int;  offsets := ((pid * 128) + __lane);
+var pid: int;      pid := __pid0;
+var offsets: int;  offsets := ((pid * 128) + __lane0);
 var mask: int;
 if ((offsets < n_elements)) { mask := 1; } else { mask := 0; }
 assert ((mask == 1)) ==> (0 <= (x_ptr + offsets) - x_ptr && (x_ptr + offsets) - x_ptr < n_elements);
@@ -100,16 +101,55 @@ var x: int;        x := __t1;
 if ((mask == 1)) { mem_out_ptr[(out_ptr + offsets)] := out; }
 ```
 
+二维 tile 用 `[:, None]` / `[None, :]` 标出轴，前端相应引入 `__pid1` 与 `__lane1`，tile 值取成"第 (`__lane0`, `__lane1`) 个元素"。每个值同时记下形状，运算和掩码按 NumPy 规则右对齐广播，形状对不上直接报错。
+
 "所有 lane 合起来也对"由自动生成的旁条件保证，每条都是一个独立的 Boogie++ 过程：
 
-1. **不重叠**：同一次写入里，任意两个不同的 (pid, lane) 得到的地址不同；
-2. **覆盖性**：对声明了大小的输出，每个合法下标 i 都存在 (pid, lane) 写到它，需要 `assumes` 给出 `n_elements <= n_programs * BLOCK_SIZE`；
+1. **不重叠**：同一次写入里，任意两个不同的、掩码为真的 (pid, lane) 得到的地址不同；
+2. **覆盖性**：声明的输出地址空间里，每个地址都被某个掩码为真的 (pid, lane) 写到；
 3. **读写独立**：同一指针上，其他 lane 的写入地址不等于本 lane 的读取地址；
 4. **frame**：掩码为假的 lane 不改写该地址，作为逐 lane 过程的后条件自动生成。
 
+一维内核的覆盖性用存在量词表达，需要 `assumes` 给出 `n_elements <= n_programs0 * BLOCK_SIZE`：
+
+```text
+procedure add_kernel_cover_1(..., n_elements: int, n_programs0: int, i: int)
+  requires 0 <= i && i < n_elements;
+  requires (n_elements <= (n_programs0 * 128));
+  ensures exists __pid0: int, __lane0: int ::
+    (0 <= __pid0 && __pid0 < n_programs0 && 0 <= __lane0 && __lane0 < 128
+     && ((((__pid0 * 128) + __lane0) < n_elements))
+     && (out_ptr + ((__pid0 * 128) + __lane0)) == out_ptr + i);
+{ }
+```
+
+二维内核的地址是两个轴的乘积。四个变量的存在量词 Z3 解不出来（实测默认策略以及 `qe`、`qe2` 等量词消去策略在 20 秒内全部超时），所以改用显式见证：规约用 `covers:` 声明输出地址空间，用 `tiles:` 说明每个坐标由哪条轴的 tile 偏移铺满，前端把存在量词消成 `pid = min(c div A, 程序数 - 1)`、`lane = c - pid * A`：
+
+```text
+procedure add2d_kernel_cover_1(..., M: int, N: int, n_programs0: int, n_programs1: int, m: int, n: int)
+  requires ((0 <= m) && (m < M) && (0 <= n) && (n < N));
+  ...
+{
+  var __wp0: int;
+  var __wl0: int;
+  var __wp1: int;
+  var __wl1: int;
+  if (m < n_programs0 * 16) { __wp0 := m div 16; } else { __wp0 := n_programs0 - 1; }
+  __wl0 := m - __wp0 * 16;
+  if (n < n_programs1 * 16) { __wp1 := n div 16; } else { __wp1 := n_programs1 - 1; }
+  __wl1 := n - __wp1 * 16;
+  assert 0 <= __wp0 && __wp0 < n_programs0 && 0 <= __wp1 && __wp1 < n_programs1
+         && 0 <= __wl0 && __wl0 < 16 && 0 <= __wl1 && __wl1 < 16
+         && (((((__wp0 * 16) + __wl0) < M) && (((__wp1 * 16) + __wl1) < N)))
+         && (out_ptr + (((__wp0 * 16) + __wl0) * 32) + ((__wp1 * 16) + __wl1)) == out_ptr + (((m * 32) + n));
+}
+```
+
+只要"存在某个 (pid, lane) 写到坐标 c"，这个取法一定能取到，所以断言失败就是真的没覆盖到，反例里的坐标就是漏写的地址。`div` / `mod` 因此进入 Boogie++ 核心，除数限正整数常量，结果仍在线性整数算术内。
+
 逐 lane 过程还会自动插入访存越界的 `assert`（前提是用 `size:` 声明了大小）。
 
-不在证明范围内：不同指针参数指向互不重叠的内存（启动假设）；Triton 编译器把内核编译成 PTX 的正确性。
+不在证明范围内：不同指针参数指向互不重叠的内存（启动假设）；Triton 编译器把内核编译成 PTX 的正确性；二维内核的步长是 `const:` 固定的具体值（符号步长下地址是非线性约束）。
 
 ## 5. wp 与验证条件
 
@@ -210,9 +250,10 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 45 个单元测试覆盖：
+现有 84 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
+- `div` / `mod` 及其除数限制；
 - off-by-one 和 assert 违反的失败路径；
 - 反例满足前条件且确实违反 VC；
 - 算术/布尔括号解析回退；
@@ -224,16 +265,19 @@ agent 不得修改：
 - 循环 + 量词不变式（数组填充）及其写错值时的反例；
 - `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性；
 - Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同指针两次写、内核含分支、缺 `tl.arange`、未知函数）报错。
+- 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
 
 ### GPU 对照测试
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 63 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
-- `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）。
+- `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）；
+- `add2d`、`transpose`：全部一致；
+- `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）。
 
 ### 后续 benchmark
 
