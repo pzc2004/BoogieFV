@@ -34,14 +34,14 @@ Boogie++ 分为核心层与领域扩展层。
 - 比较：`< <= > >= == !=`（`bv32` 按有符号数比较）；
 - 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；
 - 语句：赋值（int 与 bool）、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
-- 过程：单个 `procedure`、`requires`、`ensures`、`invariant`；
+- 过程：多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、`invariant`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；
 - 声明、作用域与类型检查；量词绑定变量不得与已声明变量重名。
 
 表达式解析是统一的：括号里的内容先按完整表达式解析，再由外层上下文决定它是算术还是布尔，不靠异常回退。
 
 尚未实现：
 
-- 多过程调用、全局变量、`modifies` 和模块化契约（`modifies` 子句目前直接报错，不静默忽略）。
+- 递归调用；`old` 出现在 ensures 之外。两者都直接报错。
 
 语法向 Boogie 靠拢。仓库只保留 Boogie++ 一条输入链，早期 IMP 原型（`pre/post/inv`）已删除。
 
@@ -174,6 +174,7 @@ procedure add2d_kernel_cover_1(..., M: int, N: int, n_programs0: int, n_programs
 | `if b then S1 else S2` | (b ⇒ wp(S1,Q)) ∧ (¬b ⇒ wp(S2,Q)) |
 | `a[i] = e` | Q[a[i := e]/a] |
 | 语句序列 S1;S2 | wp(S1, wp(S2,Q)) |
+| `call r := f(a)` | Pre_f[a] ∧ ∀ g', r' :: (Post_f[a, g'/g, r'/r] ⇒ Q[g'/g, r/r])，g 是 f 的 modifies |
 
 while 必须提供不变式 I：
 
@@ -260,7 +261,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 145 个单元测试覆盖：
+现有 151 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -271,7 +272,8 @@ agent 不得修改：
 - 算术/布尔括号解析回退；
 - while 缺少不变式时拒绝；
 - skip；
-- 未声明变量、bool 赋值、不支持的 map 类型、`modifies` 子句、量词变量遮蔽的拒绝；
+- 未声明变量、bool 赋值、不支持的 map 类型、量词变量遮蔽的拒绝；
+- 多过程：调用按契约验证，被调用过程写错在它自己的 VC 上失败，入口只看到契约；全局变量、`modifies`、`old`；缺 `modifies`、递归、`old` 位置不对、实参或返回值个数不对被拒绝；
 - JSON schema、源码行号、规约 hash 和反例前条件标注；
 - map 读写与 frame 性质、嵌套 map 更新；
 - 循环 + 量词不变式（数组填充）及其写错值时的反例；
@@ -306,7 +308,6 @@ agent 不得修改：
 - 线性不变式循环；
 - 数组清零、拷贝、向量加法；
 - 分块覆盖、尾块和越界；
-- 多过程契约；
 - 非线性、量词和 unknown 案例；
 - int32/int64 溢出与简单浮点案例（可选扩展）。
 

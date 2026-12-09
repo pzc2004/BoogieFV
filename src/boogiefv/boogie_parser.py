@@ -20,9 +20,9 @@ procedure f(x: int, y: int) returns (r: int)
 表达式支持 map 读取 a[i] 与更新 a[i := v]；布尔表达式支持 forall/exists。
 单过程模型没有全局变量，modifies 子句没有意义，直接报错而不是悄悄忽略。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BoolAssign, BoolLit,
-                        Havoc, If, Imp, Program, Quantifier, Select, Skip, Store,
-                        Var, VarDecl, While)
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BoolAssign, BoolLit, Call,
+                        Havoc, If, Imp, Procedure, Program, Quantifier, Select, Skip,
+                        Store, Var, VarDecl, While)
 from .parser import KEYWORDS, ParseError, Parser
 from .semantic import check_boogie_program
 
@@ -109,11 +109,13 @@ class BoogieParser(Parser):
                 break
         return params
 
-    def parse_procedure(self) -> Program:
+    def parse_procedure(self, globals_: dict) -> Procedure:
         self.expect("procedure")
-        kind, _ = self.next()  # 过程名，当前单过程模型不使用
-        if kind != "id":
+        kind, name = self.next()
+        if kind != "id" or name in KEYWORDS:
             raise ParseError("procedure 后缺少过程名")
+        line = self.token_lines[self.pos - 1]
+        self.declared = dict(globals_)
         self.expect("(")
         params = self.parse_typed_vars()
         self.expect(")")
@@ -125,6 +127,7 @@ class BoogieParser(Parser):
 
         requires = []
         ensures = []
+        modifies = []
         while True:
             if self.accept("requires"):
                 requires.append(self.parse_bexpr())
@@ -132,16 +135,38 @@ class BoogieParser(Parser):
             elif self.accept("ensures"):
                 ensures.append(self.parse_bexpr())
                 self.expect(";")
-            elif self.peek()[1] == "modifies":
-                raise ParseError("当前单过程模型没有全局变量，modifies 子句没有意义；请删除该子句")
+            elif self.accept("modifies"):
+                while True:
+                    kind, var = self.next()
+                    if kind != "id" or var in KEYWORDS:
+                        raise ParseError(f"modifies 后应为变量名，遇到 {var!r}")
+                    modifies.append(var)
+                    if not self.accept(","):
+                        break
+                self.expect(";")
             else:
                 break
         body = self.parse_block()
-        if self.peek()[0] != "eof":
-            raise ParseError("当前只支持单个 procedure，过程体之后还有多余内容")
-        program = Program(_conj(requires), body, _conj(ensures))
-        program.signature = params + returns
-        check_boogie_program(program, dict(params + returns))
+        return Procedure(name, params, returns, _conj(requires), _conj(ensures), modifies, body, line)
+
+    def parse_program(self) -> Program:
+        """一个源文件：全局变量声明 + 若干过程。最后一个过程是入口。"""
+        program = Program()
+        while self.peek()[0] != "eof":
+            if self.peek()[1] == "var":
+                self.next()
+                kind, name = self.next()
+                if kind != "id" or name in KEYWORDS:
+                    raise ParseError(f"var 后应为变量名，遇到 {name!r}")
+                self.expect(":")
+                program.globals[name] = self.parse_type()
+                self.expect(";")
+            elif self.peek()[1] == "procedure":
+                program.procedures.append(self.parse_procedure(program.globals))
+            else:
+                raise ParseError(f"顶层只支持 var 和 procedure，遇到 {self.peek()[1]!r}")
+        if not program.procedures:
+            raise ParseError("至少需要一个 procedure")
         return program
 
     def parse_stmt(self):
@@ -173,6 +198,34 @@ class BoogieParser(Parser):
                 raise ParseError(f"havoc 后应为变量名，遇到 {name!r}")
             self.expect(";")
             return Havoc(name)
+        if val == "call":
+            self.next()
+            kind, first = self.next()
+            if kind != "id" or first in KEYWORDS:
+                raise ParseError(f"call 后应为过程名或返回值变量名，遇到 {first!r}")
+            returns = []
+            if self.peek()[1] == "(":
+                name = first   # call f(a)
+            else:
+                returns.append(first)   # call r := f(a) 或 call r1, r2 := f(a)
+                while self.accept(","):
+                    kind, var = self.next()
+                    if kind != "id" or var in KEYWORDS:
+                        raise ParseError(f"call 的返回值处应为变量名，遇到 {var!r}")
+                    returns.append(var)
+                self.expect(":=")
+                kind, name = self.next()
+                if kind != "id" or name in KEYWORDS:
+                    raise ParseError(f"call 后应为过程名，遇到 {name!r}")
+            self.expect("(")
+            args = []
+            if self.peek()[1] != ")":
+                args.append(self.parse_any())
+                while self.accept(","):
+                    args.append(self.parse_any())
+            self.expect(")")
+            self.expect(";")
+            return Call(name, args, returns)
         if val == "skip":
             self.next()
             self.expect(";")
@@ -227,4 +280,6 @@ class BoogieParser(Parser):
 
 
 def parse_boogie(text: str) -> Program:
-    return BoogieParser(text).parse_procedure()
+    program = BoogieParser(text).parse_program()
+    check_boogie_program(program)
+    return program

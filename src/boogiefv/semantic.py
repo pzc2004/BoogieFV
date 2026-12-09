@@ -1,32 +1,57 @@
-"""Boogie 核心子集的声明、作用域与类型检查。
+"""Boogie++ 的声明、作用域与类型检查。
 
 类型：int、bool、bv32（标量），以及键为 int / bv32、值为 int / bv32 的 map 及其嵌套。
 bool 变量可以出现在布尔表达式里、可以赋值；不能参与算术，也不能和整数比较。
 bv32 是 32 位补码整数：算术回绕，比较按有符号数；不支持 div / mod。整数字面量出现在 bv32
 上下文里按 bv32 解释，必须落在 int32 范围内。
+
+一个源文件由全局变量和若干过程组成，最后一个过程是入口。过程之间靠契约调用：
+被调用过程只能修改 modifies 子句列出的全局变量，调用方必须同样允许这些变量；
+入口过程没有 modifies 子句时视为可以修改任何全局变量。不支持递归。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit,
-                      BoolVar, Cmp, Havoc, If, Imp, Not, Num, Or, Program, Quantifier,
-                      Select, Skip, Store, Var, VarDecl, While, split_map_type)
+                        BoolVar, Call, Cmp, Havoc, If, Imp, Not, Num, Old, Or, Program,
+                        Quantifier, Select, Skip, Store, Var, VarDecl, While, split_map_type)
 from .parser import ParseError
 
-
-def check_boogie_program(program: Program, declarations: dict) -> dict:
-    declared = dict(declarations)
-    for name, ty in declared.items():
-        _check_type(name, ty)
-    for stmt in program.body:
-        _collect_declarations(stmt, declared)
-    _check_bexpr(program.pre, declared)
-    _check_bexpr(program.post, declared)
-    for stmt in program.body:
-        _check_stmt(stmt, declared)
-    program.decls = declared
-    return declared
-
-
 BV32_MIN, BV32_MAX = -(2 ** 31), 2 ** 31
+
+
+def check_boogie_program(program: Program) -> dict:
+    for name, ty in program.globals.items():
+        _check_type(name, ty)
+    procs = {}
+    for proc in program.procedures:
+        if proc.name in procs or proc.name in program.globals:
+            raise ParseError(f"过程名重复或与全局变量重名: {proc.name}")
+        procs[proc.name] = proc
+
+    decls = dict(program.globals)
+    for proc in program.procedures:
+        declared = dict(program.globals)
+        for name, ty in proc.params + proc.returns:
+            if name in declared:
+                raise ParseError(f"过程 {proc.name} 的参数 {name} 与已有变量重名")
+            _check_type(name, ty)
+            declared[name] = ty
+        for stmt in proc.body:
+            _collect_declarations(stmt, declared)
+        _check_bexpr(proc.requires, declared)
+        _check_bexpr(proc.ensures, declared, allow_old=True)
+        for g in proc.modifies:
+            if g not in program.globals:
+                raise ParseError(f"过程 {proc.name} 的 modifies 引用了不是全局变量的 {g}")
+        for stmt in proc.body:
+            _check_stmt(stmt, declared, procs)
+        for name, ty in declared.items():
+            if name in decls and decls[name] != ty:
+                raise ParseError(f"变量 {name} 在不同过程里类型不一致：{decls[name]} 与 {ty}")
+            decls[name] = ty
+    _check_modifies(program, procs)
+    _check_no_recursion(procs)
+    program.decls = decls
+    return decls
 
 
 def _check_type(name: str, ty: str):
@@ -76,7 +101,7 @@ def _collect_declarations(stmt, declared: dict):
             _collect_declarations(child, declared)
 
 
-def _check_stmt(stmt, declared: dict):
+def _check_stmt(stmt, declared: dict, procs: dict):
     if isinstance(stmt, VarDecl):
         return
     if isinstance(stmt, Assign):
@@ -102,23 +127,49 @@ def _check_stmt(stmt, declared: dict):
     elif isinstance(stmt, If):
         _check_bexpr(stmt.cond, declared)
         for child in stmt.then_body + stmt.else_body:
-            _check_stmt(child, declared)
+            _check_stmt(child, declared, procs)
     elif isinstance(stmt, While):
         _check_bexpr(stmt.cond, declared)
         _check_bexpr(stmt.inv, declared)
         for child in stmt.body:
-            _check_stmt(child, declared)
+            _check_stmt(child, declared, procs)
+    elif isinstance(stmt, Call):
+        callee = procs.get(stmt.name)
+        if callee is None:
+            raise ParseError(f"调用了未定义的过程 {stmt.name}")
+        if len(stmt.args) != len(callee.params):
+            raise ParseError(f"过程 {callee.name} 需要 {len(callee.params)} 个参数，调用给了 {len(stmt.args)} 个")
+        if len(stmt.returns) != len(callee.returns):
+            raise ParseError(f"过程 {callee.name} 返回 {len(callee.returns)} 个值，调用接收 {len(stmt.returns)} 个")
+        for arg, (pname, pty) in zip(stmt.args, callee.params):
+            if pty == "bool":
+                if not isinstance(arg, BExpr):
+                    raise ParseError(f"过程 {callee.name} 的参数 {pname} 是 bool，实参不是布尔表达式")
+                _check_bexpr(arg, declared)
+            else:
+                actual = _type_of(arg, declared)
+                if actual != pty and not (pty == "bv32" and _fits(arg, "bv32")):
+                    raise ParseError(f"过程 {callee.name} 的参数 {pname} 是 {pty}，实参是 {actual}")
+        for var, (rname, rty) in zip(stmt.returns, callee.returns):
+            if var not in declared:
+                raise ParseError(f"使用未声明变量: {var}")
+            if declared[var] != rty:
+                raise ParseError(f"过程 {callee.name} 的返回值 {rname} 是 {rty}，接收它的 {var} 是 {declared[var]}")
     elif isinstance(stmt, Skip):
         return
     else:
         raise ParseError(f"暂不支持的语句节点: {stmt!r}")
 
 
-def _type_of(expr, declared: dict) -> str:
+def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
     if isinstance(expr, BExpr):
         raise ParseError("布尔表达式不能出现在算术表达式里")
     if isinstance(expr, Num):
         return "int"
+    if isinstance(expr, Old):
+        if not allow_old:
+            raise ParseError("old(...) 只能出现在 ensures 里")
+        return _type_of(expr.expr, declared)
     if isinstance(expr, Var):
         if expr.name not in declared:
             raise ParseError(f"使用未声明变量: {expr.name}")
@@ -127,8 +178,8 @@ def _type_of(expr, declared: dict) -> str:
             raise ParseError(f"bool 变量 {expr.name} 不能出现在算术表达式中")
         return ty
     if isinstance(expr, BinOp):
-        left = _type_of(expr.left, declared)
-        right = _type_of(expr.right, declared)
+        left = _type_of(expr.left, declared, allow_old)
+        right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "算术运算的操作数")
         if ty not in ("int", "bv32"):
             raise ParseError("算术运算的操作数必须是 int 或 bv32")
@@ -140,27 +191,27 @@ def _type_of(expr, declared: dict) -> str:
                 raise ParseError(f"bv32 不支持 {expr.op}：位向量除法向零取整，与 Boogie 的欧几里得除法不同")
         return ty
     if isinstance(expr, Select):
-        ty = _type_of(expr.map, declared)
+        ty = _type_of(expr.map, declared, allow_old)
         parts = split_map_type(ty)
         if parts is None:
             raise ParseError(f"对非 map 类型 {ty} 做下标访问")
-        if _type_of(expr.index, declared) != parts[0] and not _fits(expr.index, parts[0]):
+        if _type_of(expr.index, declared, allow_old) != parts[0] and not _fits(expr.index, parts[0]):
             raise ParseError(f"map 下标类型不匹配：期望 {parts[0]}")
         return parts[1]
     if isinstance(expr, Store):
-        ty = _type_of(expr.map, declared)
+        ty = _type_of(expr.map, declared, allow_old)
         parts = split_map_type(ty)
         if parts is None:
             raise ParseError(f"对非 map 类型 {ty} 做下标更新")
-        if _type_of(expr.index, declared) != parts[0] and not _fits(expr.index, parts[0]):
+        if _type_of(expr.index, declared, allow_old) != parts[0] and not _fits(expr.index, parts[0]):
             raise ParseError(f"map 下标类型不匹配：期望 {parts[0]}")
-        if _type_of(expr.value, declared) != parts[1] and not _fits(expr.value, parts[1]):
+        if _type_of(expr.value, declared, allow_old) != parts[1] and not _fits(expr.value, parts[1]):
             raise ParseError(f"map 更新的值类型不匹配：期望 {parts[1]}")
         return ty
     raise ParseError(f"不支持的表达式节点: {expr!r}")
 
 
-def _check_bexpr(expr, declared: dict):
+def _check_bexpr(expr, declared: dict, allow_old: bool = False):
     if isinstance(expr, BoolLit):
         return
     if isinstance(expr, BoolVar):
@@ -170,8 +221,8 @@ def _check_bexpr(expr, declared: dict):
             raise ParseError(f"变量 {expr.name} 不是 bool，不能当布尔值用")
         return
     if isinstance(expr, Cmp):
-        left = _type_of(expr.left, declared)
-        right = _type_of(expr.right, declared)
+        left = _type_of(expr.left, declared, allow_old)
+        right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "比较运算的操作数")
         if ty in ("int", "bv32"):
             return
@@ -179,24 +230,82 @@ def _check_bexpr(expr, declared: dict):
             return  # map 相等：逐点相等，交给 SMT 的数组外延性
         raise ParseError("比较运算的操作数必须是 int / bv32，或同类型的 map（仅支持 == 和 !=）")
     if isinstance(expr, (And, Or, Imp)):
-        _check_bexpr(expr.left, declared)
-        _check_bexpr(expr.right, declared)
+        _check_bexpr(expr.left, declared, allow_old)
+        _check_bexpr(expr.right, declared, allow_old)
         return
     if isinstance(expr, Not):
-        _check_bexpr(expr.operand, declared)
+        _check_bexpr(expr.operand, declared, allow_old)
         return
     if isinstance(expr, Quantifier):
         inner = dict(declared)
         bound = set()
         for name, ty in expr.vars:
-            if ty != "int":
-                raise ParseError(f"量词只支持绑定 int 变量，{name} 的类型是 {ty}")
+            _check_type(name, ty)
             if name in declared:
                 raise ParseError(f"量词绑定变量 {name} 与已声明变量重名")
             if name in bound:
                 raise ParseError(f"量词绑定变量重复: {name}")
             bound.add(name)
             inner[name] = ty
-        _check_bexpr(expr.body, inner)
+        _check_bexpr(expr.body, inner, allow_old)
         return
     raise ParseError(f"不支持的布尔表达式节点: {expr!r}")
+
+
+def _written_globals(stmts, procs: dict) -> set:
+    """语句序列直接写入的全局变量，以及调用的过程声明会修改的全局变量。"""
+    out = set()
+    for stmt in stmts:
+        if isinstance(stmt, (Assign, BoolAssign, Havoc)):
+            out.add(stmt.var)
+        elif isinstance(stmt, If):
+            out |= _written_globals(stmt.then_body + stmt.else_body, procs)
+        elif isinstance(stmt, While):
+            out |= _written_globals(stmt.body, procs)
+        elif isinstance(stmt, Call):
+            out |= set(procs[stmt.name].modifies)
+    return out
+
+
+def _check_modifies(program: Program, procs: dict):
+    entry = program.procedures[-1]
+    for proc in program.procedures:
+        needed = _written_globals(proc.body, procs) & set(program.globals)
+        if proc.modifies:
+            allowed = set(proc.modifies)
+        elif proc is entry:
+            allowed = set(program.globals)   # 入口过程不写 modifies 时可以修改任何全局变量
+        else:
+            allowed = set()
+        extra = needed - allowed
+        if extra:
+            raise ParseError(f"过程 {proc.name} 修改了全局变量 {', '.join(sorted(extra))}，"
+                             f"但 modifies 子句没有列出")
+
+
+def _check_no_recursion(procs: dict):
+    calls = {name: set() for name in procs}
+    for name, proc in procs.items():
+        stack, seen = list(proc.body), set()
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, Call):
+                calls[name].add(stmt.name)
+            elif isinstance(stmt, If):
+                stack += stmt.then_body + stmt.else_body
+            elif isinstance(stmt, While):
+                stack += stmt.body
+    state = {}
+
+    def visit(name, path):
+        if state.get(name) == "done":
+            return
+        if state.get(name) == "active":
+            raise ParseError(f"不支持递归：{' -> '.join(path + [name])}")
+        state[name] = "active"
+        for callee in sorted(calls[name]):
+            visit(callee, path + [name])
+        state[name] = "done"
+
+    for name in procs:
+        visit(name, [])

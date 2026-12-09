@@ -6,12 +6,12 @@ boogie_parser.BoogieParser 继承本类后补全。
 import re
 
 from .ast_nodes import (And, BExpr, BinOp, BoolLit, BoolVar, Cmp, Expr, Imp, Not, Num,
-                      Or, Var)
+                      Old, Or, Var)
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
-            "div", "mod", "bv32"}
+            "div", "mod", "bv32", "call"}   # old 是上下文关键字：后面紧跟 ( 才是 old(...)
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释
@@ -208,6 +208,11 @@ class Parser:
         kind, val = self.next()
         if kind == "num":
             return Num(int(val))
+        if val == "old" and self.peek()[1] == "(":
+            self.next()
+            inner = self.parse_any()
+            self.expect(")")
+            return Old(inner)
         if kind == "id" and val not in KEYWORDS:
             return self.variable(val)
         if val == "(":

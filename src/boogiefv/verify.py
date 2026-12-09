@@ -50,9 +50,8 @@ def verify_source(text: str, timeout_ms: int = 10000, lock: str = None) -> Repor
     spec_version = boogie_spec_hash(program)
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
-    vcs = generate_vcs(program)
-    results = [solve_vc(vc, timeout_ms, refine_with=program.pre, decls=program.decls)
-               for vc in vcs]
+    results = [solve_vc(vc, timeout_ms, refine_with=vc.precondition, decls=vc.decls)
+               for vc in generate_vcs(program)]
     return Report(results, spec_version, source_hash(text),
                   spec_locked=lock is not None,
                   spec_matches_lock=True if lock is not None else None)

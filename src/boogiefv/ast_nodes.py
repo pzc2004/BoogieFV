@@ -29,6 +29,12 @@ class BinOp(Expr):
 
 
 @dataclass
+class Old(Expr):
+    """old(e)：过程入口时 e 的值。只出现在 ensures 里。"""
+    expr: Expr
+
+
+@dataclass
 class Select(Expr):
     """map 读取：m[i]"""
     map: Expr
@@ -121,6 +127,15 @@ class BoolAssign(Stmt):
 
 
 @dataclass
+class Call(Stmt):
+    """call r1, r2 := f(a, b); 或 call f(a, b);"""
+    name: str
+    args: list          # 实参表达式
+    returns: list       # 接收返回值的变量名
+    line: int = 0
+
+
+@dataclass
 class Assert(Stmt):
     cond: BExpr
     line: int = 0
@@ -162,12 +177,23 @@ class While(Stmt):
 
 
 @dataclass
+class Procedure:
+    name: str
+    params: list = field(default_factory=list)      # [(参数名, 类型)]
+    returns: list = field(default_factory=list)     # [(参数名, 类型)]
+    requires: BExpr = None
+    ensures: BExpr = None
+    modifies: list = field(default_factory=list)    # 可能修改的全局变量
+    body: list = field(default_factory=list)
+    line: int = 0
+
+
+@dataclass
 class Program:
-    pre: BExpr
-    body: list
-    post: BExpr
-    decls: dict = field(default_factory=dict)      # 变量名 -> 类型，由语义检查填充
-    signature: list = field(default_factory=list)   # [(参数名, 类型)]，规约锁定用
+    """一个源文件：全局变量 + 若干过程。最后一个过程是入口。"""
+    procedures: list = field(default_factory=list)
+    globals: dict = field(default_factory=dict)     # 全局变量名 -> 类型
+    decls: dict = field(default_factory=dict)       # 所有名字 -> 类型，由语义检查填充
 
 
 # ---- 类型字符串工具 ----
@@ -201,6 +227,8 @@ def names_expr(e: Expr) -> set:
         return names_expr(e.map) | names_expr(e.index)
     if isinstance(e, Store):
         return names_expr(e.map) | names_expr(e.index) | names_expr(e.value)
+    if isinstance(e, Old):
+        return names_expr(e.expr)
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -254,6 +282,8 @@ def subst_expr(e: Expr, var: str, replacement: Expr) -> Expr:
         return Store(subst_expr(e.map, var, replacement),
                      subst_expr(e.index, var, replacement),
                      subst_expr(e.value, var, replacement))
+    if isinstance(e, Old):
+        return Old(subst_expr(e.expr, var, replacement))
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
@@ -272,6 +302,8 @@ def rename_expr(e: Expr, name: str, fresh: str) -> Expr:
         return Store(rename_expr(e.map, name, fresh),
                      rename_expr(e.index, name, fresh),
                      rename_expr(e.value, name, fresh))
+    if isinstance(e, Old):
+        return Old(rename_expr(e.expr, name, fresh))
     raise TypeError(f"未知表达式节点: {e!r}")
 
 

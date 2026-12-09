@@ -47,11 +47,18 @@ def collect_assumes(stmts) -> list:
 
 
 def boogie_spec_hash(program: Program) -> str:
+    """对外规约：全局变量、每个过程的签名、requires / ensures / modifies，以及过程体里的 assume。"""
     payload = canonical({
-        "pre": program.pre,
-        "post": program.post,
-        "assumes": collect_assumes(program.body),
-        "signature": program.signature,
+        "globals": program.globals,
+        "procedures": [{
+            "name": p.name,
+            "params": p.params,
+            "returns": p.returns,
+            "requires": p.requires,
+            "ensures": p.ensures,
+            "modifies": p.modifies,
+            "assumes": collect_assumes(p.body),
+        } for p in program.procedures],
     })
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

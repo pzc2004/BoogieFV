@@ -135,6 +135,67 @@ class TestCore(unittest.TestCase):
             with self.assertRaises(ParseError):
                 verify_source(src)
 
+    def test_calls_are_verified_by_contract(self):
+        report = verify_example("calls.bpl")
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([r.vc.description.split("]")[0] + "]" for r in report.results],
+                         ["[abs]", "[clamp]", "[main]"])
+
+    def test_broken_callee_fails_in_the_callee(self):
+        src = (EXAMPLES / "calls.bpl").read_text(encoding="utf-8").replace("r := -n;", "r := n;")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(failed[0].vc.description.startswith("[abs]"))
+
+    def test_globals_modifies_and_old(self):
+        report = verify_example("globals.bpl")
+        self.assertEqual(report.status, "PASS")
+
+    def test_broken_modifies_contract_fails_in_the_callee(self):
+        src = (EXAMPLES / "globals.bpl").read_text(encoding="utf-8").replace(
+            "counter := counter + 1;", "counter := counter + 2;")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(failed[0].vc.description.startswith("[bump]"))
+
+    def test_caller_sees_only_the_callee_contract(self):
+        # bump 的契约是"加一"，调用两次后 counter == 2；把入口的后条件写成 3 就证不出来
+        src = (EXAMPLES / "globals.bpl").read_text(encoding="utf-8").replace(
+            "ensures counter == 2 && table[0] == 5 && y == 2;", "ensures counter == 3;")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertTrue(failed[0].vc.description.startswith("[main]"))
+        self.assertEqual(failed[0].counterexample["counter"], 0)
+
+    def test_calls_rejected(self):
+        calls = (EXAMPLES / "calls.bpl").read_text(encoding="utf-8")
+        globals_ = (EXAMPLES / "globals.bpl").read_text(encoding="utf-8")
+        cases = {
+            "修改全局变量却没写 modifies": globals_.replace("  modifies counter;\n", ""),
+            "调用方不允许被调用方修改的全局变量": globals_.replace(
+                "procedure main() returns (y: int)\n",
+                "procedure twice() returns ()\n  requires true;\n"
+                "  ensures counter == old(counter) + 2;\n"
+                "{ call bump(); call bump(); }\n\nprocedure main() returns (y: int)\n"),
+            "递归": ("procedure f(n: int) returns (r: int)\n  requires true;\n  ensures true;\n"
+                     "{ call r := f(n); }\n\n"
+                     "procedure main() returns (y: int)\n  requires true;\n  ensures true;\n{ y := 1; }\n"),
+            "old 出现在 requires": ("procedure f(n: int) returns (r: int)\n  requires old(n) > 0;\n"
+                                    "  ensures true;\n{ r := n; }\n"),
+            "调用未定义的过程": ("procedure main() returns (y: int)\n  requires true;\n  ensures true;\n"
+                                 "{ call y := g(1); }\n"),
+            "实参个数不对": calls.replace("call a := abs(n);", "call a := abs(n, n);"),
+            "返回值个数不对": calls.replace("call a := abs(n);", "call abs(n);"),
+        }
+        for name, src in cases.items():
+            with self.subTest(name), self.assertRaises(ParseError):
+                verify_source(src)
+
     def test_bool_variable(self):
         src = ("procedure f(n: int) returns (b: bool)\n"
                "  requires n > 0;\n"
@@ -305,7 +366,7 @@ class TestRobustness(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ParseError):
                 verify_source(src)
 
-    def test_modifies_rejected(self):
+    def test_modifies_must_name_a_global(self):
         src = ("procedure f(x: int) returns (y: int)\n"
                "  requires x >= 0;\n"
                "  ensures y == 1;\n"
