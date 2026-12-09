@@ -6,7 +6,7 @@ import unittest
 from boogiefv.agent_loop import ScriptedAgent, run_loop
 from boogiefv.boogie_parser import parse_boogie
 from boogiefv.speclock import boogie_spec_hash, triton_spec_hash, write_lock
-from boogiefv.triton_frontend import translate_triton
+from boogiefv.triton import translate_triton
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples"
 

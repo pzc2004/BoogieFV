@@ -24,7 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from boogiefv.parser import ParseError                      # noqa: E402
-from boogiefv.triton_frontend import TritonError, find_kernel, verify_triton  # noqa: E402
+from boogiefv.triton import TritonError, find_kernel, verify_triton  # noqa: E402
 
 EXAMPLES = ROOT / "examples" / "triton"
 # 只列功能规约独立于实现的内核。atomic_scatter_add 的功能规约里，每个 lane 的贡献

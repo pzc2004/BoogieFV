@@ -1,7 +1,7 @@
 import pathlib
 import unittest
 
-from boogiefv.triton_frontend import TritonError, verify_triton
+from boogiefv.triton import TritonError, verify_triton
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples" / "triton"
 

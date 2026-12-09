@@ -1,0 +1,73 @@
+"""前端的数据模型与常量：异常、访存记录、翻译结果、规约键、运算符表、求和函数的声明。"""
+
+import ast
+from dataclasses import dataclass, field
+
+
+class TritonError(Exception):
+    pass
+
+
+@dataclass
+class Access:
+    kind: str            # 'load' | 'store'
+    ptr: str             # 指针参数名
+    index: str           # 绝对地址表达式（Boogie++ 文本）
+    mask: str | None     # 启用条件（Boogie++ 布尔文本），无掩码时为 None
+    line: int = 0        # 内核源码里的行号
+    path: tuple = ()     # 到达这次访存要经过的分支条件（Boogie++ 布尔文本）
+    offset: str = ""     # 相对指针的偏移（Boogie++ 文本，不含指针参数本身）
+    support: frozenset = None   # 这次写入依赖哪些 (pid, lane) 变量；None 表示全都依赖
+    value: str = ""             # 写入的值（原子加用），内联文本
+
+
+@dataclass
+class TritonProgram:
+    name: str
+    procedures: list = field(default_factory=list)   # [(过程名, Boogie++ 源码)]
+    notes: list = field(default_factory=list)        # 信任边界与未验证项
+    spec: dict = field(default_factory=dict)         # docstring 里解析出的规约
+    lines: dict = field(default_factory=dict)        # 过程名 -> {生成代码行号: 内核源码行号}
+    trace: list = field(default_factory=list)        # 逐 lane 过程的执行轨迹，用来在反例上定位失败的断言
+    overflow: str = None                             # 溢出检查用的机器整数宽度（int32 / int64）
+    store_line: int = 0                              # 第一条 tl.store 的行号
+    reads: set = field(default_factory=set)          # 读取过的指针参数
+    writes: set = field(default_factory=set)         # 写入过的指针参数（含原子操作）
+    traces: dict = field(default_factory=dict)       # 逐 lane 过程名 -> 执行轨迹
+    store_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 第一条 tl.store 的行号
+    overflows: dict = field(default_factory=dict)    # 逐 lane 过程名 -> 溢出检查宽度
+
+
+SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
+             "overflow", "invariant", "disjoint", "dtype"}
+
+
+OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),
+                   "int64": (-9223372036854775808, 9223372036854775808)}
+
+
+BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod",
+           ast.Div: "/"}
+
+
+CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
+           ast.Eq: "==", ast.NotEq: "!="}
+
+
+# 规约里的 sum(p, a, b)：未解释函数 __sumi / __sumf 及其"展开一步"的版本 __sumi1 / __sumf1。
+# 递归出现的位置用另一个符号，只在需要的地方用桥接等式接上，避免求解器无限展开。
+SUM_NAMES = {"int": ("__sumi", "__sumi1"), "f32": ("__sumf", "__sumf1")}
+
+
+SUM_DECLS = {
+    "int": ("function __sumi(m: [int]int, lo: int, hi: int): int;\n"
+            "function __sumi1(m: [int]int, lo: int, hi: int): int;\n"
+            "axiom forall m: [int]int, lo: int :: __sumi(m, lo, lo) == 0;\n"
+            "axiom forall m: [int]int, lo: int, hi: int :: lo < hi ==>"
+            " __sumi(m, lo, hi) == __sumi1(m, lo, hi - 1) + m[hi - 1];\n"),
+    "f32": ("function __sumf(m: [int]f32, lo: int, hi: int): f32;\n"
+            "function __sumf1(m: [int]f32, lo: int, hi: int): f32;\n"
+            "axiom forall m: [int]f32, lo: int :: __sumf(m, lo, lo) == 0.0;\n"
+            "axiom forall m: [int]f32, lo: int, hi: int :: lo < hi ==>"
+            " __sumf(m, lo, hi) == __sumf1(m, lo, hi - 1) + m[hi - 1];\n"),
+}

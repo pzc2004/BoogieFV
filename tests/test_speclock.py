@@ -7,7 +7,7 @@ from boogiefv.__main__ import main
 from boogiefv.boogie_parser import parse_boogie
 from boogiefv.speclock import (SpecLockError, boogie_spec_hash, read_lock,
                                triton_spec_hash, write_lock)
-from boogiefv.triton_frontend import translate_triton, verify_triton
+from boogiefv.triton import translate_triton, verify_triton
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples" / "triton"
 

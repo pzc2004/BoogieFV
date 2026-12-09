@@ -15,7 +15,7 @@ from .boogie_parser import parse_boogie
 from .parser import ParseError
 from .speclock import (SpecLockError, boogie_spec_hash, read_lock,
                        triton_spec_hash, write_lock)
-from .triton_frontend import TritonError, translate_triton, verify_triton
+from .triton import TritonError, translate_triton, verify_triton
 from .verify import format_report, verify_source
 
 
