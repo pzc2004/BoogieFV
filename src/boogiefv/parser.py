@@ -11,7 +11,7 @@ from .ast_nodes import (And, BExpr, BinOp, BoolLit, BoolVar, Cmp, Expr, Imp, Not
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
-            "div", "mod", "bv32", "call"}   # old 是上下文关键字：后面紧跟 ( 才是 old(...)
+            "div", "mod", "bv8", "bv16", "bv32", "bv64", "call"}   # old 是上下文关键字：后面紧跟 ( 才是 old(...)
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释

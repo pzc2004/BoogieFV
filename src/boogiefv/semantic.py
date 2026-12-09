@@ -2,8 +2,8 @@
 
 类型：int、bool、bv32（标量），以及键为 int / bv32、值为 int / bv32 的 map 及其嵌套。
 bool 变量可以出现在布尔表达式里、可以赋值；不能参与算术，也不能和整数比较。
-bv32 是 32 位补码整数：算术回绕，比较按有符号数；不支持 div / mod。整数字面量出现在 bv32
-上下文里按 bv32 解释，必须落在 int32 范围内。
+bv8 / bv16 / bv32 / bv64 是补码整数：算术回绕，比较按有符号数；不支持 div / mod。整数字面量
+出现在位向量上下文里按该宽度解释，必须落在它的范围内。
 
 一个源文件由全局变量和若干过程组成，最后一个过程是入口。过程之间靠契约调用：
 被调用过程只能修改 modifies 子句列出的全局变量，调用方必须同样允许这些变量；
@@ -15,7 +15,16 @@ from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, B
                         Quantifier, Select, Skip, Store, Var, VarDecl, While, split_map_type)
 from .parser import ParseError
 
-BV32_MIN, BV32_MAX = -(2 ** 31), 2 ** 31
+BV_WIDTHS = {"bv8": 8, "bv16": 16, "bv32": 32, "bv64": 64}
+
+
+def _is_bv(ty: str) -> bool:
+    return ty in BV_WIDTHS
+
+
+def _bv_range(ty: str):
+    bits = BV_WIDTHS[ty]
+    return -(2 ** (bits - 1)), 2 ** (bits - 1)
 
 
 def check_boogie_program(program: Program) -> dict:
@@ -57,33 +66,36 @@ def check_boogie_program(program: Program) -> dict:
 def _check_type(name: str, ty: str):
     parts = split_map_type(ty)
     if parts is None:
-        if ty not in ("int", "bool", "bv32"):
+        if ty not in ("int", "bool") and not _is_bv(ty):
             raise ParseError(f"变量 {name} 的类型不支持: {ty}")
         return
     key, value = parts
-    if key not in ("int", "bv32"):
-        raise ParseError(f"map {name} 的键类型只支持 int / bv32，遇到 {key}")
-    if split_map_type(value) is None and value not in ("int", "bv32"):
-        raise ParseError(f"map {name} 的值类型只支持 int / bv32 或嵌套 map，遇到 {value}")
+    if key != "int" and not _is_bv(key):
+        raise ParseError(f"map {name} 的键类型只支持 int 或位向量，遇到 {key}")
+    if split_map_type(value) is None and value != "int" and not _is_bv(value):
+        raise ParseError(f"map {name} 的值类型只支持 int、位向量或嵌套 map，遇到 {value}")
     if split_map_type(value) is not None:
         _check_type(name, value)
 
 
 def _fits(node, ty: str) -> bool:
-    """字面量 node 能否按类型 ty 解释；bv32 字面量必须在 int32 范围内。"""
+    """字面量 node 能否按类型 ty 解释；位向量字面量必须在该宽度的范围内。"""
     if not isinstance(node, Num):
         return False
-    return ty != "bv32" or BV32_MIN <= node.value < BV32_MAX
+    if not _is_bv(ty):
+        return True
+    low, high = _bv_range(ty)
+    return low <= node.value < high
 
 
 def _unify(left: str, right: str, left_node, right_node, what: str) -> str:
-    """算术或比较两侧的类型：bv32 与整数字面量可以混用，其余必须一致。"""
+    """算术或比较两侧的类型：位向量与整数字面量可以混用，其余必须一致。"""
     if left == right:
         return left
-    if left == "bv32" and _fits(right_node, "bv32"):
-        return "bv32"
-    if right == "bv32" and _fits(left_node, "bv32"):
-        return "bv32"
+    if _is_bv(left) and _fits(right_node, left):
+        return left
+    if _is_bv(right) and _fits(left_node, right):
+        return right
     raise ParseError(f"{what}类型不一致：{left} 与 {right}")
 
 
@@ -111,7 +123,7 @@ def _check_stmt(stmt, declared: dict, procs: dict):
         if target == "bool":
             raise ParseError(f"bool 变量 {stmt.var} 只能赋布尔表达式")
         actual = _type_of(stmt.expr, declared)
-        if actual != target and not (target == "bv32" and _fits(stmt.expr, "bv32")):
+        if actual != target and not (_is_bv(target) and _fits(stmt.expr, target)):
             raise ParseError(f"赋值类型不匹配：{stmt.var} 是 {target}，右侧是 {actual}")
     elif isinstance(stmt, BoolAssign):
         if stmt.var not in declared:
@@ -148,7 +160,7 @@ def _check_stmt(stmt, declared: dict, procs: dict):
                 _check_bexpr(arg, declared)
             else:
                 actual = _type_of(arg, declared)
-                if actual != pty and not (pty == "bv32" and _fits(arg, "bv32")):
+                if actual != pty and not (_is_bv(pty) and _fits(arg, pty)):
                     raise ParseError(f"过程 {callee.name} 的参数 {pname} 是 {pty}，实参是 {actual}")
         for var, (rname, rty) in zip(stmt.returns, callee.returns):
             if var not in declared:
@@ -181,14 +193,14 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
         left = _type_of(expr.left, declared, allow_old)
         right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "算术运算的操作数")
-        if ty not in ("int", "bv32"):
-            raise ParseError("算术运算的操作数必须是 int 或 bv32")
+        if ty != "int" and not _is_bv(ty):
+            raise ParseError("算术运算的操作数必须是 int 或位向量")
         if expr.op in ("div", "mod"):
             divisor = expr.right
             if not (isinstance(divisor, Num) and divisor.value > 0):
                 raise ParseError(f"{expr.op} 的除数必须是正整数常量（符号除数会超出线性整数算术）")
-            if ty == "bv32":
-                raise ParseError(f"bv32 不支持 {expr.op}：位向量除法向零取整，与 Boogie 的欧几里得除法不同")
+            if _is_bv(ty):
+                raise ParseError(f"{ty} 不支持 {expr.op}：位向量除法向零取整，与 Boogie 的欧几里得除法不同")
         return ty
     if isinstance(expr, Select):
         ty = _type_of(expr.map, declared, allow_old)
@@ -224,11 +236,11 @@ def _check_bexpr(expr, declared: dict, allow_old: bool = False):
         left = _type_of(expr.left, declared, allow_old)
         right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "比较运算的操作数")
-        if ty in ("int", "bv32"):
+        if ty == "int" or _is_bv(ty):
             return
         if split_map_type(ty) is not None and expr.op in ("==", "!="):
             return  # map 相等：逐点相等，交给 SMT 的数组外延性
-        raise ParseError("比较运算的操作数必须是 int / bv32，或同类型的 map（仅支持 == 和 !=）")
+        raise ParseError("比较运算的操作数必须是 int、位向量，或同类型的 map（仅支持 == 和 !=）")
     if isinstance(expr, (And, Or, Imp)):
         _check_bexpr(expr.left, declared, allow_old)
         _check_bexpr(expr.right, declared, allow_old)

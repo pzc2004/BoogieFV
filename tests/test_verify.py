@@ -95,6 +95,31 @@ class TestCore(unittest.TestCase):
     def test_bv32_wraps(self):
         self.assertEqual(verify_example("wrap.bpl").status, "PASS")
 
+    def test_bv_widths(self):
+        for bits, top in ((8, 127), (16, 32767), (64, 9223372036854775807)):
+            src = (f"procedure f(x: bv{bits}) returns (y: bv{bits})\n"
+                   f"  requires x == {top};\n"
+                   f"  ensures y == {-(top + 1)};\n"
+                   "{ y := x + 1; }")
+            with self.subTest(bits=bits):
+                self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bv_literal_out_of_range_rejected(self):
+        src = ("procedure f(x: bv8) returns (y: bv8)\n"
+               "  requires x == 128;\n"
+               "  ensures true;\n"
+               "{ y := x; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_bv_width_mismatch_rejected(self):
+        src = ("procedure f(x: bv8, y: bv16) returns (z: bv16)\n"
+               "  requires true;\n"
+               "  ensures true;\n"
+               "{ z := x + y; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
     def test_bv32_signed_comparison(self):
         src = ("procedure f(x: bv32) returns (y: bv32)\n"
                "  requires x == -1;\n"

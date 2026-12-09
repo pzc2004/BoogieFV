@@ -52,7 +52,7 @@ SMT-LIB → Z3
 - 多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；不支持递归；
 - 赋值（int 与 bool）、if、while、`invariant`；
 - `div` / `mod`（除数必须是正整数常量）；
-- `bv32`：32 位补码整数，算术回绕、比较按有符号数；
+- `bv8` / `bv16` / `bv32` / `bv64`：补码整数，算术回绕、比较按有符号数；
 - `assert`、`assume`、`havoc`；
 - map、数组读写和 `forall`/`exists` 量词。
 
@@ -216,7 +216,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **159 个单元测试全部通过**。`examples/triton/` 下 17 个内核文件里 12 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **162 个单元测试全部通过**。`examples/triton/` 下 17 个内核文件里 12 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
