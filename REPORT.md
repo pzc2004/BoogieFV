@@ -99,7 +99,7 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 | `vcgen.py` | wp 与 VC 生成 |
 | `solver.py` | SMT-LIB 生成、Z3 求解、反例提取与前条件精化 |
 | `speclock.py` | 规约 hash、lock 文件读写 |
-| `triton_frontend.py` | Triton 子集解析、逐 lane 降级、旁条件生成 |
+| `triton/` | Triton 子集前端：`context`（规约行与网格）、`expressions` / `builtins` / `statements`（逐 lane 降级）、`side_conditions`（旁条件）、`atomic`（原子加的功能规约）、`replay`（失败定位）、`frontend`（入口） |
 | `agent_loop.py` | 修复闭环与两种 agent 驱动 |
 | `verify.py` / `__main__.py` | 流程编排、文本与 JSON 报告、命令行 |
 

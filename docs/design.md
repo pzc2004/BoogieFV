@@ -48,7 +48,7 @@ Boogie++ 分为核心层与领域扩展层。
 
 ### 2.2 领域扩展层
 
-首个领域扩展是 **Triton 子集前端**（`triton_frontend.py`，命令行 `--triton`）。选 Triton 而不是 CUDA 或 PTX，是因为内核本身就是 Python，可以用标准库 `ast` 解析，验证器不依赖 Triton；语义上 tile 是定长向量，逐 lane 符号化后就是一段标量程序。
+首个领域扩展是 **Triton 子集前端**（`triton/` 包，命令行 `--triton`）。选 Triton 而不是 CUDA 或 PTX，是因为内核本身就是 Python，可以用标准库 `ast` 解析，验证器不依赖 Triton；语义上 tile 是定长向量，逐 lane 符号化后就是一段标量程序。
 
 支持：
 
