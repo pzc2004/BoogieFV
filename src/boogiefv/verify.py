@@ -58,6 +58,15 @@ def verify_source(text: str, timeout_ms: int = 10000, lock: str = None) -> Repor
                   spec_matches_lock=True if lock is not None else None)
 
 
+def _show(value) -> str:
+    """反例里的 map：{else 0, [3] = 5}；其余按原样。"""
+    if isinstance(value, dict):
+        items = [f"else {value['else']}"] if "else" in value else []
+        items += [f"[{k}] = {v}" for k, v in value.items() if k != "else"]
+        return "{" + ", ".join(items) + "}"
+    return str(value)
+
+
 def format_report(report: Report) -> str:
     lines = []
     for i, r in enumerate(report.results, 1):
@@ -66,7 +75,7 @@ def format_report(report: Report) -> str:
         if r.status == "valid":
             lines.append(f"[PASS]    VC{i}（{vc.kind}{location}）{vc.description}")
         elif r.status == "invalid":
-            ce = ", ".join(f"{k} = {v}" for k, v in r.counterexample.items())
+            ce = ", ".join(f"{k} = {_show(v)}" for k, v in r.counterexample.items())
             lines.append(f"[FAIL]    VC{i}（{vc.kind}{location}）{vc.description}")
             lines.append(f"          反例: {ce}")
             if r.precondition_satisfied is True:

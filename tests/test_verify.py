@@ -92,6 +92,20 @@ class TestCore(unittest.TestCase):
                "{ q := n div 8; r := n mod 4; }")
         self.assertEqual(verify_source(src).status, "FAIL")
 
+    def test_map_counterexample_is_structured(self):
+        src = ("procedure f(a: [int]int, n: int) returns (b: [int]int)\n"
+               "  requires n == 3;\n"
+               "  ensures b[1] == a[1] + 1;\n"
+               "{ b[1] := a[1]; }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        ce = report.results[0].counterexample
+        self.assertIsInstance(ce["a"], dict)
+        self.assertIsInstance(ce["b"], dict)
+        self.assertIsInstance(ce["a"]["else"], int)
+        # 模型满足 b[1] = a[1]，因而不满足后条件（下标 1 可能落在默认值上）
+        self.assertEqual(ce["b"].get("1", ce["b"]["else"]), ce["a"].get("1", ce["a"]["else"]))
+
     def test_symbolic_divisor_rejected(self):
         src = ("procedure half(n: int, d: int) returns (q: int)\n"
                "  requires d > 0;\n"

@@ -97,14 +97,74 @@ class VCResult:
         return f"VCResult({self.vc.kind}, {self.status}, {self.counterexample}, {self.reason})"
 
 
+def parse_array_model(text: str):
+    """把 Z3 打印的数组模型解析成 (默认值, {下标: 值})；认不出来的形式返回 None。
+
+    认得 K(Int, v)、Store(基数组, 下标, 值) 和 [i -> v, ..., else d]。
+    """
+    text = text.strip()
+    try:
+        if text.startswith("K(") and text.endswith(")"):
+            _, value = text[2:-1].split(",", 1)
+            return int(value), {}
+        if text.startswith("Store(") and text.endswith(")"):
+            inner = text[6:-1]
+            parts, depth, start = [], 0, 0
+            for i, ch in enumerate(inner):
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    parts.append(inner[start:i])
+                    start = i + 1
+            parts.append(inner[start:])
+            if len(parts) != 3:
+                return None
+            base = parse_array_model(parts[0])
+            if base is None:
+                return None
+            default, entries = base
+            entries = dict(entries)
+            entries[int(parts[1])] = int(parts[2])
+            return default, entries
+        if text.startswith("[") and text.endswith("]"):
+            default, entries = None, {}
+            for item in text[1:-1].split(","):
+                item = item.strip()
+                if item.startswith("else "):
+                    default = int(item[5:])
+                elif "->" in item:
+                    index, value = item.split("->")
+                    entries[int(index)] = int(value)
+                else:
+                    return None
+            return (default, entries) if default is not None else None
+    except ValueError:
+        return None
+    return None
+
+
 def _extract_model(solver, vc: VC, decls=None) -> dict:
-    """标量变量取整数值；map 变量给出模型的文本形式（截断），不做展开。"""
+    """标量变量取整数值；map 变量整理成 {"else": 默认值, "下标": 值, ...}。
+
+    嵌套 map 或认不出来的模型形式退回截断的文本。
+    """
     model = solver.model()
     counterexample = {}
     for name in sorted(free_vars(vc.formula)):
         ty = (decls or {}).get(name, "int")
         value = model.eval(z3.Const(name, z3_sort(ty)), model_completion=True)
-        counterexample[name] = value.as_long() if ty == "int" else str(value)[:160]
+        if ty == "int":
+            counterexample[name] = value.as_long()
+            continue
+        text = str(value)
+        parsed = parse_array_model(text) if len(text) <= 160 else None
+        if parsed is None:
+            counterexample[name] = text[:160]
+        else:
+            default, entries = parsed
+            counterexample[name] = {"else": default, **{str(i): v for i, v in sorted(entries.items())}}
     return counterexample
 
 

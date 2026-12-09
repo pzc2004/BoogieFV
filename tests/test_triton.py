@@ -248,6 +248,87 @@ class TestTritonSourceLines(unittest.TestCase):
         self.assertEqual([r.vc.line for r in failed], [23, 23, 22])
 
 
+class TestTritonBranches(unittest.TestCase):
+    DOC = ("    const: BLOCK = 8\n"
+           "    size: x_ptr = n\n"
+           "    size: out_ptr = n\n"
+           "    assumes: n >= 0\n"
+           "    assumes: n <= n_programs0 * 8\n"
+           "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n")
+    HEAD = ("    pid = tl.program_id(axis=0)\n"
+            "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offs < n\n"
+            "    x = tl.load(x_ptr + offs, mask=mask)\n")
+
+    def test_both_branches_write(self):
+        body = self.HEAD + ("    if n > 0:\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n"
+                            "    else:\n"
+                            "        tl.store(out_ptr + offs, 0, mask=mask)\n")
+        report, program = verify_triton(kernel(body, self.DOC))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([name for name, _ in program.procedures],
+                         ["k_lane", "k_disjoint_1", "k_disjoint_1_2", "k_disjoint_2_1",
+                          "k_disjoint_2", "k_cover_1"])
+
+    FIRST_ONLY = ("    ensures: pid != 0 or not mask or read(out_ptr, offs) == read(x_ptr, offs)\n")
+
+    def test_write_only_in_first_program_fails_coverage(self):
+        body = self.HEAD + ("    if pid == 0:\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n")
+        report, _ = verify_triton(kernel(body, self.DOC.replace(
+            "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n", self.FIRST_ONLY)))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[k_cover_1]", failed[0])
+
+    def test_write_only_in_first_program_passes_when_it_covers_everything(self):
+        body = self.HEAD + ("    if pid == 0:\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n")
+        # 一个程序就够：n <= 8，且启动的程序数足以覆盖 n
+        doc = self.DOC.replace(
+            "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n",
+            self.FIRST_ONLY + "    assumes: n <= 8\n")
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+
+    def test_tile_dependent_branch(self):
+        body = self.HEAD + ("    if x > 0:\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n"
+                            "    else:\n"
+                            "        tl.store(out_ptr + offs, 0, mask=mask)\n")
+        doc = self.DOC.replace(
+            "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n",
+            "    ensures: not mask or (read(x_ptr, offs) > 0 and read(out_ptr, offs) == read(x_ptr, offs))"
+            " or (read(x_ptr, offs) <= 0 and read(out_ptr, offs) == 0)\n")
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+
+    def test_two_stores_on_one_path_rejected(self):
+        body = self.HEAD + ("    if n > 0:\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n"
+                            "        tl.store(out_ptr + offs, x, mask=mask)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, self.DOC))
+
+    def test_too_many_branches_rejected(self):
+        body = self.HEAD + "".join(f"    if n > {i}:\n        x = x + 1\n" for i in range(5))
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, self.DOC))
+
+    def test_requires_cannot_use_variable_from_a_branch(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    if n > 0:\n"
+                "        y = 1\n"
+                "    else:\n"
+                "        y = 2\n"
+                "    tl.store(out_ptr + offs, y)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, "    const: BLOCK = 8\n    requires: y == 1\n"))
+
+
 class TestTritonRejects(unittest.TestCase):
     def test_loop_rejected(self):
         body = ("    pid = tl.program_id(axis=0)\n"
@@ -278,16 +359,6 @@ class TestTritonRejects(unittest.TestCase):
                 "    offs = tl.arange(0, BLOCK)\n"
                 "    x = tl.load(x_ptr + offs)\n"
                 "    tl.store(out_ptr + offs, x)\n"
-                "    tl.store(out_ptr + offs, x)\n")
-        with self.assertRaises(TritonError):
-            verify_triton(kernel(body))
-
-    def test_branch_rejected(self):
-        body = ("    pid = tl.program_id(axis=0)\n"
-                "    offs = tl.arange(0, BLOCK)\n"
-                "    x = tl.load(x_ptr + offs)\n"
-                "    if n > 0:\n"
-                "        x = x + 1\n"
                 "    tl.store(out_ptr + offs, x)\n")
         with self.assertRaises(TritonError):
             verify_triton(kernel(body))

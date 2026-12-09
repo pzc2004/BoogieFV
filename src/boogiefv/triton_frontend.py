@@ -17,7 +17,7 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
   covers / tiles，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
-- 每个指针参数最多写一次；旁条件生成要求内核体没有分支。
+- 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
   SMT 求解器判不了。二维的覆盖性还要用 covers: 声明输出地址空间、用 tiles: 说明每个
   坐标由哪条轴的 tile 铺满（覆盖性里的存在量词由它给出显式见证）。
@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from .ast_nodes import And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Select, Var
 from .boogie_parser import BoogieParser
 from .parser import ParseError
+from .solver import parse_array_model
 from .speclock import SpecLockError, source_hash, triton_spec_hash
 from .vcgen import VC
 from .verify import Report, verify_source
@@ -45,6 +46,7 @@ class Access:
     index: str           # 绝对地址表达式（Boogie++ 文本）
     mask: str | None     # 启用条件（Boogie++ 布尔文本），无掩码时为 None
     line: int = 0        # 内核源码里的行号
+    path: tuple = ()     # 到达这次访存要经过的分支条件（Boogie++ 布尔文本）
 
 
 @dataclass
@@ -172,6 +174,23 @@ def _broadcast(a: tuple, b: tuple) -> tuple:
     return tuple(out)
 
 
+def _path_decisions(stmts, limit=16):
+    """枚举内核体的全部分支组合。每条路径是一串 True/False，顺序与重放时遇到 if 的顺序一致。"""
+    results = [[]]
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            expanded = []
+            for prefix in results:
+                for decision in (True, False):
+                    branch = stmt.body if decision else stmt.orelse
+                    for tail in _path_decisions(branch):
+                        expanded.append(prefix + [decision] + tail)
+            results = expanded
+            if len(results) > limit:
+                raise TritonError(f"分支组合超过 {limit} 条")
+    return results
+
+
 def _free_names(node) -> list:
     return sorted({n.id for n in ast.walk(node) if isinstance(n, ast.Name)})
 
@@ -184,7 +203,7 @@ class Translator:
     """
 
     def __init__(self, pointers, consts, sizes, inline=False, two_d=False,
-                 freeze_at_load=False):
+                 freeze_at_load=False, decisions=None):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
@@ -194,6 +213,9 @@ class Translator:
         # requires 用它：前条件只能引用"读内存之前"就能算出来的内核变量。
         self.freeze_at_load = freeze_at_load
         self.frozen = False
+        # decisions：内联重放时依次遇到 if 取哪个分支（True / False），用来逐条路径生成旁条件
+        self.decisions = list(decisions or [])
+        self.path_conds = []
         self.spec_mode = False
         self.stmts = []       # (Boogie++ 文本, 内核源码行号)
         self.src_line = 0     # 当前正在翻译的内核语句的行号
@@ -450,7 +472,8 @@ class Translator:
             other, other_shape = (self.eval_arith(other_node) if other_node is not None
                                   else ("0", ()))
             shape = _broadcast(index_shape, other_shape)
-            self.accesses.append(Access("load", ptr, index, mask, self.src_line))
+            self.accesses.append(Access("load", ptr, index, mask, self.src_line,
+                                        tuple(self.path_conds)))
             if self.inline:
                 return "0", shape
             self.bounds_assert(ptr, index, mask)
@@ -526,7 +549,8 @@ class Translator:
                             else (None, ()))
         if mask is not None:
             _broadcast(mask_shape, index_shape)
-        self.accesses.append(Access("store", ptr, index, mask, self.src_line))
+        self.accesses.append(Access("store", ptr, index, mask, self.src_line,
+                                    tuple(self.path_conds)))
         if self.inline:
             return
         self.bounds_assert(ptr, index, mask)
@@ -567,7 +591,20 @@ class Translator:
             return
         if isinstance(node, ast.If):
             if self.inline:
-                raise TritonError("旁条件生成要求内核体没有分支")
+                if self.freeze_at_load:
+                    # requires 只引用读内存之前定义的变量；分支里定义的变量在另一条路径上不存在
+                    if any(isinstance(n, (ast.Assign, ast.AugAssign))
+                           for branch in (node.body, node.orelse) for n in ast.walk(ast.Module(body=branch, type_ignores=[]))):
+                        raise TritonError("requires 里不能引用定义在 if 分支里的变量")
+                    return
+                if not self.decisions:
+                    raise TritonError("分支组合超过上限")
+                decision = self.decisions.pop(0)
+                cond = self.boolean(node.test)
+                self.path_conds.append(cond if decision else f"!({cond})")
+                for stmt in (node.body if decision else node.orelse):
+                    self.stmt(stmt)
+                return
             cond = self.boolean(node.test)
             then_stmts, then_trace = self.block_stmts(node.body)
             else_stmts, else_trace = self.block_stmts(node.orelse)
@@ -608,54 +645,18 @@ def _all_lines(text: str, src: int) -> dict:
     return {i: src for i in range(0, text.count("\n") + 2)} if src else {}
 
 
-def _array_model(text):
-    """把 Z3 打印的数组模型解析成 (默认值, {下标: 值})；认不出来的形式返回 None。
+def _array_model(model):
+    """把反例里的数组模型整理成 (默认值, {下标: 值})；认不出来的返回 None。
 
-    认得 K(Int, v)、Store(基数组, 下标, 值) 和 [i -> v, ..., else d]。反例里的数组模型
-    是截断到 160 字符的文本，截断后解析不出来，按未知处理。
+    反例里的数组是 solver 给出的结构化字典 {"else": 默认值, "下标": 值, ...}；
+    嵌套 map 等认不出来的形式是截断的文本，按未知处理。
     """
-    if not isinstance(text, str):
-        return None
-    text = text.strip()
-    try:
-        if text.startswith("K(") and text.endswith(")"):
-            _, value = text[2:-1].split(",", 1)
-            return int(value), {}
-        if text.startswith("Store(") and text.endswith(")"):
-            parts, depth, start = [], 0, 0
-            for i, ch in enumerate(text[6:-1]):
-                if ch in "([":
-                    depth += 1
-                elif ch in ")]":
-                    depth -= 1
-                elif ch == "," and depth == 0:
-                    parts.append(text[6:-1][start:i])
-                    start = i + 1
-            parts.append(text[6:-1][start:])
-            if len(parts) != 3:
-                return None
-            base = _array_model(parts[0])
-            if base is None:
-                return None
-            default, entries = base
-            entries = dict(entries)
-            entries[int(parts[1])] = int(parts[2])
-            return default, entries
-        if text.startswith("[") and text.endswith("]"):
-            default, entries = None, {}
-            for item in text[1:-1].split(","):
-                item = item.strip()
-                if item.startswith("else "):
-                    default = int(item[5:])
-                elif "->" in item:
-                    index, value = item.split("->")
-                    entries[int(index)] = int(value)
-                else:
-                    return None
-            return (default, entries) if default is not None else None
-    except ValueError:
-        return None
-    return None
+    if isinstance(model, dict):
+        default = model.get("else")
+        if not isinstance(default, int):
+            return None
+        return default, {int(k): v for k, v in model.items() if k != "else"}
+    return parse_array_model(model)
 
 
 def _value(e, env: dict):
@@ -732,7 +733,7 @@ def _failed_assert(trace, env: dict):
     """按反例把逐 lane 过程具体执行一遍（只算标量），返回第一条不成立的访存断言。
 
     反例里只有 VC 的自由变量，程序变量在 wp 里被代换掉了，所以要顺着轨迹重新算出来。
-    数组模型按 Z3 打印的文本解析（见 _array_model），解析不出来的地址算不出值，
+    数组模型取反例里的结构化值（见 _array_model），认不出来的地址算不出值，
     该断言视为未知，不定位。
     """
     assigned = set()
@@ -856,8 +857,6 @@ def translate_triton(source: str) -> TritonProgram:
     if not any(name.startswith("__lane") for name in grid):
         raise TritonError("需要内核用 tl.arange 定义 lane 空间")
     stores = [a for a in body.accesses if a.kind == "store"]
-    if len({a.ptr for a in stores}) != len(stores):
-        raise TritonError("要求每个指针参数最多写一次")
     body.spec_mode = True
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
@@ -883,11 +882,18 @@ def translate_triton(source: str) -> TritonProgram:
     line_maps = {f"{kernel.name}_lane": {n + len(main) - 2: src for n, src in body_lines.items()}}
     procedures = [(f"{kernel.name}_lane", "\n".join(main))]
 
-    # 旁条件：在内联模式下重放一遍，拿到只含参数和网格变量的地址表达式
-    inl = Translator(pointers, consts, sizes, inline=True, two_d=two_d)
-    inl.setup(params)
-    for stmt in kernel.body:
-        inl.stmt(stmt)
+    # 旁条件：按分支组合逐条路径在内联模式下重放，拿到只含参数和网格变量的地址表达式
+    inl_paths = []
+    for decisions in _path_decisions(kernel.body):
+        path = Translator(pointers, consts, sizes, inline=True, two_d=two_d, decisions=decisions)
+        path.setup(params)
+        for stmt in kernel.body:
+            path.stmt(stmt)
+        path_stores = [a for a in path.accesses if a.kind == "store"]
+        if len({a.ptr for a in path_stores}) != len(path_stores):
+            raise TritonError("要求每条路径上每个指针参数最多写一次")
+        inl_paths.append(path)
+    inl = inl_paths[0]
     side_scalars = ", ".join(f"{p}: int" for p in scalars + bound_params)
 
     def ranges(suffix):
@@ -896,26 +902,42 @@ def translate_triton(source: str) -> TritonProgram:
     copies = [f"{v}_1: int" for v in grid_names] + [f"{v}_2: int" for v in grid_names]
     differ = " || ".join(f"{v}_1 != {v}_2" for v in grid_names)
     exists = ", ".join(f"{v}: int" for v in grid_names)
-    inl_stores = [x for x in inl.accesses if x.kind == "store"]
+    inl_stores = [a for path in inl_paths for a in path.accesses if a.kind == "store"]
+    inl_loads = [a for path in inl_paths for a in path.accesses if a.kind == "load"]
 
+    def guard(a, suffix):
+        """这次写入/读取实际发生的条件：路径条件 && 掩码。"""
+        parts = list(a.path) + ([a.mask] if a.mask else [])
+        text = " && ".join(f"({part})" for part in parts) if parts else "true"
+        return _rename(text, suffix, grid_names)
+
+    # 不重叠：同一条路径上两次写入之间，以及不同路径上的写入之间
     for k, a in enumerate(inl_stores, 1):
-        e1 = _rename(a.index, "_1", grid_names)
-        e2 = _rename(a.index, "_2", grid_names)
-        lines = [f"procedure {kernel.name}_disjoint_{k}({side_scalars}, {', '.join(copies)})",
-                 f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
-        lines += [f"  requires {c};" for c in assumes]
-        lines.append(f"  ensures (({differ}) && ({_rename(a.mask or 'true', '_1', grid_names)})"
-                     f" && ({_rename(a.mask or 'true', '_2', grid_names)})) ==> ({e1} != {e2});")
-        lines.append("{ }")
-        procedures.append((f"{kernel.name}_disjoint_{k}", "\n".join(lines)))
-        line_maps[f"{kernel.name}_disjoint_{k}"] = _all_lines("\n".join(lines), a.line)
+        for k2, b in enumerate(inl_stores, 1):
+            if a.ptr != b.ptr:
+                continue
+            name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
+            lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
+                     f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
+            lines += [f"  requires {c};" for c in assumes]
+            lines.append(f"  ensures (({differ}) && ({guard(a, '_1')}) && ({guard(b, '_2')}))"
+                         f" ==> ({_rename(a.index, '_1', grid_names)} != {_rename(b.index, '_2', grid_names)});")
+            lines.append("{ }")
+            procedures.append((name, "\n".join(lines)))
+            line_maps[name] = _all_lines("\n".join(lines), a.line)
 
-        if a.ptr in covers:
-            addr, cond, free = covers[a.ptr]
+    # 覆盖性：按指针合并各条路径上的写入——地址空间里的每个地址至少被其中一次写入覆盖
+    groups = {}
+    for k, a in enumerate(inl_stores, 1):
+        groups.setdefault(a.ptr, []).append((k, a))
+    for ptr, group in groups.items():
+        k0, first = group[0]
+        name = f"{kernel.name}_cover_{k0}"
+        if ptr in covers:
+            addr, cond, free = covers[ptr]
             extra = "".join(f", {n}: int" for n in free)
-            head = f"procedure {kernel.name}_cover_{k}({side_scalars}{extra})"
+            head = f"procedure {name}({side_scalars}{extra})"
             req = [f"  requires {cond};"]
-            goal = f"{a.index} == {a.ptr} + ({addr})"
             missing = [n for n in free if n not in spec["tiles"]]
             if missing:
                 raise TritonError(f"covers: 的坐标 {', '.join(missing)} 需要在 tiles: 里"
@@ -925,21 +947,21 @@ def translate_triton(source: str) -> TritonProgram:
             # "存在某个 (pid, lane) 写到 c" 成立时一定能取到，所以断言失败就是真的没覆盖到。
             witness = {}
             decls, setup = [], []
-            for name in free:
-                tile = _tile_offset(inl.arith(_parse_expr(spec["tiles"][name])))
+            for coord in free:
+                tile = _tile_offset(inl.arith(_parse_expr(spec["tiles"][coord])))
                 if tile is None:
-                    raise TritonError(f"tiles: 的表达式 {spec['tiles'][name]!r} 必须是"
+                    raise TritonError(f"tiles: 的表达式 {spec['tiles'][coord]!r} 必须是"
                                       f" <程序号> * <常数> + <lane 下标> 的形式")
                 pid_axis, lane_axis, block = tile
                 if pid_axis is None:
-                    parts = {f"__lane{lane_axis}": name}
+                    parts = {f"__lane{lane_axis}": coord}
                 else:
                     pvar, lvar = f"__wp{pid_axis}", f"__wl{lane_axis}"
                     bound = grid[f"__pid{pid_axis}"]
                     decls += [f"  var {pvar}: int;", f"  var {lvar}: int;"]
-                    setup += [f"  if ({name} < {bound} * {block}) {{ {pvar} := {name} div {block}; }}"
+                    setup += [f"  if ({coord} < {bound} * {block}) {{ {pvar} := {coord} div {block}; }}"
                               f" else {{ {pvar} := {bound} - 1; }}",
-                              f"  {lvar} := {name} - {pvar} * {block};"]
+                              f"  {lvar} := {coord} - {pvar} * {block};"]
                     parts = {f"__pid{pid_axis}": pvar, f"__lane{lane_axis}": lvar}
                 for var, replacement in parts.items():
                     if var in witness:
@@ -947,45 +969,45 @@ def translate_triton(source: str) -> TritonProgram:
                                           f"tile 划分与 covers: 声明的地址空间对不上")
                     witness[var] = replacement
             used = [v for v in grid_names
-                    if re.search(r"\b" + v + r"\b", a.index + " " + (a.mask or ""))]
+                    if any(re.search(r"\b" + v + r"\b", a.index + " " + guard(a, "")) for _, a in group)]
             if any(v not in witness for v in used):
-                raise TritonError(f"tiles: 没有覆盖 {a.ptr} 地址里用到的全部轴")
+                raise TritonError(f"tiles: 没有覆盖 {ptr} 地址里用到的全部轴")
+            goals = " || ".join(f"(({_substitute(guard(a, ''), witness)})"
+                                f" && {_substitute(f'{a.index} == {ptr} + ({addr})', witness)})"
+                                for _, a in group)
             inside = " && ".join([f"0 <= {witness[v]} && {witness[v]} < {grid[v]}" for v in used]
-                                 + [f"({_substitute(a.mask or 'true', witness)})",
-                                    _substitute(goal, witness)])
+                                 + [f"({goals})"])
             lines = [head] + req + [f"  requires {c};" for c in assumes]
             lines += ["{"] + decls + setup + [f"  assert {inside};", "}"]
-            line_maps[f"{kernel.name}_cover_{k}"] = _all_lines("\n".join(lines), a.line)
         else:
-            size = sizes.get(a.ptr)
+            size = sizes.get(ptr)
             if size is None:
                 continue
             if two_d:
-                raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {a.ptr} 的输出地址空间")
-            head = f"procedure {kernel.name}_cover_{k}({side_scalars}, i: int)"
+                raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {ptr} 的输出地址空间")
+            head = f"procedure {name}({side_scalars}, i: int)"
             req = [f"  requires 0 <= i && i < {size};"]
-            goal = f"{a.index} == {a.ptr} + i"
+            goals = " || ".join(f"(({guard(a, '')}) && {a.index} == {ptr} + i)" for _, a in group)
             lines = [head] + req + [f"  requires {c};" for c in assumes]
-            lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({a.mask or 'true'}) && {goal});")
+            lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({goals}));")
             lines.append("{ }")
-            line_maps[f"{kernel.name}_cover_{k}"] = _all_lines("\n".join(lines), a.line)
-        procedures.append((f"{kernel.name}_cover_{k}", "\n".join(lines)))
+        procedures.append((name, "\n".join(lines)))
+        line_maps[name] = _all_lines("\n".join(lines), first.line)
 
-    for li, l in enumerate([x for x in inl.accesses if x.kind == "load"], 1):
+    # 读写独立：其他 lane（可能走另一条路径）的写入不能命中本 lane 的读取
+    for li, l in enumerate(inl_loads, 1):
         for k, a in enumerate(inl_stores, 1):
             if l.ptr != a.ptr:
                 continue
-            m1 = _rename(l.mask or "true", "_1", grid_names)
-            m2 = _rename(a.mask or "true", "_2", grid_names)
-            e1 = _rename(l.index, "_1", grid_names)
-            e2 = _rename(a.index, "_2", grid_names)
-            lines = [f"procedure {kernel.name}_indep_{li}_{k}({side_scalars}, {', '.join(copies)})",
+            name = f"{kernel.name}_indep_{li}_{k}"
+            lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
             lines += [f"  requires {c};" for c in assumes]
-            lines.append(f"  ensures (({m1}) && ({m2}) && ({differ})) ==> ({e1} != {e2});")
+            lines.append(f"  ensures (({differ}) && ({guard(l, '_1')}) && ({guard(a, '_2')}))"
+                         f" ==> ({_rename(l.index, '_1', grid_names)} != {_rename(a.index, '_2', grid_names)});")
             lines.append("{ }")
-            procedures.append((f"{kernel.name}_indep_{li}_{k}", "\n".join(lines)))
-            line_maps[f"{kernel.name}_indep_{li}_{k}"] = _all_lines("\n".join(lines), l.line)
+            procedures.append((name, "\n".join(lines)))
+            line_maps[name] = _all_lines("\n".join(lines), l.line)
 
     blocks = [grid[v] for v in grid_names if v.startswith("__lane")]
     notes = [
