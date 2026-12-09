@@ -290,6 +290,10 @@ agent 不得修改：
 - `add2d`、`transpose`：全部一致；
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
 - `gather`、`vector_add_ovf`、`maxpool1d`：全部一致；
+
+### 变异测试
+
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，156 个拒收、34 个前端拒绝、1 个超时、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark
@@ -312,6 +316,7 @@ agent 不得修改：
 src/boogiefv/       解析、AST、分析、VC 生成、求解与 CLI
 examples/           示例程序
 tests/              单元测试
+tools/              GPU 对照测试、变异测试
 docs/               设计说明与演示输出
 .github/workflows/  自动测试
 ```

@@ -143,6 +143,15 @@ cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 
 最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 87 组）见 `docs/gpu-diff-output.txt`：9 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新。
 
+## 变异测试
+
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（9 个内核，193 个变异体）见 `docs/mutation-output.txt`：156 个被验证器给出反例拒收，34 个被前端拒绝，1 个求解器无法判定（按拒收处理），2 个漏过。漏过的两个是等价变异体，在 GPU 上与参考实现比对 0 处不符。
+
+```bash
+uv run python tools/mutate.py            # 只跑验证器
+uv run python tools/mutate.py --gpu      # 漏过的变异体再上 GPU 比对
+```
+
 ## 规约锁定与 agent 权限
 
 - **锁定内容**：对外前后条件、函数契约、人工确认的假设和公理；锁定后记录版本或 hash。

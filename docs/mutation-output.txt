@@ -1,0 +1,19 @@
+内核                   变异体    拒收    前端    超时    漏过
+vector_add            18    18     0     0     0
+vector_add_ovf        18    18     0     0     0
+scale                 17    17     0     0     0
+relu                  14    13     0     0     1
+inplace_add           18    18     0     0     0
+add2d                 43    27    16     0     0
+transpose             34    18    16     0     0
+gather                14    13     0     1     0
+maxpool1d             17    14     2     0     1
+合计                   193   156    34     1     2
+
+漏过的变异体（2 个）：
+  relu            第 19 行  x > 0 的比较运算符改成 >=  [漏过]
+  maxpool1d       第 27 行  tl.load(x_ptr + offsets + i, mask=mask, other=-2147483648) 去掉 other=  [漏过]
+  relu            GPU: 0 处不符（等价）
+  maxpool1d       GPU: 0 处不符（等价）
+
+GPU 上确有差异的漏检：0 个
