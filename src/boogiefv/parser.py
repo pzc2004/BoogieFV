@@ -11,7 +11,7 @@ from .ast_nodes import (And, BExpr, BinOp, BoolLit, BoolVar, Cmp, Expr, Imp, Not
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
-            "div", "mod"}
+            "div", "mod", "bv32"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释

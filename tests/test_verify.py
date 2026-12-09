@@ -92,6 +92,49 @@ class TestCore(unittest.TestCase):
                "{ q := n div 8; r := n mod 4; }")
         self.assertEqual(verify_source(src).status, "FAIL")
 
+    def test_bv32_wraps(self):
+        self.assertEqual(verify_example("wrap.bpl").status, "PASS")
+
+    def test_bv32_signed_comparison(self):
+        src = ("procedure f(x: bv32) returns (y: bv32)\n"
+               "  requires x == -1;\n"
+               "  ensures y == 1;\n"
+               "{ if (x < 0) { y := 1; } else { y := 0; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bv32_counterexample_is_signed(self):
+        src = ("procedure f(x: bv32) returns (y: bv32)\n"
+               "  requires true;\n"
+               "  ensures y > x;\n"
+               "{ y := x + 1; }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        ce = report.results[0].counterexample
+        # y 在 wp 里被代换成 x + 1，反例里只有 x：最大 int32 加一回绕成最小值
+        self.assertEqual(ce["x"], 2147483647)
+
+    def test_bv32_map(self):
+        src = ("procedure f(a: [bv32]bv32) returns (y: bv32)\n"
+               "  requires a[0] == 1;\n"
+               "  ensures y == 2;\n"
+               "{ y := a[0] + 1; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bv32_misuse_rejected(self):
+        cases = [
+            ("procedure f(x: bv32, n: int) returns (y: bv32)\n"
+             "  requires true;\n  ensures true;\n{ y := x + n; }"),            # int 与 bv32 混用
+            ("procedure f(x: bv32) returns (y: bv32)\n"
+             "  requires true;\n  ensures true;\n{ y := x div 2; }"),           # bv32 不支持 div
+            ("procedure f(x: bv32) returns (y: bv32)\n"
+             "  requires x == 2147483648;\n  ensures true;\n{ y := x; }"),      # 字面量超出 int32
+            ("procedure f(x: bv32) returns (y: int)\n"
+             "  requires true;\n  ensures true;\n{ y := x; }"),                 # 赋给 int
+        ]
+        for src in cases:
+            with self.assertRaises(ParseError):
+                verify_source(src)
+
     def test_bool_variable(self):
         src = ("procedure f(n: int) returns (b: bool)\n"
                "  requires n > 0;\n"

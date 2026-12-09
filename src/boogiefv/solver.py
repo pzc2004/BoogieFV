@@ -14,6 +14,8 @@ from .ast_nodes import (And, BinOp, BoolLit, BoolVar, Cmp, Imp, Not, Num, Or,
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
+BV_CMP = {"<": "bvslt", "<=": "bvsle", ">": "bvsgt", ">=": "bvsge", "==": "=", "!=": "distinct"}
+BV_BINOP = {"+": "bvadd", "-": "bvsub", "*": "bvmul"}
 
 
 def smt_sort(ty: str) -> str:
@@ -21,6 +23,8 @@ def smt_sort(ty: str) -> str:
         return "Int"
     if ty == "bool":
         return "Bool"
+    if ty == "bv32":
+        return "(_ BitVec 32)"
     parts = split_map_type(ty)
     if parts is None:
         raise ValueError(f"未知类型: {ty}")
@@ -32,42 +36,78 @@ def z3_sort(ty: str):
         return z3.IntSort()
     if ty == "bool":
         return z3.BoolSort()
+    if ty == "bv32":
+        return z3.BitVecSort(32)
     key, value = split_map_type(ty)
     return z3.ArraySort(z3_sort(key), z3_sort(value))
 
 
-def expr_smt(e) -> str:
+def expr_type(e, env: dict) -> str:
+    """表达式在类型环境 env 下的类型。整数字面量默认是 int，碰到 bv32 时跟着变成 bv32。"""
     if isinstance(e, Num):
+        return "int"
+    if isinstance(e, Var):
+        return env.get(e.name, "int")
+    if isinstance(e, BinOp):
+        types = (expr_type(e.left, env), expr_type(e.right, env))
+        return "bv32" if "bv32" in types else types[0]
+    if isinstance(e, Select):
+        parts = split_map_type(expr_type(e.map, env))
+        return parts[1] if parts else "int"
+    if isinstance(e, Store):
+        return expr_type(e.map, env)
+    raise TypeError(f"未知表达式节点: {e!r}")
+
+
+def expr_smt(e, env: dict = None, expect: str = None) -> str:
+    """算术表达式的 SMT-LIB 文本。expect 是上下文要求的类型，用来决定字面量按 int 还是 bv32 写。"""
+    env = env or {}
+    if isinstance(e, Num):
+        if expect == "bv32":
+            return f"(_ bv{e.value % (1 << 32)} 32)"
         return str(e.value) if e.value >= 0 else f"(- {-e.value})"
     if isinstance(e, Var):
         return e.name
     if isinstance(e, BinOp):
-        return f"({e.op} {expr_smt(e.left)} {expr_smt(e.right)})"
+        ty = expr_type(e, env)
+        op = BV_BINOP[e.op] if ty == "bv32" else e.op
+        return f"({op} {expr_smt(e.left, env, ty)} {expr_smt(e.right, env, ty)})"
     if isinstance(e, Select):
-        return f"(select {expr_smt(e.map)} {expr_smt(e.index)})"
+        parts = split_map_type(expr_type(e.map, env))
+        key = parts[0] if parts else None
+        return f"(select {expr_smt(e.map, env)} {expr_smt(e.index, env, key)})"
     if isinstance(e, Store):
-        return f"(store {expr_smt(e.map)} {expr_smt(e.index)} {expr_smt(e.value)})"
+        parts = split_map_type(expr_type(e.map, env))
+        key, value = parts if parts else (None, None)
+        return (f"(store {expr_smt(e.map, env)} {expr_smt(e.index, env, key)}"
+                f" {expr_smt(e.value, env, value)})")
     raise TypeError(f"未知表达式节点: {e!r}")
 
 
-def bexpr_smt(b) -> str:
+def bexpr_smt(b, env: dict = None) -> str:
+    env = env or {}
     if isinstance(b, BoolLit):
         return "true" if b.value else "false"
     if isinstance(b, BoolVar):
         return b.name
     if isinstance(b, Cmp):
-        return f"({CMP_OP[b.op]} {expr_smt(b.left)} {expr_smt(b.right)})"
+        types = (expr_type(b.left, env), expr_type(b.right, env))
+        ty = "bv32" if "bv32" in types else types[0]
+        op = (BV_CMP if ty == "bv32" else CMP_OP)[b.op]
+        return f"({op} {expr_smt(b.left, env, ty)} {expr_smt(b.right, env, ty)})"
     if isinstance(b, And):
-        return f"(and {bexpr_smt(b.left)} {bexpr_smt(b.right)})"
+        return f"(and {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
     if isinstance(b, Or):
-        return f"(or {bexpr_smt(b.left)} {bexpr_smt(b.right)})"
+        return f"(or {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
     if isinstance(b, Not):
-        return f"(not {bexpr_smt(b.operand)})"
+        return f"(not {bexpr_smt(b.operand, env)})"
     if isinstance(b, Imp):
-        return f"(=> {bexpr_smt(b.left)} {bexpr_smt(b.right)})"
+        return f"(=> {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
     if isinstance(b, Quantifier):
         binders = " ".join(f"({name} {smt_sort(ty)})" for name, ty in b.vars)
-        return f"({b.kind} ({binders}) {bexpr_smt(b.body)})"
+        inner = dict(env)
+        inner.update({name: ty for name, ty in b.vars})
+        return f"({b.kind} ({binders}) {bexpr_smt(b.body, inner)})"
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -80,9 +120,10 @@ def vc_script(vc: VC, extra=None, decls=None) -> str:
     decls_text = "\n".join(
         f"(declare-const {name} {smt_sort((decls or {}).get(name, 'int'))})"
         for name in sorted(names))
-    script = f"{decls_text}\n(assert (not {bexpr_smt(vc.formula)}))\n"
+    env = decls or {}
+    script = f"{decls_text}\n(assert (not {bexpr_smt(vc.formula, env)}))\n"
     if extra is not None:
-        script += f"(assert {bexpr_smt(extra)})\n"
+        script += f"(assert {bexpr_smt(extra, env)})\n"
     return script
 
 
@@ -162,6 +203,9 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
             continue
         if ty == "bool":
             counterexample[name] = bool(value)
+            continue
+        if ty == "bv32":
+            counterexample[name] = value.as_signed_long()
             continue
         text = str(value)
         parsed = parse_array_model(text) if len(text) <= 160 else None
