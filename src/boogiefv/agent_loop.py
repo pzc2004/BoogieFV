@@ -6,14 +6,14 @@ agent 只允许改实现和内部证明提示。补丁落地前先比对规约 h
 就停下来交给人。
 
 命令行：
-    python -m boogiefv.agent_loop [--triton] [--agent manual|scripted] [--max-rounds N] <文件>
+    python -m boogiefv.agent_loop [--triton] [--max-rounds N] <文件>
+
+命令行只有人工模式：打印反馈，人在编辑器里改好文件后回车继续。
+ScriptedAgent 供测试和演示在代码里直接使用。
 """
 import json
-import os
 import pathlib
-import re
 import sys
-import urllib.request
 from dataclasses import dataclass, field
 
 from .boogie_parser import parse_boogie
@@ -139,61 +139,10 @@ class ManualAgent:
         return self.path.read_text(encoding="utf-8")
 
 
-SYSTEM_PROMPT = """你是一个负责修复代码的 agent。输入是一个带规约的程序和一次形式化验证的失败反馈。
-规则：
-1. 只修改实现和内部证明提示（循环不变式等）。
-2. 绝对不要修改规约：Triton 内核 docstring 里的 requires / ensures / assumes / size / const / pointers 行，
-   Boogie++ 的 requires / ensures 子句和 assume 语句都不许动。
-3. 反馈里的 counterexample 是求解器给出的具体输入，line 是失败位置，vc_kind 说明是哪一类验证条件。
-4. 输出修改后的完整文件内容，放在一个代码块里，不要输出别的解释。"""
-
-
-def extract_code(text: str) -> str:
-    match = re.search(r"```[a-zA-Z]*\n(.*?)```", text, re.S)
-    return match.group(1) if match else text
-
-
-class AnthropicAgent:
-    """通过 Anthropic 兼容接口调用模型（环境变量 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL）。"""
-
-    def __init__(self, model=None, max_tokens=4096, timeout=120):
-        self.base = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
-        self.token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
-        self.model = model or os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-5"
-        self.max_tokens = max_tokens
-        self.timeout = timeout
-
-    def __call__(self, source, feedback):
-        if not self.token:
-            raise RuntimeError("没有 ANTHROPIC_AUTH_TOKEN，无法调用模型")
-        user = ("当前文件：\n```\n" + source + "\n```\n\n验证反馈：\n```json\n"
-                + json.dumps(feedback, ensure_ascii=False, indent=2) + "\n```")
-        body = {"model": self.model, "max_tokens": self.max_tokens,
-                "system": SYSTEM_PROMPT,
-                "messages": [{"role": "user", "content": user}]}
-        request = urllib.request.Request(
-            f"{self.base}/v1/messages",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"content-type": "application/json",
-                     "x-api-key": self.token,
-                     "authorization": f"Bearer {self.token}",
-                     "anthropic-version": "2023-06-01"},
-            method="POST")
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        text = "".join(block.get("text", "") for block in data.get("content", []))
-        return extract_code(text)
-
-
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv[1:])
     triton = "--triton" in argv
-    agent_kind = "manual"
     max_rounds = 5
-    if "--agent" in argv:
-        i = argv.index("--agent")
-        agent_kind = argv[i + 1]
-        del argv[i:i + 2]
     if "--max-rounds" in argv:
         i = argv.index("--max-rounds")
         max_rounds = int(argv[i + 1])
@@ -203,13 +152,7 @@ def main(argv=None):
         print(__doc__)
         return 2
     path = pathlib.Path(argv[0])
-    if agent_kind == "manual":
-        agent = ManualAgent(path)
-    elif agent_kind == "anthropic":
-        agent = AnthropicAgent()
-    else:
-        print(f"未知的 agent 类型: {agent_kind}")
-        return 2
+    agent = ManualAgent(path)
     try:
         rounds, final_text = run_loop(path, agent, triton=triton, max_rounds=max_rounds)
     except RuntimeError as e:

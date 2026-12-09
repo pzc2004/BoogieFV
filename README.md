@@ -93,11 +93,13 @@ uv run boogiefv --triton examples/triton/vector_add.py
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 里的内核，与纯 Python 参考实现比对，用来确认"验证结论与实际执行一致"。显存用 ctypes 调 libcudart 申请，不依赖 torch；脚本只在带 GPU 的环境里运行，验证器本身不依赖它。
 
+Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptools 会读当前目录的 `pyproject.toml`，所以先 `cd` 到别处：
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
+cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（RTX A6000，sm_86，triton 3.9.0，n ∈ {0, 1, 127, 128, 129, 1000}）见 `docs/gpu-diff-output.txt`：4 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素。
+最近一次结果（triton 3.0.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组）见 `docs/gpu-diff-output.txt`：4 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素。
 
 ## 规约锁定与 agent 权限
 
@@ -116,7 +118,7 @@ uv run boogiefv lock --triton examples/triton/vector_add.py
 uv run boogiefv --triton examples/triton/vector_add.py
 ```
 
-agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）、`anthropic`（Anthropic 兼容接口）。两个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
+agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）。两个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
 
 ```bash
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
@@ -178,6 +180,6 @@ uv run python -m unittest discover -s tests -v
 - **Boogie**：中间验证语言与 VC 生成架构；
 - **Dafny**：真实语言经 Boogie 接入 SMT 的代表；
 - **GPUVerify**：将 GPU kernel 的领域语义翻译到 Boogie/Z3 的代表；
-- **TensorLean**：面向生产级 NVIDIA GPU kernel 的 PTX 级形式化验证框架，采用张量级规约、happens-before 并发模型、半环不变式推断和浮点容差证明；其“数学与内存布局解耦”的规约设计尤其值得本项目借鉴。参见[仓库](https://github.com/TensorLean/TensorLean)与[官方博客](https://tensorlean.ai)（截至记录时，论文与源码尚未正式发布）；
+- **TensorLean**：面向生产级 NVIDIA GPU kernel 的 PTX 级形式化验证框架，采用张量级规约、happens-before 并发模型、半环不变式推断和浮点容差证明；其“数学与内存布局解耦”的规约设计尤其值得本项目借鉴。2026-12-04 起开源了 PTX 语义、规约语言、证明重构层和已导出的证明（[仓库](https://github.com/TensorLean/TensorLean)，Apache-2.0），论文见 [arXiv 2612.05654](https://arxiv.org/abs/2612.05654)，[官方博客](https://tensorlean.ai)有完整流程说明；产生证明的验证引擎没有开源；
 - **TileLang / Triton / Ascend C**：首个 kernel 领域扩展的抽象设计参考；
 - **Lean**：交互式定理证明，与本项目的自动 SMT 验证形成互补。

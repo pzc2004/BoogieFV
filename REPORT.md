@@ -16,7 +16,7 @@ BoogieFV 是一个给 coding agent 用的形式化验证门禁：人只确认"�
 3. **规约锁定**：hash 只覆盖对外规约，实现改动不影响；人工确认后写入 lock 文件，之后任何改动规约的尝试都被拒收。
 4. **agent 修复闭环**：验证 → 结构化反馈 → agent 交补丁 → 核对规约 hash → 再验证；只有通过才写回源文件。
 
-评估结果：65 个单元测试全部通过；6 个示例内核中 4 个验证通过，2 个故意写错的被拒收且反例正确；在 RTX A6000 上做的 36 组 GPU 对照全部符合期望；两个闭环演示分别展示了"实现错误一轮修好"和"规约本身有问题时 agent 无权改、交给人复核"。
+评估结果：65 个单元测试全部通过；6 个示例内核中 4 个验证通过，2 个故意写错的被拒收且反例正确；36 组 GPU 对照全部符合期望；两个闭环演示分别展示了"实现错误一轮修好"和"规约本身有问题时 agent 无权改、交给人复核"。
 
 ## 2. 问题与动机
 
@@ -49,7 +49,7 @@ VC 里的变量是全程量化的，反例可能落在程序不可达的状态�
 
 ### 4.4 agent 修复闭环
 
-`boogiefv.agent_loop` 循环：验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证。改动规约的补丁直接退回且不落盘，并把"你改了规约"作为反馈交还；连续两次被退回或轮数用尽就停下交给人。agent 可插拔：`manual`、`scripted`、`anthropic`。
+`boogiefv.agent_loop` 循环：验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证。改动规约的补丁直接退回且不落盘，并把"你改了规约"作为反馈交还；连续两次被退回或轮数用尽就停下交给人。agent 可插拔：`manual`、`scripted`。
 
 ### 4.5 Triton 子集前端
 
@@ -114,7 +114,7 @@ Boogie++ 侧 11 个示例（数组填充、量词规约、off-by-one、非线性
 
 ### 6.3 GPU 对照
 
-`tools/gpu_diff.py` 在真实 GPU 上运行同一批内核，与纯 Python 参考实现比对（RTX A6000，sm_86，triton 3.9.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组，输出见 `docs/gpu-diff-output.txt`）：
+`tools/gpu_diff.py` 在真实 GPU 上运行同一批内核，与纯 Python 参考实现比对（triton 3.0.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - 4 个验证通过的内核全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug` 在 n ≥ 1 时与参考不符；
@@ -173,7 +173,7 @@ Boogie++ 侧 11 个示例（数组填充、量词规约、off-by-one、非线性
 uv sync
 uv run python -m unittest discover -s tests -v
 uv run boogiefv --triton examples/triton/vector_add.py
-CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py     # 需要带 GPU 的环境
+cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py   # 需要带 GPU 的环境
 ```
 
 设计细节见 `docs/design.md`；参考文献见 `docs/references/`。

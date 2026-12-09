@@ -177,7 +177,7 @@ VC 中的变量是全程量化的，因此反例可能落在不可达状态。�
 
 `spec_version` 只覆盖对外规约，`source_version` 覆盖整个源文件；`precondition_satisfied` 说明反例是否满足前条件（为假时该反例可能是不可达状态）。
 
-修复闭环由 `boogiefv.agent_loop` 实现：规约先由人 `lock`，然后循环"验证 → 把失败项整理成反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动，并把"你改了规约"作为反馈交还；连续两次被退回或轮数用尽就停下交给人。只有全部通过才写回源文件。agent 是可插拔的：`manual`（人改文件后回车）、`scripted`（预设补丁，用于测试和演示）、`anthropic`（Anthropic 兼容接口，需环境变量提供凭据）。
+修复闭环由 `boogiefv.agent_loop` 实现：规约先由人 `lock`，然后循环"验证 → 把失败项整理成反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动，并把"你改了规约"作为反馈交还；连续两次被退回或轮数用尽就停下交给人。只有全部通过才写回源文件。agent 是可插拔的：`manual`（人改文件后回车）、`scripted`（预设补丁，用于测试和演示）。
 
 agent 只允许修改：
 
@@ -229,7 +229,7 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（RTX A6000，sm_86，triton 3.9.0，n ∈ {0, 1, 127, 128, 129, 1000}，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，n ∈ {0, 1, 127, 128, 129, 1000}，共 36 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；

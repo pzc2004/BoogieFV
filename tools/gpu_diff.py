@@ -6,6 +6,9 @@
 用法：
     CUDA_VISIBLE_DEVICES=0 python tools/gpu_diff.py
 
+注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
+pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
+
 期望：4 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
 oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）。
 """
@@ -39,10 +42,30 @@ def check(rc, what):
         raise RuntimeError(f"{what} 失败，错误码 {rc}")
 
 
+class _DType:
+    """dtype 占位对象。Triton 3.0 只对非 str 的 key 做 torch 名到 Triton 名的映射，
+    字符串会被原样当成类型名而报错，所以这里不能用普通 str。"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __str__(self):
+        return self._name
+
+    def __repr__(self):
+        return self._name
+
+    def __hash__(self):
+        return hash(self._name)
+
+    def __eq__(self, other):
+        return isinstance(other, _DType) and other._name == self._name
+
+
 class DevArray:
     """只暴露 Triton 需要的两个属性：dtype（决定指针类型）和 data_ptr()。"""
 
-    dtype = "torch.int32"
+    dtype = _DType("torch.int32")
 
     def __init__(self, n):
         self.n = n
@@ -159,12 +182,10 @@ CASES = [
 
 
 def main():
-    try:
-        target = triton.runtime.driver.active.get_current_target()
-    except Exception as e:  # noqa: BLE001
-        print(f"没有可用的 GPU：{e}")
-        return 2
-    print(f"GPU: {target.backend} {target.arch}，triton {triton.__version__}，BLOCK_SIZE={BLOCK}")
+    target = triton.runtime.driver.active.get_current_target()
+    # Triton 3.0 返回 (backend, arch, warp_size) 元组，新版本返回带属性的对象
+    backend, arch = (target.backend, target.arch) if hasattr(target, "backend") else (target[0], target[1])
+    print(f"GPU: {backend} {arch}，triton {triton.__version__}，BLOCK_SIZE={BLOCK}")
     rng = random.Random(20261208)
     failed = 0
     print(f"{'内核':<18}{'n':>6}{'结果':>8}  期望")
