@@ -248,6 +248,103 @@ class TestTritonSourceLines(unittest.TestCase):
         self.assertEqual([r.vc.line for r in failed], [23, 23, 22])
 
 
+COUNT_DOC = ("    const: BLOCK = 4\n"
+             "    invariant: 0 <= i and i <= 4 and acc == i\n"
+             "    ensures: read(out_ptr, offs) == 4\n")
+COUNT_BODY = ("    pid = tl.program_id(axis=0)\n"
+              "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+              "    acc = tl.full((BLOCK,), 0, tl.int32)\n"
+              "    for i in range(BLOCK):\n"
+              "        acc = acc + 1\n"
+              "    tl.store(out_ptr + offs, acc)\n")
+
+
+class TestTritonLoops(unittest.TestCase):
+    def test_maxpool1d(self):
+        report, program = verify_triton(source("maxpool1d.py"))
+        self.assertEqual(report.status, "PASS")
+        kinds = [r.vc.kind for r in report.results]
+        self.assertEqual(kinds, ["entry", "preserve", "exit", "entry", "entry"])
+
+    def test_counting_loop(self):
+        report, _ = verify_triton(kernel(COUNT_BODY, COUNT_DOC))
+        self.assertEqual(report.status, "PASS")
+
+    def test_wrong_trip_count_fails_at_exit(self):
+        body = COUNT_BODY.replace("for i in range(BLOCK):", "for i in range(BLOCK - 1):")
+        report, _ = verify_triton(kernel(body, COUNT_DOC))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "exit")
+        self.assertEqual(failed[0].counterexample["i"], 3)
+
+    def test_two_loops_named_invariants(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    acc = tl.full((BLOCK,), 0, tl.int32)\n"
+                "    for i in range(2):\n"
+                "        acc = acc + 1\n"
+                "    for k in range(2):\n"
+                "        acc = acc + 1\n"
+                "    tl.store(out_ptr + offs, acc)\n")
+        doc = ("    const: BLOCK = 4\n"
+               "    invariant i: 0 <= i and i <= 2 and acc == i\n"
+               "    invariant k: 0 <= k and k <= 2 and acc == 2 + k\n"
+               "    ensures: read(out_ptr, offs) == 4\n")
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+        with self.assertRaises(TritonError):   # 多个循环时必须写明是哪个循环的
+            verify_triton(kernel(body, doc.replace("invariant i:", "invariant:")))
+
+    def test_missing_invariant_rejected(self):
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(COUNT_BODY, "    const: BLOCK = 4\n"))
+
+    def test_store_in_loop_rejected(self):
+        body = COUNT_BODY.replace("        acc = acc + 1\n",
+                                  "        acc = acc + 1\n        tl.store(out_ptr + offs, acc)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, COUNT_DOC))
+
+    def test_loop_variable_in_post_loop_address_rejected(self):
+        body = COUNT_BODY.replace("tl.store(out_ptr + offs, acc)",
+                                  "tl.store(out_ptr + offs + i, acc)")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, COUNT_DOC))
+
+    def test_load_in_loop_and_store_to_same_pointer_rejected(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    acc = tl.full((BLOCK,), 0, tl.int32)\n"
+                "    for i in range(BLOCK):\n"
+                "        acc = acc + tl.load(x_ptr + offs + i)\n"
+                "    tl.store(x_ptr + offs, acc)\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, COUNT_DOC))
+
+    def test_malformed_loops_rejected(self):
+        cases = [
+            COUNT_BODY.replace("for i in range(BLOCK):", "for i in range(BLOCK, 0, -1):"),     # 步长为负
+            COUNT_BODY.replace("for i in range(BLOCK):", "for i in range(0, BLOCK, n):"),      # 步长不是常量
+            COUNT_BODY.replace("for i in range(BLOCK):", "for i in range(BLOCK):\n        i = i + 1"),  # 改循环变量
+            COUNT_BODY.replace("for i in range(BLOCK):", "for i in range(BLOCK + acc):"),      # 边界依赖循环里会变的量
+            COUNT_BODY.replace("for i in range(BLOCK):", "for i in [0, 1]:"),                  # 不是 range
+        ]
+        for body in cases:
+            with self.assertRaises(TritonError):
+                verify_triton(kernel(body, COUNT_DOC))
+
+    def test_bounded_quantifier_misuse_rejected(self):
+        for cond in ("all(read(x_ptr, offs) > 0)", "all(read(x_ptr, offs + j) > 0 for j in range(n) if n > 0)",
+                     "all(read(x_ptr, offs + j) > 0 for j in [0, 1])"):
+            doc = ("    const: BLOCK = 4\n"
+                   "    invariant: 0 <= i and i <= 4\n"
+                   f"    ensures: {cond}\n")
+            with self.assertRaises(TritonError):
+                verify_triton(kernel(COUNT_BODY, doc))
+
+
 class TestTritonOverflow(unittest.TestCase):
     def test_bounded_kernel_passes(self):
         report, program = verify_triton(source("vector_add_ovf.py"))
