@@ -50,7 +50,7 @@ SMT-LIB → Z3
 继承的 Boogie 核心设施包括：
 
 - `procedure`、`requires`、`ensures`（`modifies` 在单过程模型下直接报错，不静默忽略）；
-- 赋值、if、while、`invariant`；
+- 赋值（int 与 bool）、if、while、`invariant`；
 - `div` / `mod`（除数必须是正整数常量）；
 - `assert`、`assume`、`havoc`；
 - map、数组读写和 `forall`/`exists` 量词。
@@ -116,7 +116,9 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
 
 地址可以依赖读进来的数据（gather：`tl.load(x_ptr + idx)`）。这时下标是否越界取决于输入数据，写在 `requires` 里；`requires` 可以引用内核变量（`mask`、`offsets` 等），但只能是第一次 `tl.load` 之前定义的那些。同一地址被多个 lane 命中（scatter）的内核则会被旁条件拒收，因为无法证明不同 lane 写的是不同地址。
 
-失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。
+内核体可以有 `if` 分支：旁条件按分支组合逐条路径生成。
+
+失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。反例里的数组是结构化的值（`{else 0, [3] = 5}`）。
 
 ```bash
 uv run boogiefv --triton examples/triton/vector_add.py
@@ -192,7 +194,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **92 个单元测试全部通过**。`examples/triton/` 下 11 个内核里 7 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **110 个单元测试全部通过**。`examples/triton/` 下 11 个内核里 7 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

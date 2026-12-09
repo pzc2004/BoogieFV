@@ -5,7 +5,8 @@ boogie_parser.BoogieParser 继承本类后补全。
 """
 import re
 
-from .ast_nodes import And, BinOp, BoolLit, Cmp, Not, Num, Or, Var
+from .ast_nodes import (And, BExpr, BinOp, BoolLit, BoolVar, Cmp, Expr, Imp, Not, Num,
+                      Or, Var)
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
@@ -43,10 +44,15 @@ def tokenize(text: str):
     return tokens, lines
 
 
+CMP_OPS = ("<", "<=", ">", ">=", "==", "!=")
+
+
 class Parser:
     def __init__(self, text: str):
         self.tokens, self.token_lines = tokenize(text)
         self.pos = 0
+        self.declared = {}     # 变量名 -> 类型，解析时用来区分 int 变量和 bool 变量
+        self.bare_arith = 0    # > 0 表示在括号里：允许出现不带比较的算术表达式
 
     def peek(self):
         return self.tokens[self.pos]
@@ -79,7 +85,31 @@ class Parser:
             stmts.append(stmt)
         return stmts
 
-    # ---- 布尔表达式：|| > && > ! > 比较/括号/量词 ----
+    # ---- 表达式：算术与布尔共用一套语法 ----
+    #
+    #   bexpr   := or ['==>' bexpr]                 （==> 由 BoogieParser 追加）
+    #   or      := and ('||' and)*
+    #   and     := not ('&&' not)*
+    #   not     := '!' not | atom
+    #   atom    := operand [比较运算符 operand] | 布尔操作数
+    #   operand := term (('+' | '-') term)*
+    #   term    := unary (('*' | 'div' | 'mod') unary)*
+    #   unary   := '-' unary | primary
+    #   primary := 数字 | 变量 | '(' 任意表达式 ')'
+    #
+    # 括号里的内容可以是算术也可以是布尔：解析完由外层决定怎么用，不再靠异常回退。
+    # 标识符的类型看 self.declared（过程参数和已见到的 var 声明），声明为 bool 的解析成布尔变量。
+
+    def variable(self, name):
+        return BoolVar(name) if self.declared.get(name) == "bool" else Var(name)
+
+    def parse_any(self):
+        """括号里的内容：算术表达式或布尔表达式都行。"""
+        self.bare_arith += 1
+        try:
+            return self.parse_bexpr()
+        finally:
+            self.bare_arith -= 1
 
     def parse_bexpr(self):
         return self.parse_or()
@@ -87,70 +117,101 @@ class Parser:
     def parse_or(self):
         left = self.parse_and()
         while self.accept("||"):
-            left = Or(left, self.parse_and())
+            left = self._connect(Or, left, self.parse_and())
         return left
 
     def parse_and(self):
         left = self.parse_not()
         while self.accept("&&"):
-            left = And(left, self.parse_not())
+            left = self._connect(And, left, self.parse_not())
         return left
 
     def parse_not(self):
         if self.accept("!"):
-            return Not(self.parse_not())
+            operand = self.parse_not()
+            if not isinstance(operand, BExpr):
+                raise ParseError("! 的操作数必须是布尔表达式")
+            return Not(operand)
         return self.parse_batom()
+
+    def _connect(self, cls, left, right):
+        if not isinstance(left, BExpr) or not isinstance(right, BExpr):
+            raise ParseError("算术表达式不能直接参与 && / || / ==>")
+        return cls(left, right)
+
+    def _compare(self, op, left, right):
+        left_bool, right_bool = isinstance(left, BExpr), isinstance(right, BExpr)
+        if left_bool and right_bool:
+            same = And(Imp(left, right), Imp(right, left))
+            if op == "==":
+                return same
+            if op == "!=":
+                return Not(same)
+            raise ParseError(f"布尔值之间只支持 == 和 !=，不支持 {op}")
+        if left_bool or right_bool:
+            raise ParseError("比较运算两侧类型不一致：一边是布尔值，一边是整数")
+        return Cmp(op, left, right)
 
     def parse_batom(self):
         if self.accept("true"):
             return BoolLit(True)
         if self.accept("false"):
             return BoolLit(False)
-        if self.peek()[1] == "(":
-            saved = self.pos
-            try:
-                self.next()
-                inner = self.parse_bexpr()
-                self.expect(")")
-                return inner
-            except ParseError:
-                self.pos = saved  # 括号里其实是算术表达式，回退后按比较处理
-        left = self.parse_aexpr()
-        op = self.next()[1]
-        if op not in ("<", "<=", ">", ">=", "==", "!="):
-            raise ParseError(f"布尔表达式中期望比较运算符，实际遇到 {op!r}")
-        right = self.parse_aexpr()
-        return Cmp(op, left, right)
+        left = self.parse_operand()
+        op = self.peek()[1]
+        if op in CMP_OPS:
+            self.next()
+            return self._compare(op, left, self.parse_operand())
+        if isinstance(left, Expr):
+            if self.bare_arith:
+                return left
+            raise ParseError("这里需要一个布尔表达式（比较、true/false 或布尔变量）")
+        return left
 
-    # ---- 算术表达式：+ - > * div mod > 一元负号/括号 ----
+    # ---- 算术 ----
 
     def parse_aexpr(self):
-        left = self.parse_term()
+        node = self.parse_operand()
+        if not isinstance(node, Expr):
+            raise ParseError("这里需要一个算术表达式")
+        return node
+
+    def parse_operand(self):
+        """比较运算的操作数：算术表达式；括号括起来的布尔表达式也在这里返回。"""
+        node = self.parse_term()
         while self.peek()[1] in ("+", "-"):
-            op = self.next()[1]
-            left = BinOp(op, left, self.parse_term())
-        return left
+            node = self._arith(self.next()[1], node, self.parse_term())
+        return node
 
     def parse_term(self):
-        left = self.parse_factor()
+        node = self.parse_unary()
         while self.peek()[1] in ("*", "div", "mod"):
-            op = self.next()[1]
-            left = BinOp(op, left, self.parse_factor())
-        return left
+            node = self._arith(self.next()[1], node, self.parse_unary())
+        return node
 
-    def parse_factor(self):
+    def _arith(self, op, left, right):
+        if not isinstance(left, Expr) or not isinstance(right, Expr):
+            raise ParseError("布尔表达式不能参与算术运算")
+        return BinOp(op, left, right)
+
+    def parse_unary(self):
+        if self.accept("-"):
+            operand = self.parse_unary()
+            if not isinstance(operand, Expr):
+                raise ParseError("布尔表达式不能取负")
+            if isinstance(operand, Num):
+                return Num(-operand.value)
+            return BinOp("-", Num(0), operand)
+        return self.parse_primary()
+
+    def parse_primary(self):
         kind, val = self.next()
         if kind == "num":
             return Num(int(val))
         if kind == "id" and val not in KEYWORDS:
-            return Var(val)
-        if val == "-":
-            operand = self.parse_factor()
-            if isinstance(operand, Num):
-                return Num(-operand.value)
-            return BinOp("-", Num(0), operand)
+            return self.variable(val)
         if val == "(":
-            inner = self.parse_aexpr()
+            inner = self.parse_any()
             self.expect(")")
             return inner
-        raise ParseError(f"算术表达式中无法识别的 token: {val!r}")
+        raise ParseError(f"表达式中无法识别的 token: {val!r}")

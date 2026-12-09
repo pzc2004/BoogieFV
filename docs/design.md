@@ -32,15 +32,16 @@ Boogie++ 分为核心层与领域扩展层。
 - 类型：`int`、`bool`（标量）、`[int]int` 及其嵌套（map，键和值只支持 int）；
 - 算术：`+ - *`、`div` / `mod`（除数必须是正整数常量）、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；
 - 比较：`< <= > >= == !=`；
-- 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；
-- 语句：赋值、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
+- 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；
+- 语句：赋值（int 与 bool）、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
 - 过程：单个 `procedure`、`requires`、`ensures`、`invariant`；
 - 声明、作用域与类型检查；量词绑定变量不得与已声明变量重名。
 
+表达式解析是统一的：括号里的内容先按完整表达式解析，再由外层上下文决定它是算术还是布尔，不靠异常回退。
+
 尚未实现：
 
-- 多过程调用、全局变量、`modifies` 和模块化契约（`modifies` 子句目前直接报错，不静默忽略）；
-- bool 变量参与表达式。
+- 多过程调用、全局变量、`modifies` 和模块化契约（`modifies` 子句目前直接报错，不静默忽略）。
 
 语法向 Boogie 靠拢。仓库只保留 Boogie++ 一条输入链，早期 IMP 原型（`pre/post/inv`）已删除。
 
@@ -54,7 +55,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）；
 - 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
-- 每个指针参数最多写一次；旁条件生成要求内核体没有分支；
+- 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些。
 
@@ -253,9 +254,10 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 92 个单元测试覆盖：
+现有 110 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
+- bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
 - `div` / `mod` 及其除数限制；
 - off-by-one 和 assert 违反的失败路径；
 - 反例满足前条件且确实违反 VC；
@@ -267,9 +269,9 @@ agent 不得修改：
 - map 读写与 frame 性质、嵌套 map 更新；
 - 循环 + 量词不变式（数组填充）及其写错值时的反例；
 - `exists` 量词、替换避免变量捕获、`havoc` 新名字的确定性；
-- Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同指针两次写、内核含分支、缺 `tl.arange`、未知函数）报错。
+- Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同一路径两次写、缺 `tl.arange`、未知函数）报错；内核体分支、按分支只写一部分、二维 tile 验证通过。
 - 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
-- 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`。
+- 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`；反例里的 map 变量是结构化的 `{else, 下标: 值}`。
 
 ### GPU 对照测试
 

@@ -9,8 +9,8 @@
 """
 import z3
 
-from .ast_nodes import (And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Quantifier,
-                      Select, Store, Var, free_vars, split_map_type)
+from .ast_nodes import (And, BinOp, BoolLit, BoolVar, Cmp, Imp, Not, Num, Or,
+                      Quantifier, Select, Store, Var, free_vars, split_map_type)
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
@@ -53,6 +53,8 @@ def expr_smt(e) -> str:
 def bexpr_smt(b) -> str:
     if isinstance(b, BoolLit):
         return "true" if b.value else "false"
+    if isinstance(b, BoolVar):
+        return b.name
     if isinstance(b, Cmp):
         return f"({CMP_OP[b.op]} {expr_smt(b.left)} {expr_smt(b.right)})"
     if isinstance(b, And):
@@ -157,6 +159,9 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
         value = model.eval(z3.Const(name, z3_sort(ty)), model_completion=True)
         if ty == "int":
             counterexample[name] = value.as_long()
+            continue
+        if ty == "bool":
+            counterexample[name] = bool(value)
             continue
         text = str(value)
         parsed = parse_array_model(text) if len(text) <= 160 else None

@@ -20,9 +20,9 @@ procedure f(x: int, y: int) returns (r: int)
 表达式支持 map 读取 a[i] 与更新 a[i := v]；布尔表达式支持 forall/exists。
 单过程模型没有全局变量，modifies 子句没有意义，直接报错而不是悄悄忽略。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BoolLit, Havoc, If, Imp,
-                        Program, Quantifier, Select, Skip, Store, Var, VarDecl,
-                        While)
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BoolAssign, BoolLit,
+                        Havoc, If, Imp, Program, Quantifier, Select, Skip, Store,
+                        Var, VarDecl, While)
 from .parser import KEYWORDS, ParseError, Parser
 from .semantic import check_boogie_program
 
@@ -41,7 +41,10 @@ class BoogieParser(Parser):
         """在 ||/&& 之外，增加右结合的 Boogie 蕴含 ==>。"""
         left = self.parse_or()
         if self.accept("==>"):
-            return Imp(left, self.parse_bexpr())
+            right = self.parse_bexpr()
+            if not isinstance(left, BExpr) or not isinstance(right, BExpr):
+                raise ParseError("==> 的两侧必须是布尔表达式")
+            return Imp(left, right)
         return left
 
     def parse_type(self):
@@ -55,9 +58,9 @@ class BoogieParser(Parser):
             raise ParseError(f"目前只支持 int/bool 及其 map 类型，遇到 {value!r}")
         return value
 
-    def parse_factor(self):
-        """在基础因子之后接上 map 的下标：a[i] 读取，a[i := v] 更新。"""
-        expr = super().parse_factor()
+    def parse_primary(self):
+        """在基础操作数之后接上 map 的下标：a[i] 读取，a[i := v] 更新。"""
+        expr = super().parse_primary()
         while self.peek()[1] == "[":
             self.next()
             index = self.parse_aexpr()
@@ -85,6 +88,8 @@ class BoogieParser(Parser):
                     break
             self.expect("::")
             body = self.parse_bexpr()
+            if not isinstance(body, BExpr):
+                raise ParseError("量词体必须是布尔表达式")
             return Quantifier(val, bound, body)
         return super().parse_batom()
 
@@ -99,6 +104,7 @@ class BoogieParser(Parser):
             self.expect(":")
             type_name = self.parse_type()
             params.append((name, type_name))
+            self.declared[name] = type_name
             if not self.accept(","):
                 break
         return params
@@ -148,6 +154,7 @@ class BoogieParser(Parser):
             self.expect(":")
             type_name = self.parse_type()
             self.expect(";")
+            self.declared[name] = type_name
             return VarDecl(name, type_name)
         if val == "assert":
             self.next()
@@ -200,6 +207,10 @@ class BoogieParser(Parser):
                 indices.append(self.parse_aexpr())
                 self.expect("]")
             self.expect(":=")
+            if not indices and self.declared.get(name) == "bool":
+                cond = self.parse_bexpr()
+                self.expect(";")
+                return BoolAssign(name, cond)
             expr = self.parse_aexpr()
             self.expect(";")
             if not indices:

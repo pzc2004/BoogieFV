@@ -1,12 +1,12 @@
 """Boogie 核心子集的声明、作用域与类型检查。
 
 类型：int、bool（标量）、[int]int 及其嵌套（map）。
-bool 变量目前只能声明，不能出现在算术或比较表达式里；map 的键和值只支持 int。
+bool 变量可以出现在布尔表达式里、可以赋值；不能参与算术，也不能和整数比较。map 的键和值只支持 int。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BinOp, BoolLit, Cmp, Havoc,
-                      If, Imp, Not, Num, Or, Program, Quantifier, Select, Skip,
-                      Store, Var, VarDecl, While, split_map_type)
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit,
+                      BoolVar, Cmp, Havoc, If, Imp, Not, Num, Or, Program, Quantifier,
+                      Select, Skip, Store, Var, VarDecl, While, split_map_type)
 from .parser import ParseError
 
 
@@ -60,9 +60,17 @@ def _check_stmt(stmt, declared: dict):
         if stmt.var not in declared:
             raise ParseError(f"使用未声明变量: {stmt.var}")
         target = declared[stmt.var]
+        if target == "bool":
+            raise ParseError(f"bool 变量 {stmt.var} 只能赋布尔表达式")
         actual = _type_of(stmt.expr, declared)
         if actual != target:
             raise ParseError(f"赋值类型不匹配：{stmt.var} 是 {target}，右侧是 {actual}")
+    elif isinstance(stmt, BoolAssign):
+        if stmt.var not in declared:
+            raise ParseError(f"使用未声明变量: {stmt.var}")
+        if declared[stmt.var] != "bool":
+            raise ParseError(f"变量 {stmt.var} 不是 bool，不能赋布尔表达式")
+        _check_bexpr(stmt.cond, declared)
     elif isinstance(stmt, Havoc):
         if stmt.var not in declared:
             raise ParseError(f"使用未声明变量: {stmt.var}")
@@ -84,6 +92,8 @@ def _check_stmt(stmt, declared: dict):
 
 
 def _type_of(expr, declared: dict) -> str:
+    if isinstance(expr, BExpr):
+        raise ParseError("布尔表达式不能出现在算术表达式里")
     if isinstance(expr, Num):
         return "int"
     if isinstance(expr, Var):
@@ -91,7 +101,7 @@ def _type_of(expr, declared: dict) -> str:
             raise ParseError(f"使用未声明变量: {expr.name}")
         ty = declared[expr.name]
         if ty == "bool":
-            raise ParseError(f"bool 变量 {expr.name} 不能出现在算术或比较表达式中")
+            raise ParseError(f"bool 变量 {expr.name} 不能出现在算术表达式中")
         return ty
     if isinstance(expr, BinOp):
         for side in (expr.left, expr.right):
@@ -125,6 +135,12 @@ def _type_of(expr, declared: dict) -> str:
 
 def _check_bexpr(expr, declared: dict):
     if isinstance(expr, BoolLit):
+        return
+    if isinstance(expr, BoolVar):
+        if expr.name not in declared:
+            raise ParseError(f"使用未声明变量: {expr.name}")
+        if declared[expr.name] != "bool":
+            raise ParseError(f"变量 {expr.name} 不是 bool，不能当布尔值用")
         return
     if isinstance(expr, Cmp):
         left = _type_of(expr.left, declared)

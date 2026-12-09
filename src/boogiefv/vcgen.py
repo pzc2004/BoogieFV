@@ -12,9 +12,9 @@ while 必须带不变式 inv，生成两条附加 VC：
 """
 from dataclasses import dataclass
 
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, Havoc, If, Imp, Not,
-                      Program, Skip, Var, VarDecl, While, fresh_name,
-                      names_bexpr, subst)
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BoolAssign, BoolVar, Havoc,
+                      If, Imp, Not, Program, Skip, Var, VarDecl, While, fresh_name,
+                      names_bexpr, subst, subst_bool)
 
 
 @dataclass
@@ -25,32 +25,37 @@ class VC:
     line: int = 0
 
 
-def wp_stmts(stmts: list, post: BExpr, vcs: list) -> BExpr:
+def wp_stmts(stmts: list, post: BExpr, vcs: list, decls: dict = None) -> BExpr:
     """从后往前计算语句序列的 wp，途中收集循环的附加 VC。"""
     result = post
     for stmt in reversed(stmts):
-        result = wp(stmt, result, vcs)
+        result = wp(stmt, result, vcs, decls)
     return result
 
 
-def wp(stmt, post: BExpr, vcs: list) -> BExpr:
+def wp(stmt, post: BExpr, vcs: list, decls: dict = None) -> BExpr:
     if isinstance(stmt, (Skip, VarDecl)):
         return post
     if isinstance(stmt, Assign):
         return subst(post, stmt.var, stmt.expr)
+    if isinstance(stmt, BoolAssign):
+        return subst_bool(post, stmt.var, stmt.cond)
     if isinstance(stmt, Havoc):
-        fresh = Var(fresh_name(f"{stmt.var}__havoc", names_bexpr(post)))
-        return subst(post, stmt.var, fresh)
+        fresh = fresh_name(f"{stmt.var}__havoc", names_bexpr(post))
+        if (decls or {}).get(stmt.var) == "bool":
+            decls[fresh] = "bool"   # 新名字不在程序声明里，类型环境要跟着补上
+            return subst_bool(post, stmt.var, BoolVar(fresh))
+        return subst(post, stmt.var, Var(fresh))
     if isinstance(stmt, Assert):
         return And(stmt.cond, post)
     if isinstance(stmt, Assume):
         return Imp(stmt.cond, post)
     if isinstance(stmt, If):
-        then_wp = wp_stmts(stmt.then_body, post, vcs)
-        else_wp = wp_stmts(stmt.else_body, post, vcs)
+        then_wp = wp_stmts(stmt.then_body, post, vcs, decls)
+        else_wp = wp_stmts(stmt.else_body, post, vcs, decls)
         return And(Imp(stmt.cond, then_wp), Imp(Not(stmt.cond), else_wp))
     if isinstance(stmt, While):
-        body_wp = wp_stmts(stmt.body, stmt.inv, vcs)
+        body_wp = wp_stmts(stmt.body, stmt.inv, vcs, decls)
         vcs.append(VC("preserve", "循环不变式在循环体执行后保持",
                       Imp(And(stmt.inv, stmt.cond), body_wp), stmt.line))
         vcs.append(VC("exit", "退出循环后由不变式推出后续后条件",
@@ -61,7 +66,8 @@ def wp(stmt, post: BExpr, vcs: list) -> BExpr:
 
 def generate_vcs(program: Program) -> list:
     vcs: list = []
-    main_wp = wp_stmts(program.body, program.post, vcs)
+    # havoc 给 bool 变量引入的新名字会补进 program.decls，求解器按它声明类型
+    main_wp = wp_stmts(program.body, program.post, vcs, program.decls)
     entry_line = program.body[0].line if program.body else 0
     entry = VC("entry", "前条件推出程序的 wp（含最内层不变式入口）",
                Imp(program.pre, main_wp), entry_line)

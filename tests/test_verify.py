@@ -92,6 +92,98 @@ class TestCore(unittest.TestCase):
                "{ q := n div 8; r := n mod 4; }")
         self.assertEqual(verify_source(src).status, "FAIL")
 
+    def test_bool_variable(self):
+        src = ("procedure f(n: int) returns (b: bool)\n"
+               "  requires n > 0;\n"
+               "  ensures b;\n"
+               "{ var t: bool; t := n > 0; b := t; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bool_in_condition(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y >= 0;\n"
+               "{ var p: bool; p := n >= 0; if (p) { y := 1; } else { y := -1; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bool_equality(self):
+        src = ("procedure f(n: int) returns (b: bool)\n"
+               "  requires true;\n"
+               "  ensures b == (n > 0);\n"
+               "  ensures b != (n <= 0);\n"
+               "{ b := n > 0; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bool_wrong_value_fails(self):
+        src = ("procedure f(n: int) returns (b: bool)\n"
+               "  requires n > 0;\n"
+               "  ensures !b;\n"
+               "{ b := n > 0; }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "FAIL")
+        self.assertGreater(report.results[0].counterexample["n"], 0)
+
+    def test_bool_havoc(self):
+        src = ("procedure f() returns (b: bool)\n"
+               "  requires true;\n"
+               "  ensures b || !b;\n"
+               "{ havoc b; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bool_loop_condition(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y == n;\n"
+               "{ var i: int; var go: bool;\n"
+               "  i := 0; go := i < n;\n"
+               "  while (go)\n"
+               "    invariant 0 <= i && i <= n;\n"
+               "    invariant go == (i < n);\n"
+               "  { i := i + 1; go := i < n; }\n"
+               "  y := i; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_bool_in_arithmetic_rejected(self):
+        for body in ("{ y := b + 1; }", "{ y := b; }", "{ if (b == 1) { y := 1; } else { y := 0; } }"):
+            src = ("procedure f(b: bool) returns (y: int)\n"
+                   "  requires true;\n"
+                   "  ensures true;\n" + body)
+            with self.assertRaises(ParseError):
+                verify_source(src)
+
+    def test_bool_ordered_comparison_rejected(self):
+        src = ("procedure f(a: bool, b: bool) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures true;\n"
+               "{ if (a < b) { y := 1; } else { y := 0; } }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_int_used_as_bool_rejected(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures true;\n"
+               "{ if (n) { y := 1; } else { y := 0; } }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_mixed_parentheses(self):
+        src = ("procedure f(x: int, y: int, z: int) returns (r: int)\n"
+               "  requires ((x + 1) * 2 < y) && (y != (z - 3));\n"
+               "  requires (x + y) * 2 == 2 * x + 2 * y;\n"
+               "  ensures r == x;\n"
+               "{ r := x; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_arithmetic_or_boolean_misuse_rejected(self):
+        for cond in ("(x < y) + 1 == 2", "(x + y) && (x < y)", "!(x + y)", "(x < y) < (y < x)"):
+            src = ("procedure f(x: int, y: int) returns (r: int)\n"
+                   f"  requires {cond};\n"
+                   "  ensures true;\n"
+                   "{ r := x; }")
+            with self.assertRaises(ParseError):
+                verify_source(src)
+
     def test_map_counterexample_is_structured(self):
         src = ("procedure f(a: [int]int, n: int) returns (b: [int]int)\n"
                "  requires n == 3;\n"

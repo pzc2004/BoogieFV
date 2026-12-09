@@ -1,8 +1,8 @@
 """Boogie++ 的 AST 定义：算术表达式、布尔表达式、语句与过程。
 
-表达式：整数常量、变量、+ - *、map 读取 m[i]、map 更新 m[i := v]。
-布尔表达式：比较、&& || !、蕴含、true/false、forall/exists 量词。
-语句：赋值、map 元素赋值（表示为整图赋值）、assert/assume/havoc、var、if、while。
+表达式：整数常量、变量、+ - * div mod、map 读取 m[i]、map 更新 m[i := v]。
+布尔表达式：比较、&& || !、蕴含、true/false、布尔变量、forall/exists 量词。
+语句：赋值（int 与 bool）、map 元素赋值（表示为整图赋值）、assert/assume/havoc、var、if、while。
 """
 from dataclasses import dataclass, field
 
@@ -50,6 +50,12 @@ class BExpr:
 @dataclass
 class BoolLit(BExpr):
     value: bool
+
+
+@dataclass
+class BoolVar(BExpr):
+    """布尔变量。"""
+    name: str
 
 
 @dataclass
@@ -103,6 +109,14 @@ class Skip(Stmt):
 class Assign(Stmt):
     var: str
     expr: Expr
+    line: int = 0
+
+
+@dataclass
+class BoolAssign(Stmt):
+    """给 bool 变量赋值：b := P。"""
+    var: str
+    cond: BExpr
     line: int = 0
 
 
@@ -193,6 +207,8 @@ def names_expr(e: Expr) -> set:
 def free_vars(b: BExpr) -> set:
     if isinstance(b, BoolLit):
         return set()
+    if isinstance(b, BoolVar):
+        return {b.name}
     if isinstance(b, Cmp):
         return names_expr(b.left) | names_expr(b.right)
     if isinstance(b, (And, Or, Imp)):
@@ -263,6 +279,8 @@ def rename_bound(b: BExpr, name: str, fresh: str) -> BExpr:
     """把 b 中指向外层绑定变量 name 的出现改名为 fresh；被内层量词重新绑定的跳过。"""
     if isinstance(b, BoolLit):
         return b
+    if isinstance(b, BoolVar):
+        return BoolVar(fresh) if b.name == name else b
     if isinstance(b, Cmp):
         return Cmp(b.op, rename_expr(b.left, name, fresh),
                    rename_expr(b.right, name, fresh))
@@ -278,9 +296,32 @@ def rename_bound(b: BExpr, name: str, fresh: str) -> BExpr:
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
+def _subst_quantifier(b: Quantifier, var: str, fv: set, body_fn) -> Quantifier:
+    """代入量词内部：若被代入表达式的自由变量会被量词绑定，先给绑定变量改名。"""
+    bound = {name for name, _ in b.vars}
+    if var in bound:
+        return b  # 被量词绑定，var 在 b 中不是自由变量
+    if fv & bound:
+        avoid = names_bexpr(b) | fv | {var}
+        new_vars = []
+        body = b.body
+        for name, ty in b.vars:
+            if name in fv:
+                fresh = fresh_name(name, avoid)
+                body = rename_bound(body, name, fresh)
+                avoid = avoid | {fresh}
+                new_vars.append((fresh, ty))
+            else:
+                new_vars.append((name, ty))
+        return Quantifier(b.kind, new_vars, body_fn(body))
+    return Quantifier(b.kind, b.vars, body_fn(b.body))
+
+
 def subst(b: BExpr, var: str, replacement: Expr) -> BExpr:
-    """把 b 中自由出现的 var 换成 replacement，必要时给量词改名以避免变量捕获。"""
+    """把 b 中自由出现的 int 变量 var 换成 replacement，必要时给量词改名以避免变量捕获。"""
     if isinstance(b, BoolLit):
+        return b
+    if isinstance(b, BoolVar):
         return b
     if isinstance(b, Cmp):
         return Cmp(b.op, subst_expr(b.left, var, replacement),
@@ -291,24 +332,26 @@ def subst(b: BExpr, var: str, replacement: Expr) -> BExpr:
     if isinstance(b, Not):
         return Not(subst(b.operand, var, replacement))
     if isinstance(b, Quantifier):
-        bound = {name for name, _ in b.vars}
-        if var in bound:
-            return b  # 被量词绑定，var 在 b 中不是自由变量
-        fv = names_expr(replacement)
-        if fv & bound:
-            avoid = names_bexpr(b) | fv | {var}
-            new_vars = []
-            body = b.body
-            for name, ty in b.vars:
-                if name in fv:
-                    fresh = fresh_name(name, avoid)
-                    body = rename_bound(body, name, fresh)
-                    avoid = avoid | {fresh}
-                    new_vars.append((fresh, ty))
-                else:
-                    new_vars.append((name, ty))
-            return Quantifier(b.kind, new_vars, subst(body, var, replacement))
-        return Quantifier(b.kind, b.vars, subst(b.body, var, replacement))
+        return _subst_quantifier(b, var, names_expr(replacement),
+                                 lambda body: subst(body, var, replacement))
+    raise TypeError(f"未知布尔节点: {b!r}")
+
+
+def subst_bool(b: BExpr, var: str, cond: BExpr) -> BExpr:
+    """把 b 中自由出现的 bool 变量 var 换成 cond，必要时给量词改名以避免变量捕获。"""
+    if isinstance(b, BoolLit):
+        return b
+    if isinstance(b, BoolVar):
+        return cond if b.name == var else b
+    if isinstance(b, Cmp):
+        return b  # 算术比较里不会出现布尔变量
+    if isinstance(b, (And, Or, Imp)):
+        return type(b)(subst_bool(b.left, var, cond), subst_bool(b.right, var, cond))
+    if isinstance(b, Not):
+        return Not(subst_bool(b.operand, var, cond))
+    if isinstance(b, Quantifier):
+        return _subst_quantifier(b, var, free_vars(cond),
+                                 lambda body: subst_bool(body, var, cond))
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
