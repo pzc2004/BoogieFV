@@ -459,6 +459,51 @@ class TestTritonAliasing(unittest.TestCase):
             verify_triton(kernel(COPY_BODY, doc))
 
 
+class TestTritonMultiKernel(unittest.TestCase):
+    def test_concurrent_phase_on_disjoint_buffers(self):
+        report, program = verify_triton(source("multi_kernel.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("module", program.spec)
+        self.assertEqual(set(program.spec["kernels"]), {"scale_kernel", "add_kernel", "relu_kernel"})
+        self.assertTrue(any("并发阶段" in note for note in program.notes))
+
+    def test_concurrent_read_after_write_rejected(self):
+        # relu 读的 x_ptr 就是 add 写的 out_ptr，两个内核并发启动就是竞态
+        with self.assertRaises(TritonError) as ctx:
+            verify_triton(source("multi_kernel_bug.py"))
+        self.assertIn("并发启动", str(ctx.exception))
+        self.assertIn("add_kernel.out_ptr", str(ctx.exception))
+        self.assertIn("relu_kernel.x_ptr", str(ctx.exception))
+
+    def test_same_pipeline_sequential_passes(self):
+        text = source("multi_kernel_bug.py").replace("launch: add_kernel relu_kernel", "launch: add_kernel; relu_kernel")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+
+    def test_schedule_errors(self):
+        bug = source("multi_kernel_bug.py")
+        cases = {
+            "引用未定义的内核": bug.replace("launch: add_kernel relu_kernel", "launch: add_kernel relu_kernel fill"),
+            "有内核没写进 launch": bug.replace("launch: add_kernel relu_kernel", "launch: add_kernel"),
+            "同一个内核出现两次": bug.replace("launch: add_kernel relu_kernel", "launch: add_kernel; add_kernel relu_kernel"),
+            "多个内核却没写 launch": bug.split('"""', 2)[2],
+            "disjoint 指向不存在的指针": bug.replace("launch: add_kernel relu_kernel",
+                                                  "launch: add_kernel; relu_kernel\n"
+                                                  "disjoint: add_kernel.out_ptr relu_kernel.y_ptr"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
+    def test_wrong_kernel_still_caught(self):
+        text = source("multi_kernel.py").replace("    out = x + y\n", "    out = x - y\n")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[add_kernel_lane]", failed[0])
+
+
 class TestTritonAtomic(unittest.TestCase):
     def test_atomic_scatter_add_passes_safety(self):
         report, program = verify_triton(source("atomic_scatter_add.py"))

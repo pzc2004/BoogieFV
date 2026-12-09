@@ -70,6 +70,11 @@ class TritonProgram:
     trace: list = field(default_factory=list)        # 逐 lane 过程的执行轨迹，用来在反例上定位失败的断言
     overflow: str = None                             # 溢出检查用的机器整数宽度（int32 / int64）
     store_line: int = 0                              # 第一条 tl.store 的行号
+    reads: set = field(default_factory=set)          # 读取过的指针参数
+    writes: set = field(default_factory=set)         # 写入过的指针参数（含原子操作）
+    traces: dict = field(default_factory=dict)       # 逐 lane 过程名 -> 执行轨迹
+    store_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 第一条 tl.store 的行号
+    overflows: dict = field(default_factory=dict)    # 逐 lane 过程名 -> 溢出检查宽度
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
@@ -100,12 +105,44 @@ def _is_constexpr(annotation) -> bool:
             and isinstance(annotation.value, ast.Name) and annotation.value.id == "tl")
 
 
+def find_kernels(tree) -> list:
+    return [n for n in tree.body if isinstance(n, ast.FunctionDef)
+            and any(_is_triton_jit(d) for d in n.decorator_list)]
+
+
 def find_kernel(tree) -> ast.FunctionDef:
-    kernels = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-               and any(_is_triton_jit(d) for d in n.decorator_list)]
+    kernels = find_kernels(tree)
     if len(kernels) != 1:
         raise TritonError("需要恰好一个 @triton.jit 内核")
     return kernels[0]
+
+
+def parse_module_spec(doc: str) -> dict:
+    """文件级规约（模块 docstring）：launch: 声明启动顺序，disjoint: 声明不同内核的缓冲区互不重叠。
+
+    launch: a; b c; d   分号分隔阶段，阶段之间顺序执行；同一阶段里的内核并发执行。
+    disjoint: a.out_ptr b.x_ptr   缓冲区写成 <内核名>.<指针参数>。
+    """
+    spec = {"launch": [], "disjoint": []}
+    for raw in (doc or "").splitlines():
+        line = raw.strip()
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        key, rest = key.strip(), rest.strip()
+        if key == "launch":
+            for phase in rest.split(";"):
+                names = phase.replace(",", " ").split()
+                if names:
+                    spec["launch"].append(names)
+        elif key == "disjoint":
+            names = rest.replace(",", " ").split()
+            if len(names) < 2:
+                raise TritonError("disjoint: 至少列出两个缓冲区（写成 <内核名>.<指针参数>）")
+            for i in range(len(names)):
+                for j in range(i + 1, len(names)):
+                    spec["disjoint"].append(sorted((names[i], names[j])))
+    return spec
 
 
 def _uses_two_d(kernel) -> bool:
@@ -1118,13 +1155,75 @@ def _parse_expr(text: str):
 
 
 def translate_triton(source: str, overflow: str = None) -> TritonProgram:
+    """翻译一个 Triton 源文件。单个内核时行为与以前相同；多个内核时要在模块 docstring 里用
+    launch: 声明启动顺序，同一阶段里的内核并发执行，验证器检查它们的读写缓冲区互不重叠。"""
     try:
         tree = ast.parse(source)
     except SyntaxError as e:
         raise TritonError(f"内核源码语法错误：第 {e.lineno} 行 {e.msg}")
-    kernel = find_kernel(tree)
+    kernels = find_kernels(tree)
+    module_spec = parse_module_spec(ast.get_docstring(tree))
+    if not module_spec["launch"]:
+        if len(kernels) != 1:
+            raise TritonError("需要恰好一个 @triton.jit 内核；多个内核时要在文件开头的 docstring 里"
+                              "用 launch: 声明启动顺序")
+        return _translate_kernel(kernels[0], parse_spec(ast.get_docstring(kernels[0])), overflow)
+    programs = {k.name: _translate_kernel(k, parse_spec(ast.get_docstring(k)), overflow)
+                for k in kernels}
+    schedule_notes = _check_schedule(programs, module_spec)
+    first = next(iter(programs.values()))
+    return TritonProgram(
+        first.name,
+        [item for prog in programs.values() for item in prog.procedures],
+        [note for prog in programs.values() for note in prog.notes] + schedule_notes,
+        {"module": module_spec, "kernels": {name: prog.spec for name, prog in programs.items()}},
+        lines={k: v for prog in programs.values() for k, v in prog.lines.items()},
+        traces={k: v for prog in programs.values() for k, v in prog.traces.items()},
+        store_lines={k: v for prog in programs.values() for k, v in prog.store_lines.items()},
+        overflows={k: v for prog in programs.values() for k, v in prog.overflows.items()},
+    )
+
+
+def _check_schedule(programs: dict, module_spec: dict) -> list:
+    """并发阶段里的内核：一方写的缓冲区不能是另一方读或写的缓冲区，除非声明了不重叠。"""
+    seen = set()
+    for phase in module_spec["launch"]:
+        for name in phase:
+            if name not in programs:
+                raise TritonError(f"launch: 引用了没有定义的内核 {name}")
+            if name in seen:
+                raise TritonError(f"launch: 内核 {name} 出现了多次")
+            seen.add(name)
+    missing = set(programs) - seen
+    if missing:
+        raise TritonError(f"launch: 没有声明这些内核的启动顺序：{', '.join(sorted(missing))}")
+    for pair in module_spec["disjoint"]:
+        for item in pair:
+            kernel, _, ptr = item.partition(".")
+            if kernel not in programs or ptr not in programs[kernel].reads | programs[kernel].writes:
+                raise TritonError(f"disjoint: {item} 不是某个内核访问过的指针参数")
+    declared = {frozenset(pair) for pair in module_spec["disjoint"]}
+    concurrent = [phase for phase in module_spec["launch"] if len(phase) > 1]
+    for phase in concurrent:
+        for i, a in enumerate(phase):
+            for b in phase[i + 1:]:
+                conflicts = []
+                for x, y in ((a, b), (b, a)):
+                    for p in sorted(programs[x].writes):
+                        for q in sorted(programs[y].reads | programs[y].writes):
+                            if frozenset((f"{x}.{p}", f"{y}.{q}")) not in declared:
+                                conflicts.append(f"{x}.{p}（{x} 写）与 {y}.{q}（{y} 读或写）")
+                if conflicts:
+                    raise TritonError(f"并发启动的 {a} 与 {b} 会互相干扰：{'；'.join(conflicts)}。"
+                                      f"这些缓冲区没有用 disjoint: 声明不重叠")
+    if concurrent:
+        return [f"并发阶段 {'、'.join(' '.join(phase) for phase in concurrent)} 里的内核读写不同的缓冲区"
+                f"（按 disjoint: 声明的区间不重叠）。"]
+    return ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
+
+
+def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram:
     two_d = _uses_two_d(kernel)
-    spec = parse_spec(ast.get_docstring(kernel))
     params = [a.arg for a in kernel.args.args]
     constexprs = [a.arg for a in kernel.args.args if _is_constexpr(a.annotation)]
     consts = dict(spec["const"])
@@ -1417,8 +1516,14 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     for ptr in pointers:
         if ptr not in sizes:
             notes.append(f"指针 {ptr} 没有声明 size:，其访存越界检查被跳过。")
+    lane = f"{kernel.name}_lane"
+    store_line = stores[0].line if stores else 0
     return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=body.trace,
-                         store_line=stores[0].line if stores else 0, overflow=overflow)
+                         store_line=store_line, overflow=overflow,
+                         reads={a.ptr for a in body.accesses if a.kind in ("load", "atomic")},
+                         writes={a.ptr for a in body.accesses if a.kind in ("store", "atomic")},
+                         traces={lane: body.trace}, store_lines={lane: store_line},
+                         overflows={lane: overflow})
 
 
 def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
@@ -1441,13 +1546,14 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
             kind, desc = r.vc.kind, f"[{name}] {r.vc.description}"
             line = mapping.get(r.vc.line, 0)
             if name.endswith("_lane") and r.status == "invalid":
-                line = program.store_line
-                failed = _failed_assert(program.trace, r.counterexample)
+                line = program.store_lines.get(name, 0)
+                failed = _failed_assert(program.traces.get(name, []), r.counterexample)
                 if failed:
                     label, src = failed
                     if label == "溢出":
                         kind = "overflow"
-                        desc = f"[{name}] {program.overflow} 溢出：算术结果可能超出机器整数范围"
+                        desc = (f"[{name}] {program.overflows.get(name)} 溢出："
+                                f"算术结果可能超出机器整数范围")
                     else:
                         kind = "assert"
                         desc = f"[{name}] 访存越界：{label} 的下标不在 size 声明的范围内"

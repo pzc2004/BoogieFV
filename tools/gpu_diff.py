@@ -208,6 +208,24 @@ def run_scatter_add(kernel, n, rng):
     return count_bad(out, expected)
 
 
+def run_multi_kernel(kernels, n, rng):
+    """multi_kernel.py：第一阶段 scale，第二阶段 add 与 relu（读写不同的缓冲区）。"""
+    x, y = random_values(n, rng), random_values(n, rng)
+    alpha = rng.randint(-7, 7)
+    dx, dy = to_device(x), to_device(y)
+    dtmp, dout1, dout2 = to_device(padded(n, rng)), to_device(padded(n, rng)), to_device(padded(n, rng))
+    launch(kernels["scale_kernel"], (dx, dtmp, alpha), n)
+    launch(kernels["add_kernel"], (dtmp, dy, dout1), n)
+    launch(kernels["relu_kernel"], (dx, dout2), n)
+    out1, out2 = from_device(dout1), from_device(dout2)
+    bad = sum(1 for i in range(n) if out1[i] != x[i] * alpha + y[i])
+    bad += sum(1 for i in range(n) if out2[i] != max(x[i], 0))
+    bad += sum(1 for i in range(n, n + PAD) for out in (out1, out2) if out[i] != SENTINEL)
+    for dev in (dx, dy, dtmp, dout1, dout2):
+        dev.free()
+    return bad
+
+
 def run_maxpool1d(kernel, n, rng):
     """窗口为 4 的一维最大池化：out[i] = max(x[i .. i+3])。"""
     x = random_values(n + 3, rng)
@@ -288,6 +306,20 @@ CASES = [
 ]
 
 
+MULTI_CASES = [("multi_kernel", run_multi_kernel, "一致")]
+
+
+def load_kernels(module_name):
+    """模块里所有 @triton.jit 内核，按名字索引。"""
+    import ast
+    path = EXAMPLES / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(f"triton_example_{module_name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {n.name: getattr(module, n.name) for n in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(n, ast.FunctionDef)}
+
+
 def main():
     target = triton.runtime.driver.active.get_current_target()
     # Triton 3.0 返回 (backend, arch, warp_size) 元组，新版本返回带属性的对象
@@ -324,6 +356,14 @@ def main():
             total += 1
             failed += 0 if ok else 1
             print(f"{module_name:<18}{label:>6}{shown:>22}  {expect} {'OK' if ok else '不符期望'}")
+    for module_name, runner, expect in MULTI_CASES:
+        kernels = load_kernels(module_name)
+        for label, n in VECTOR:
+            value = runner(kernels, n, rng)
+            ok = value == 0
+            total += 1
+            failed += 0 if ok else 1
+            print(f"{module_name:<18}{label:>6}{f'{value} 处不符':>22}  {expect} {'OK' if ok else '不符期望'}")
     print(f"\n共 {total} 组，{failed} 组不符期望")
     return 0 if failed == 0 else 1
 
