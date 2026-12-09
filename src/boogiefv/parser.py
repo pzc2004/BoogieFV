@@ -5,16 +5,19 @@ boogie_parser.BoogieParser 继承本类后补全。
 """
 import re
 
-from .ast_nodes import (And, BExpr, BinOp, BoolLit, BoolVar, Cmp, Expr, Imp, Not, Num,
-                      Old, Or, Var)
+from .ast_nodes import (And, BExpr, BinOp, BitsEq, BoolLit, BoolVar, Cmp, Expr, FloatLit,
+                      FloatPred, Imp, Not, Num, Old, Or, Var)
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
-            "div", "mod", "bv8", "bv16", "bv32", "bv64", "call"}   # old 是上下文关键字：后面紧跟 ( 才是 old(...)
+            "div", "mod", "bv8", "bv16", "bv32", "bv64", "f32", "call"}
+# old 是上下文关键字：后面紧跟 ( 才是 old(...)；isnan / isinf / isfinite / samebits 同理
+FLOAT_PREDS = {"isnan", "isinf", "isfinite"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释
+  | (?P<flt>(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)
   | (?P<num>\d+)
   | (?P<id>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<op>:=|::|==>|&&|\|\||==|!=|<=|>=|[-+*/=<>!();,:\[\]{}])
@@ -23,6 +26,13 @@ TOKEN_RE = re.compile(r"""
 
 class ParseError(Exception):
     pass
+
+
+def neg_float(lit: FloatLit) -> FloatLit:
+    """浮点字面量取负：有位模式时翻转符号位，否则在十进制文本前加负号。"""
+    text = lit.text[1:] if lit.text.startswith("-") else "-" + lit.text
+    bits = None if lit.bits is None else lit.bits ^ 0x80000000
+    return FloatLit(text, bits)
 
 
 def tokenize(text: str):
@@ -93,7 +103,7 @@ class Parser:
     #   not     := '!' not | atom
     #   atom    := operand [比较运算符 operand] | 布尔操作数
     #   operand := term (('+' | '-') term)*
-    #   term    := unary (('*' | 'div' | 'mod') unary)*
+    #   term    := unary (('*' | '/' | 'div' | 'mod') unary)*
     #   unary   := '-' unary | primary
     #   primary := 数字 | 变量 | '(' 任意表达式 ')'
     #
@@ -185,7 +195,7 @@ class Parser:
 
     def parse_term(self):
         node = self.parse_unary()
-        while self.peek()[1] in ("*", "div", "mod"):
+        while self.peek()[1] in ("*", "/", "div", "mod"):
             node = self._arith(self.next()[1], node, self.parse_unary())
         return node
 
@@ -201,6 +211,10 @@ class Parser:
                 raise ParseError("布尔表达式不能取负")
             if isinstance(operand, Num):
                 return Num(-operand.value)
+            if isinstance(operand, FloatLit):
+                return neg_float(operand)
+            if isinstance(operand, Var) and self.declared.get(operand.name) == "f32":
+                return BinOp("-", FloatLit("0.0"), operand)
             return BinOp("-", Num(0), operand)
         return self.parse_primary()
 
@@ -208,6 +222,20 @@ class Parser:
         kind, val = self.next()
         if kind == "num":
             return Num(int(val))
+        if kind == "flt":
+            return FloatLit(val)
+        if kind == "id" and val in FLOAT_PREDS and self.peek()[1] == "(":
+            self.next()
+            inner = self.parse_aexpr()
+            self.expect(")")
+            return FloatPred(val, inner)
+        if kind == "id" and val == "samebits" and self.peek()[1] == "(":
+            self.next()
+            left = self.parse_aexpr()
+            self.expect(",")
+            right = self.parse_aexpr()
+            self.expect(")")
+            return BitsEq(left, right)
         if val == "old" and self.peek()[1] == "(":
             self.next()
             inner = self.parse_any()

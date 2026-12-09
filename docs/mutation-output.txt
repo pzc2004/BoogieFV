@@ -10,18 +10,23 @@ gather                14    14     0     0     0
 maxpool1d             17    14     2     0     1
 loop_store            16    13     2     0     1
 tile_max              33    20    11     0     2
-合计                   242   190    47     0     5
+clamp                 17    15     2     0     0
+add_f32               21    19     2     0     0
+relu_f32              16    13     2     0     1
+合计                   296   237    53     0     6
 
-漏过的变异体（5 个）：
+漏过的变异体（6 个）：
   relu            第 20 行  x > 0 的比较运算符改成 >=  [漏过]
   maxpool1d       第 28 行  tl.load(x_ptr + offsets + i, mask=mask, other=-2147483648) 去掉 other=  [漏过]
   loop_store      第 30 行  tl.load(x_ptr + offsets + i, mask=mask, other=0) 去掉 other=  [漏过]
   tile_max        第 26 行  rows < M 的比较运算符改成 <=  [漏过]
   tile_max        第 29 行  tl.store(out_ptr + rows * STRIDE, m, mask=mask) 去掉 mask=  [漏过]
+  relu_f32        第 22 行  x > 0.0 的比较运算符改成 >=  [漏过]
   relu            GPU: 0 处不符（等价）
   maxpool1d       GPU: 0 处不符（等价）
   loop_store      GPU: 0 处不符（等价）
   tile_max        GPU: 0 处不符（等价）
   tile_max        GPU: 0 处不符（等价）
+  relu_f32        GPU: 0 处不符（等价）
 
 GPU 上确有差异的漏检：0 个

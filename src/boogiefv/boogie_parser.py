@@ -54,8 +54,8 @@ class BoogieParser(Parser):
             value = self.parse_type()
             return f"[{key}]{value}"
         kind, value = self.next()
-        if value not in ("int", "bool", "bv8", "bv16", "bv32", "bv64"):
-            raise ParseError(f"目前只支持 int/bool/bv8/bv16/bv32/bv64 及其 map 类型，遇到 {value!r}")
+        if value not in ("int", "bool", "bv8", "bv16", "bv32", "bv64", "f32"):
+            raise ParseError(f"目前只支持 int/bool/bv8/bv16/bv32/bv64/f32 及其 map 类型，遇到 {value!r}")
         return value
 
     def parse_primary(self):

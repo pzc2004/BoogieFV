@@ -9,7 +9,7 @@
 注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
 pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
 
-期望：10 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+期望：验证通过的内核与参考实现一致；clamp / add_f32 / relu_f32 用 numpy 的 float32 算参考值；vector_add_bug 的输出与参考不一致；
 oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）；add2d_bug 漏写最后几列，
 漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上；scatter_add 在两个 lane 命中
 同一个下标时丢更新（同一 warp 内先读后写，结果与顺序参考不符）；atomic_scatter_add
@@ -21,6 +21,7 @@ import pathlib
 import random
 import sys
 
+import numpy as np
 import triton
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -33,6 +34,7 @@ SHAPES = [(0, 0), (1, 1), (15, 17), (16, 16), (17, 17), (18, 18), (20, 5), (5, 2
 PAD = 256            # 给越界内核预留的额外空间，避免真的写到未分配显存
 VOCAB = 64           # gather / scatter_add 的表大小
 SENTINEL = -999999
+F_SENTINEL = -999999.0   # f32 哨兵值（999999 在单精度里可以精确表示）
 
 cudart = ctypes.CDLL("libcudart.so")
 cudart.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
@@ -72,10 +74,9 @@ class _DType:
 class DevArray:
     """只暴露 Triton 需要的两个属性：dtype（决定指针类型）和 data_ptr()。"""
 
-    dtype = _DType("torch.int32")
-
-    def __init__(self, n):
+    def __init__(self, n, float32=False):
         self.n = n
+        self.dtype = _DType("torch.float32" if float32 else "torch.int32")
         self.ptr = ctypes.c_void_p()
         check(cudart.cudaMalloc(ctypes.byref(self.ptr), ctypes.c_size_t(max(n, 1) * 4)),
               "cudaMalloc")
@@ -87,15 +88,17 @@ class DevArray:
         cudart.cudaFree(self.ptr)
 
 
-def to_device(values):
-    dev = DevArray(len(values))
-    host = (ctypes.c_int * len(values))(*values)
+def to_device(values, float32=False):
+    dev = DevArray(len(values), float32)
+    ctype = ctypes.c_float if float32 else ctypes.c_int
+    host = (ctype * len(values))(*values)
     check(cudart.cudaMemcpy(dev.ptr, host, ctypes.c_size_t(len(values) * 4), H2D), "H2D")
     return dev
 
 
-def from_device(dev):
-    host = (ctypes.c_int * dev.n)()
+def from_device(dev, float32=False):
+    ctype = ctypes.c_float if float32 else ctypes.c_int
+    host = (ctype * dev.n)()
     check(cudart.cudaMemcpy(host, dev.ptr, ctypes.c_size_t(dev.n * 4), D2H), "D2H")
     return list(host)
 
@@ -221,6 +224,52 @@ def run_window_sum(kernel, n, rng):
     return bad
 
 
+def float_values(n, rng, low=-1.0, high=1.0):
+    return [np.float32(rng.uniform(low, high)) for _ in range(n)]
+
+
+def float_padded(n, rng):
+    """长度 n + PAD 的 f32 数组，后 PAD 个是哨兵值。"""
+    return float_values(n, rng) + [np.float32(F_SENTINEL)] * PAD
+
+
+def run_clamp(kernel, n, rng):
+    """clamp.py：f32 的 tl.maximum / tl.minimum（maxNum / minNum），把 x 限制在 [lo, hi]。"""
+    lo, hi = -0.5, 0.5   # 传 Python float：Triton 把 numpy 标量当成了别的类型
+    x = float_values(n, rng, -2.0, 2.0)
+    dx, dout = to_device(x, True), to_device(float_padded(n, rng), True)
+    launch(kernel, (dx, dout), n, lo, hi)
+    out = from_device(dout, True)
+    bad = sum(1 for i in range(n) if out[i] != min(max(x[i], lo), hi))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != F_SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
+def run_add_f32(kernel, n, rng):
+    """add_f32.py：f32 加法，参考值用 numpy 的 float32 运算（单次舍入）。"""
+    x, y = float_values(n, rng), float_values(n, rng)
+    dx, dy, dout = to_device(x, True), to_device(y, True), to_device(float_padded(n, rng), True)
+    launch(kernel, (dx, dy, dout), n)
+    out = from_device(dout, True)
+    bad = sum(1 for i in range(n) if out[i] != np.float32(x[i] + y[i]))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != F_SENTINEL)
+    dx.free(); dy.free(); dout.free()
+    return bad
+
+
+def run_relu_f32(kernel, n, rng):
+    """relu_f32.py：x > 0 时输出 x，否则输出 0.0。"""
+    x = float_values(n, rng, -2.0, 2.0)
+    dx, dout = to_device(x, True), to_device(float_padded(n, rng), True)
+    launch(kernel, (dx, dout), n)
+    out = from_device(dout, True)
+    bad = sum(1 for i in range(n) if out[i] != (x[i] if x[i] > 0 else np.float32(0.0)))
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != F_SENTINEL)
+    dx.free(); dout.free()
+    return bad
+
+
 def run_tile_max(kernel, M, rng):
     """tile_max.py：每个程序处理 16 行 x 16 列，out[r * 32] = 这一行 16 列里的最大值。"""
     x = matrix(rng)
@@ -332,6 +381,9 @@ CASES = [
     ("atomic_scatter_add", "atomic_scatter_add_kernel", run_scatter_add, "一致", VECTOR),
     ("loop_store", "window_sum_kernel", run_window_sum, "一致", VECTOR),
     ("tile_max", "tile_max_kernel", run_tile_max, "一致", [("16", 16), ("32", 32)]),
+    ("clamp", "clamp_kernel", run_clamp, "一致", VECTOR),
+    ("add_f32", "add_f32_kernel", run_add_f32, "一致", VECTOR),
+    ("relu_f32", "relu_f32_kernel", run_relu_f32, "一致", VECTOR),
 ]
 
 

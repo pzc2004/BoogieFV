@@ -19,7 +19,9 @@ ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在
 from dataclasses import dataclass
 
 from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
-                        Call, Cmp, Havoc, If, Imp, Not, Num, Old, Or, Program, Quantifier,
+                        BitsEq, Call, Cmp, FloatLit, FloatPred, Havoc, If, Imp, Not, Num, Old, Or,
+                        Program,
+                        Quantifier,
                         Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
                         subst, subst_bool)
 
@@ -118,6 +120,10 @@ def _rename(b: BExpr, mapping: dict) -> BExpr:
         return BoolVar(mapping.get(b.name, b.name))
     if isinstance(b, Cmp):
         return Cmp(b.op, _rename_expr(b.left, mapping), _rename_expr(b.right, mapping))
+    if isinstance(b, FloatPred):
+        return FloatPred(b.kind, _rename_expr(b.expr, mapping))
+    if isinstance(b, BitsEq):
+        return BitsEq(_rename_expr(b.left, mapping), _rename_expr(b.right, mapping))
     if isinstance(b, (And, Or, Imp)):
         return type(b)(_rename(b.left, mapping), _rename(b.right, mapping))
     if isinstance(b, Not):
@@ -130,7 +136,7 @@ def _rename(b: BExpr, mapping: dict) -> BExpr:
 
 
 def _rename_expr(e, mapping: dict):
-    if isinstance(e, Num):
+    if isinstance(e, (Num, FloatLit)):
         return e
     if isinstance(e, Var):
         return Var(mapping.get(e.name, e.name))
@@ -157,6 +163,11 @@ def _old_names(b: BExpr) -> set:
 
     def walk(node):
         if isinstance(node, Cmp):
+            collect(node.left)
+            collect(node.right)
+        elif isinstance(node, FloatPred):
+            collect(node.expr)
+        elif isinstance(node, BitsEq):
             collect(node.left)
             collect(node.right)
         elif isinstance(node, (And, Or, Imp)):
@@ -195,6 +206,10 @@ def _replace_old(b: BExpr, snaps: dict) -> BExpr:
         return b
     if isinstance(b, Cmp):
         return Cmp(b.op, _replace_old_expr(b.left, snaps), _replace_old_expr(b.right, snaps))
+    if isinstance(b, FloatPred):
+        return FloatPred(b.kind, _replace_old_expr(b.expr, snaps))
+    if isinstance(b, BitsEq):
+        return BitsEq(_replace_old_expr(b.left, snaps), _replace_old_expr(b.right, snaps))
     if isinstance(b, (And, Or, Imp)):
         return type(b)(_replace_old(b.left, snaps), _replace_old(b.right, snaps))
     if isinstance(b, Not):
@@ -218,7 +233,7 @@ def _replace_old_expr(e, snaps: dict):
 
 
 def _snap(e, snaps: dict):
-    if isinstance(e, Num):
+    if isinstance(e, (Num, FloatLit)):
         return e
     if isinstance(e, Var):
         return Var(snaps.get(e.name, e.name))
@@ -229,6 +244,73 @@ def _snap(e, snaps: dict):
     if isinstance(e, Store):
         return Store(_snap(e.map, snaps), _snap(e.index, snaps), _snap(e.value, snaps))
     raise TypeError(f"old(...) 里不支持的表达式: {e!r}")
+
+
+def _distribute(b: BExpr) -> BExpr:
+    """把 Imp(c, A ∧ B) 拆成 Imp(c, A) ∧ Imp(c, B)：逻辑上等价，让每条 VC 只管一件事。"""
+    if isinstance(b, And):
+        return And(_distribute(b.left), _distribute(b.right))
+    if isinstance(b, Imp):
+        right = _distribute(b.right)
+        if isinstance(right, And):
+            return And(_distribute(Imp(b.left, right.left)),
+                       _distribute(Imp(b.left, right.right)))
+        return Imp(b.left, right)
+    return b
+
+
+def _conjuncts(b: BExpr) -> list:
+    if isinstance(b, And):
+        return _conjuncts(b.left) + _conjuncts(b.right)
+    return [b]
+
+
+_NUM_CMP = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b,
+            ">=": lambda a, b: a >= b, "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
+
+
+def _fold(b: BExpr) -> BExpr:
+    """常量折叠：wp 里留下的大量 (= 1 1)、true ==> X、true && X 化简掉。"""
+    if isinstance(b, BoolLit):
+        return b
+    if isinstance(b, Not):
+        inner = _fold(b.operand)
+        return BoolLit(not inner.value) if isinstance(inner, BoolLit) else Not(inner)
+    if isinstance(b, And):
+        left, right = _fold(b.left), _fold(b.right)
+        if isinstance(left, BoolLit):
+            return right if left.value else BoolLit(False)
+        if isinstance(right, BoolLit):
+            return left if right.value else BoolLit(False)
+        return And(left, right)
+    if isinstance(b, Or):
+        left, right = _fold(b.left), _fold(b.right)
+        if isinstance(left, BoolLit):
+            return BoolLit(True) if left.value else right
+        if isinstance(right, BoolLit):
+            return BoolLit(True) if right.value else left
+        return Or(left, right)
+    if isinstance(b, Imp):
+        left, right = _fold(b.left), _fold(b.right)
+        if isinstance(left, BoolLit):
+            return right if left.value else BoolLit(True)
+        if isinstance(right, BoolLit):
+            return BoolLit(True) if right.value else Not(left)
+        return Imp(left, right)
+    if isinstance(b, Cmp) and isinstance(b.left, Num) and isinstance(b.right, Num):
+        return BoolLit(_NUM_CMP[b.op](b.left.value, b.right.value))   # 只折叠整数字面量
+    return b
+
+
+def split_vc(vc: VC) -> list:
+    """把一条 VC 按顶层合取项拆成多条（每条断言、每条后条件各一条）。"""
+    parts = [p for p in (_fold(part) for part in _conjuncts(_distribute(_fold(vc.formula))))
+             if not (isinstance(p, BoolLit) and p.value)]
+    if len(parts) == 1:
+        return [VC(vc.kind, vc.description, parts[0], vc.line, vc.decls, vc.precondition)]
+    return [VC(vc.kind, f"{vc.description}（分项 {i}/{len(parts)}）", part, vc.line,
+               vc.decls, vc.precondition)
+            for i, part in enumerate(parts, 1)]
 
 
 def generate_vcs(program: Program) -> list:
@@ -257,6 +339,9 @@ def generate_vcs(program: Program) -> list:
         entry_line = next((s.line for s in body if s.line), 0)
         proc_vcs.insert(0, VC("entry", "前条件推出程序的 wp（含最内层不变式入口）",
                               Imp(proc.requires, main_wp), entry_line))
+        # 浮点理论下 Z3 对大公式会超时：含 f32 的过程按合取项拆开，每条断言、每条后条件一条 VC
+        if any("f32" in ty for ty in decls.values()):
+            proc_vcs = [part for vc in proc_vcs for part in split_vc(vc)]
         for vc in proc_vcs:
             vc.decls = decls
             vc.precondition = proc.requires

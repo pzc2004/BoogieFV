@@ -1,18 +1,25 @@
 """Boogie++ 的声明、作用域与类型检查。
 
-类型：int、bool、bv32（标量），以及键为 int / bv32、值为 int / bv32 的 map 及其嵌套。
+类型：int、bool、bv8 / bv16 / bv32 / bv64、f32（标量），以及键为 int / 位向量、值为
+int / 位向量 / f32 的 map 及其嵌套。
 bool 变量可以出现在布尔表达式里、可以赋值；不能参与算术，也不能和整数比较。
 bv8 / bv16 / bv32 / bv64 是补码整数：算术回绕，比较按有符号数；不支持 div / mod。整数字面量
 出现在位向量上下文里按该宽度解释，必须落在它的范围内。
+f32 是 IEEE 754 单精度浮点：+ - * / 按就近舍入（roundTiesToEven）计算，可以溢出成无穷或
+产生 NaN；比较遇到 NaN 一律为假，== / != 按 IEEE 语义（NaN 不等于自身）。int 与 f32 不能直接
+混用，字面量也要写成浮点形式（2.0 而不是 2）；没有 int 与 f32 之间的转换。int 没有 /：
+整数除法用 div。isnan(e) / isinf(e) / isfinite(e) 判 NaN 与无穷；samebits(a, b) 判逐位相同
+（NaN 与自身逐位相同，所以"没被改过"要用它，而不是 ==）。
 
 一个源文件由全局变量和若干过程组成，最后一个过程是入口。过程之间靠契约调用：
 被调用过程只能修改 modifies 子句列出的全局变量，调用方必须同样允许这些变量；
 入口过程没有 modifies 子句时视为可以修改任何全局变量。不支持递归。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit,
-                        BoolVar, Call, Cmp, Havoc, If, Imp, Not, Num, Old, Or, Program,
-                        Quantifier, Select, Skip, Store, Var, VarDecl, While, split_map_type)
+from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
+                        BoolVar, Call, Cmp, FloatLit, FloatPred, Havoc, If, Imp, Not, Num, Old,
+                        Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
+                        split_map_type)
 from .parser import ParseError
 
 BV_WIDTHS = {"bv8": 8, "bv16": 16, "bv32": 32, "bv64": 64}
@@ -66,14 +73,14 @@ def check_boogie_program(program: Program) -> dict:
 def _check_type(name: str, ty: str):
     parts = split_map_type(ty)
     if parts is None:
-        if ty not in ("int", "bool") and not _is_bv(ty):
+        if ty not in ("int", "bool", "f32") and not _is_bv(ty):
             raise ParseError(f"变量 {name} 的类型不支持: {ty}")
         return
     key, value = parts
     if key != "int" and not _is_bv(key):
         raise ParseError(f"map {name} 的键类型只支持 int 或位向量，遇到 {key}")
-    if split_map_type(value) is None and value != "int" and not _is_bv(value):
-        raise ParseError(f"map {name} 的值类型只支持 int、位向量或嵌套 map，遇到 {value}")
+    if split_map_type(value) is None and value not in ("int", "f32") and not _is_bv(value):
+        raise ParseError(f"map {name} 的值类型只支持 int、位向量、f32 或嵌套 map，遇到 {value}")
     if split_map_type(value) is not None:
         _check_type(name, value)
 
@@ -92,6 +99,8 @@ def _unify(left: str, right: str, left_node, right_node, what: str) -> str:
     """算术或比较两侧的类型：位向量与整数字面量可以混用，其余必须一致。"""
     if left == right:
         return left
+    if {left, right} == {"int", "f32"}:
+        raise ParseError("int 与 f32 不能直接混用：整数字面量也要写成浮点形式（2.0 而不是 2）")
     if _is_bv(left) and _fits(right_node, left):
         return left
     if _is_bv(right) and _fits(left_node, right):
@@ -178,6 +187,8 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
         raise ParseError("布尔表达式不能出现在算术表达式里")
     if isinstance(expr, Num):
         return "int"
+    if isinstance(expr, FloatLit):
+        return "f32"
     if isinstance(expr, Old):
         if not allow_old:
             raise ParseError("old(...) 只能出现在 ensures 里")
@@ -193,8 +204,14 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
         left = _type_of(expr.left, declared, allow_old)
         right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "算术运算的操作数")
+        if ty == "f32":
+            if expr.op in ("div", "mod"):
+                raise ParseError("f32 不支持 div / mod，请用 /")
+            return ty
+        if expr.op == "/":
+            raise ParseError("int 与位向量不支持 /：整数除法请用 div")
         if ty != "int" and not _is_bv(ty):
-            raise ParseError("算术运算的操作数必须是 int 或位向量")
+            raise ParseError("算术运算的操作数必须是 int、位向量或 f32")
         if expr.op in ("div", "mod"):
             divisor = expr.right
             if not (isinstance(divisor, Num) and divisor.value > 0):
@@ -236,11 +253,20 @@ def _check_bexpr(expr, declared: dict, allow_old: bool = False):
         left = _type_of(expr.left, declared, allow_old)
         right = _type_of(expr.right, declared, allow_old)
         ty = _unify(left, right, expr.left, expr.right, "比较运算的操作数")
-        if ty == "int" or _is_bv(ty):
+        if ty in ("int", "f32") or _is_bv(ty):
             return
         if split_map_type(ty) is not None and expr.op in ("==", "!="):
             return  # map 相等：逐点相等，交给 SMT 的数组外延性
-        raise ParseError("比较运算的操作数必须是 int、位向量，或同类型的 map（仅支持 == 和 !=）")
+        raise ParseError("比较运算的操作数必须是 int、位向量、f32，或同类型的 map（仅支持 == 和 !=）")
+    if isinstance(expr, FloatPred):
+        if _type_of(expr.expr, declared, allow_old) != "f32":
+            raise ParseError(f"{expr.kind} 的参数必须是 f32")
+        return
+    if isinstance(expr, BitsEq):
+        for side in (expr.left, expr.right):
+            if _type_of(side, declared, allow_old) != "f32":
+                raise ParseError("samebits 的两个参数都必须是 f32")
+        return
     if isinstance(expr, (And, Or, Imp)):
         _check_bexpr(expr.left, declared, allow_old)
         _check_bexpr(expr.right, declared, allow_old)

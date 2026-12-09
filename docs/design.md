@@ -29,10 +29,10 @@ Boogie++ 分为核心层与领域扩展层。
 
 已实现：
 
-- 类型：`int`、`bool`、`bv8` / `bv16` / `bv32` / `bv64`（标量），以及键为 `int` 或位向量、值为 `int` 或位向量的 map 及其嵌套；
+- 类型：`int`、`bool`、`bv8` / `bv16` / `bv32` / `bv64`、`f32`（标量），以及键为 `int` 或位向量、值为 `int`、位向量或 `f32` 的 map 及其嵌套；
 - 算术：`+ - *`、`div` / `mod`（除数必须是正整数常量，不支持 `bv32`）、一元负号、整数常量、map 读取 `a[i]`、map 更新 `a[i := v]`；`bv32` 的算术按 32 位补码回绕；
-- 比较：`< <= > >= == !=`（`bv32` 按有符号数比较）；
-- 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；
+- 比较：`< <= > >= == !=`（`bv32` 按有符号数比较；`f32` 的比较遇 NaN 为假，`==` 按 IEEE 语义）；
+- 布尔：`&& || !`、`true`、`false`、`==>`、`forall x: int :: P`、`exists x: int :: P`；bool 变量可以赋值、出现在布尔表达式里，布尔值之间的 `==` / `!=` 展开成等价；f32 的谓词 `isnan(e)` / `isinf(e)` / `isfinite(e)` / `samebits(a, b)`；
 - 语句：赋值（int 与 bool）、map 元素赋值 `a[i] := e`、`if`、`while`、`assert`、`assume`、`havoc`、`skip`、`var`；
 - 过程：多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、`invariant`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；
 - 声明、作用域与类型检查；量词绑定变量不得与已声明变量重名。
@@ -54,7 +54,8 @@ Boogie++ 分为核心层与领域扩展层。
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词；
-- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 元素类型：指针默认是 int，`dtype: <指针> = f32` 声明为 IEEE 754 单精度（`dtype: <标量> = f32` 声明浮点标量）；f32 支持 `+ - * /`、比较、`tl.where`、`tl.maximum` / `tl.minimum`（maxNum / minNum）、`tl.full`、`tl.atomic_add`；整数字面量可以提升，int 变量不能；浮点 tile 的 `tl.max` / `tl.min` 不支持；`overflow: f32` 为每个浮点运算的结果插入有限性断言；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint` / `dtype`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些；
@@ -67,6 +68,7 @@ Boogie++ 分为核心层与领域扩展层。
 ## 3. 语义约定
 
 - 整数默认为数学整数，不模拟机器溢出；`bv32` 类型按 32 位补码回绕；Triton 前端的 `overflow: int32` 为每个算术结果插入范围断言；
+- f32 按 IEEE 754 单精度建模：`+ - * /` 就近舍入（roundTiesToEven），可以溢出成无穷或产生 NaN；`samebits(a, b)` 表示逐位相同；int 与 f32 不能混用；
 - 验证部分正确性：若执行终止，则后条件成立；
 - map 更新按函数式语义理解：`a[i := v]` 产生一个新 map；
 - `assert P` 要求证明 P；
@@ -75,7 +77,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 替换避免变量捕获：代入量词内部时，若被代入表达式的自由变量会被量词绑定，先给绑定变量改名；
 - 真实硬件与 Boogie++ 模型之间的语义提取属于独立信任边界。
 
-位向量模式已有 `bv8` / `bv16` / `bv32` / `bv64`；后续可加无符号位向量。
+位向量模式已有 `bv8` / `bv16` / `bv32` / `bv64`；后续可加无符号位向量。浮点已有 `f32`；后续可加 `f64` 与误差界。
 
 ## 4. Triton 逐 lane 降级
 
@@ -185,6 +187,8 @@ while 必须提供不变式 I：
 
 过程验证为部分正确性。若加入终止性，则每个循环和递归过程还需 variant，并证明其每轮严格下降且有下界。
 
+含 f32 的过程按顶层合取项把 VC 拆开（`Imp(c, A ∧ B)` 拆成 `Imp(c, A) ∧ Imp(c, B)`，再取顶层合取项），并先做常量折叠：浮点理论下 Z3 对大公式会超时。
+
 ## 6. 求解与结果
 
 每条 VC 翻译成 SMT-LIB，检查其否定：
@@ -194,6 +198,8 @@ while 必须提供不变式 I：
 - `unknown` 或超时：不能确认，按拒收处理。
 
 VC 中的变量是全程量化的，因此反例可能落在不可达状态。找到反例后，求解器可附加程序前条件再解一次，使反例尽量对应合法输入；该优化不改变原 VC 的判定。
+
+含浮点的 VC 超时后换策略和随机种子再试（默认求解器在浮点公式上时快时慢）。ensures 里读“没被写、且与所有被写指针声明了不重叠”的 f32 指针时，读只读视图 `memf_r`（等于写之前的 `memf`），避免 Z3 在“读-写-读”上反复实例化数组公理。
 
 反例需要映射回：
 
@@ -262,7 +268,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 168 个单元测试覆盖：
+现有 190 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -283,6 +289,7 @@ agent 不得修改：
 - 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
 - 循环：maxpool1d 验证通过（入口、保持、退出三条 VC）；循环体内写入（loop_store）验证通过，地址依赖循环变量、循环内读过的指针又被写、循环内外各写一次都被拒绝；循环次数写错在退出 VC 上失败；缺不变式、循环体内写入、循环变量被赋值、步长非正整数常量、边界依赖循环里会变的量、多个循环没写明循环变量都被拒绝；`all` / `any` 生成式的误用被拒绝。
 - 内建归约：`tl.max` / `tl.min` 展开成带量词不变式的循环，tile_max 验证通过；换成 `tl.min` 在退出 VC 上失败；输入带掩码、不是直接来自 `tl.load`、axis 越界或非常量、tile 值加下标都被拒绝；归约后写回一行的冗余写入按良性处理，同一地址写入不同的值被判为冲突；每个程序写一个标量（`tiles:` 提示里没有 lane）验证通过。
+- f32：核心层的字面量、算术、比较、NaN / 无穷谓词、`samebits`、map、循环、过程调用与 `old`；字面量按单精度舍入（2^24 + 1 舍入回 2^24）、舍入破坏结合律、溢出成无穷、NaN 使 `==` 不成立；int 与 f32 混用、`/` 用在 int 上、`div` 用在 f32 上被拒绝。Triton 前端：clamp / add_f32 / relu_f32 验证通过；去掉输入范围后报“浮点运算结果不是有限值”并定位到 `tl.store`；maxNum 忽略单个 NaN、两个 NaN 时结果仍是 NaN；整数字面量提升；浮点值写入 int 指针、浮点地址偏移、int 标量与浮点混用、浮点 tile 归约、`dtype` 写错被拒绝。
 - 多内核：`launch:` 的阶段与并发、`disjoint:` 的文件级声明；并发内核读写同一缓冲区被拒收并列出全部冲突；内核自己的错误照常被检出。
 - 指针重叠：所有指针共用一张内存图；未声明 `disjoint:` 的指针对按可能重叠处理并生成跨指针旁条件（错位重叠的拷贝被拒收）；声明 `disjoint:`、或用 `assumes` 说明两个指针同基址后通过。
 - 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`；反例里的 map 变量是结构化的 `{else, 下标: 值}`。
@@ -291,7 +298,7 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 107 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 125 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
@@ -299,10 +306,11 @@ agent 不得修改：
 - `add2d`、`transpose`：全部一致；
 - `add2d_bug`：漏写的元素个数与"列方向的程序数 + 块长 - 1"逐项吻合（N ≤ 17 时错误不显现）；
 - `gather`、`vector_add_ovf`、`maxpool1d`、`loop_store`、`atomic_scatter_add`、`multi_kernel`、`tile_max`：全部一致；
+- `clamp`、`add_f32`、`relu_f32`（f32，与 numpy 的 float32 参考值比对）：全部一致；
 
 ### 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：242 个变异体，190 个拒收、47 个前端拒绝、5 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：296 个变异体，237 个拒收、53 个前端拒绝、6 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。`atomic_scatter_add` 只验证内存安全、没有后条件，不在这项统计里。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark

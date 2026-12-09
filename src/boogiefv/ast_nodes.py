@@ -17,6 +17,14 @@ class Num(Expr):
 
 
 @dataclass
+class FloatLit(Expr):
+    """f32 字面量。text 是源码里的十进制写法；bits 是可选的 IEEE 754 位模式（32 位无符号整数），
+    前端给出时按位模式精确取值，避免"十进制 → f64 → f32"的二次舍入。"""
+    text: str
+    bits: int = None
+
+
+@dataclass
 class Var(Expr):
     name: str
 
@@ -67,6 +75,20 @@ class BoolVar(BExpr):
 @dataclass
 class Cmp(BExpr):
     op: str  # '<' | '<=' | '>' | '>=' | '==' | '!='
+    left: Expr
+    right: Expr
+
+
+@dataclass
+class FloatPred(BExpr):
+    """isnan(e) / isinf(e) / isfinite(e)：e 必须是 f32。"""
+    kind: str   # 'isnan' | 'isinf' | 'isfinite'
+    expr: Expr
+
+
+@dataclass
+class BitsEq(BExpr):
+    """samebits(a, b)：两个 f32 逐位相同。NaN 与自身逐位相同，所以它对 NaN 也自反。"""
     left: Expr
     right: Expr
 
@@ -217,7 +239,7 @@ def split_map_type(ty: str):
 
 def names_expr(e: Expr) -> set:
     """表达式中出现的全部变量名（表达式不含绑定变量）。"""
-    if isinstance(e, Num):
+    if isinstance(e, (Num, FloatLit)):
         return set()
     if isinstance(e, Var):
         return {e.name}
@@ -238,6 +260,10 @@ def free_vars(b: BExpr) -> set:
     if isinstance(b, BoolVar):
         return {b.name}
     if isinstance(b, Cmp):
+        return names_expr(b.left) | names_expr(b.right)
+    if isinstance(b, FloatPred):
+        return names_expr(b.expr)
+    if isinstance(b, BitsEq):
         return names_expr(b.left) | names_expr(b.right)
     if isinstance(b, (And, Or, Imp)):
         return free_vars(b.left) | free_vars(b.right)
@@ -268,7 +294,7 @@ def fresh_name(base: str, avoid: set) -> str:
 # ---- 替换 ----
 
 def subst_expr(e: Expr, var: str, replacement: Expr) -> Expr:
-    if isinstance(e, Num):
+    if isinstance(e, (Num, FloatLit)):
         return e
     if isinstance(e, Var):
         return replacement if e.name == var else e
@@ -288,7 +314,7 @@ def subst_expr(e: Expr, var: str, replacement: Expr) -> Expr:
 
 
 def rename_expr(e: Expr, name: str, fresh: str) -> Expr:
-    if isinstance(e, Num):
+    if isinstance(e, (Num, FloatLit)):
         return e
     if isinstance(e, Var):
         return Var(fresh) if e.name == name else e
@@ -316,6 +342,10 @@ def rename_bound(b: BExpr, name: str, fresh: str) -> BExpr:
     if isinstance(b, Cmp):
         return Cmp(b.op, rename_expr(b.left, name, fresh),
                    rename_expr(b.right, name, fresh))
+    if isinstance(b, FloatPred):
+        return FloatPred(b.kind, rename_expr(b.expr, name, fresh))
+    if isinstance(b, BitsEq):
+        return BitsEq(rename_expr(b.left, name, fresh), rename_expr(b.right, name, fresh))
     if isinstance(b, (And, Or, Imp)):
         return type(b)(rename_bound(b.left, name, fresh),
                        rename_bound(b.right, name, fresh))
@@ -358,6 +388,10 @@ def subst(b: BExpr, var: str, replacement: Expr) -> BExpr:
     if isinstance(b, Cmp):
         return Cmp(b.op, subst_expr(b.left, var, replacement),
                    subst_expr(b.right, var, replacement))
+    if isinstance(b, FloatPred):
+        return FloatPred(b.kind, subst_expr(b.expr, var, replacement))
+    if isinstance(b, BitsEq):
+        return BitsEq(subst_expr(b.left, var, replacement), subst_expr(b.right, var, replacement))
     if isinstance(b, (And, Or, Imp)):
         return type(b)(subst(b.left, var, replacement),
                        subst(b.right, var, replacement))
@@ -377,6 +411,8 @@ def subst_bool(b: BExpr, var: str, cond: BExpr) -> BExpr:
         return cond if b.name == var else b
     if isinstance(b, Cmp):
         return b  # 算术比较里不会出现布尔变量
+    if isinstance(b, (FloatPred, BitsEq)):
+        return b  # 浮点谓词里不会出现布尔变量
     if isinstance(b, (And, Or, Imp)):
         return type(b)(subst_bool(b.left, var, cond), subst_bool(b.right, var, cond))
     if isinstance(b, Not):

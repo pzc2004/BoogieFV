@@ -504,5 +504,143 @@ class TestMapsAndQuantifiers(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class TestFloat(unittest.TestCase):
+    """f32：IEEE 754 单精度，+ - * / 就近舍入，比较遇 NaN 为假。"""
+
+    def verify(self, clauses, body, params="x: f32, y: f32", returns="r: f32"):
+        head = f"procedure f({params}) returns ({returns})\n"
+        return verify_source(head + "".join(f"  {c}\n" for c in clauses) + "{ " + body + " }")
+
+    def failed(self, report):
+        return [r for r in report.results if r.status == "invalid"]
+
+    def test_nonnegative_sum_stays_nonnegative(self):
+        report = self.verify(["requires x >= 0.0 && y >= 0.0;", "ensures r >= 0.0;"], "r := x + y;")
+        self.assertEqual(report.status, "PASS")
+
+    def test_nan_input_breaks_the_bound(self):
+        # r == r 只在 r 是 NaN 时不成立，所以反例只能是 NaN
+        report = self.verify(["ensures r == r;"], "r := x;")
+        self.assertEqual(report.status, "FAIL")
+        failed = self.failed(report)[0]
+        self.assertEqual(failed.counterexample["x"], "NaN")
+        self.assertTrue(failed.precondition_satisfied)
+        report = self.verify(["ensures r >= 0.0;"], "r := x;")
+        self.assertEqual(report.status, "FAIL")
+
+    def test_rounding_breaks_exact_equality(self):
+        # 实数里 (x + y) - y == x，浮点里不成立
+        report = self.verify(["ensures r == x;"], "r := (x + y) - y;")
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(self.failed(report)[0].precondition_satisfied)
+
+    def test_exact_operations(self):
+        clauses = ["requires !isnan(x);", "ensures r == x;"]
+        for body in ("r := x * 1.0;", "r := x + 0.0;", "r := x - 0.0;"):
+            with self.subTest(body):
+                self.assertEqual(self.verify(clauses, body).status, "PASS")
+        # 取负：-x + x 精确等于 0（x 有限时）
+        clauses = ["requires isfinite(x);", "ensures r + x == 0.0;"]
+        self.assertEqual(self.verify(clauses, "r := -x;").status, "PASS")
+        self.assertEqual(self.verify(clauses, "r := 0.0 - x;").status, "PASS")
+        # NaN 参与 == 一律为假：r == x 不成立
+        self.assertEqual(self.verify(["ensures r == x;"], "r := x * 1.0;").status, "FAIL")
+
+    def test_literals_are_rounded_to_single_precision(self):
+        # 2^24 + 1 在单精度里舍入回 2^24：按 f32 建模才成立，按实数建模则不成立
+        self.assertEqual(self.verify(["requires x == 16777216.0;", "ensures r == x;"],
+                                     "r := x + 1.0;").status, "PASS")
+        self.assertEqual(self.verify(["ensures r == 1.5e-3;"], "r := 0.0015;").status, "PASS")
+        self.assertEqual(self.verify(["ensures r == 2.0;"], "r := 1.5 + 0.5;").status, "PASS")
+        self.assertEqual(self.verify(["ensures r == 0.1;"], "r := 0.1;").status, "PASS")
+
+    def test_overflow_to_infinity(self):
+        clauses = ["requires x >= 0.0 && x <= 1e38;", "ensures isfinite(r);"]
+        report = self.verify(clauses, "r := x * 10.0;")
+        self.assertEqual(report.status, "FAIL")
+        self.assertGreater(float(self.failed(report)[0].counterexample["x"]), 1e37)
+        clauses = ["requires x >= -1e18 && x <= 1e18 && y >= -1e18 && y <= 1e18;",
+                   "ensures isfinite(r);"]
+        self.assertEqual(self.verify(clauses, "r := x * y;").status, "PASS")
+
+    def test_nan_and_infinity_predicates(self):
+        clauses = ["ensures isnan(x) ==> isnan(r);", "ensures isinf(x) && y == 1.0 ==> isinf(r);"]
+        self.assertEqual(self.verify(clauses, "r := x / y;").status, "PASS")
+        # 0.0 / 0.0 也是 NaN：只说"r 是 NaN 时 x 也是 NaN"不成立
+        report = self.verify(["ensures isnan(r) ==> isnan(x);"], "r := x / y;")
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(self.failed(report)[0].precondition_satisfied)
+        report = self.verify(["ensures !isnan(r);"], "r := x + y;")
+        self.assertEqual(report.status, "FAIL")
+
+    def test_map_of_floats(self):
+        src = ("procedure f()\n"
+               "  ensures a[0] == 1.5 && a[1] == -0.25 && a[2] == a[0] * 2.0;\n"
+               "{ var a: [int]f32; a[0] := 1.5; a[1] := -0.25; a[2] := 3.0; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_loop_accumulates_floats(self):
+        # 每次加 0.5，加到 4.0 就不再加：s 始终落在 [0, 4]
+        src = ("procedure f(n: int) returns (s: f32)\n"
+               "  requires n >= 0 && n <= 8;\n"
+               "  ensures s >= 0.0 && s <= 4.0;\n"
+               "{ var i: int; s := 0.0; i := 0;\n"
+               "  while (i < n)\n"
+               "    invariant 0 <= i && i <= n;\n"
+               "    invariant s >= 0.0 && s <= 4.0;\n"
+               "  { if (s + 0.5 <= 4.0) { s := s + 0.5; } i := i + 1; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_call_and_old_with_floats(self):
+        src = ("procedure g(a: f32) returns (b: f32)\n"
+               "  requires a >= 0.0;\n"
+               "  ensures b >= a;\n"
+               "{ b := a * 2.0; }\n"
+               "procedure f(x: f32) returns (r: f32)\n"
+               "  requires x >= 0.0;\n"
+               "  ensures r >= old(x);\n"
+               "{ var t: f32; call t := g(x); r := t; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_float_example(self):
+        self.assertEqual(verify_example("floats.bpl").status, "PASS")
+
+    def test_samebits_is_reflexive_even_for_nan(self):
+        # == 对 NaN 不自反，samebits 自反：值没被改过要用 samebits
+        report = self.verify(["ensures samebits(r, x);"], "r := x;")
+        self.assertEqual(report.status, "PASS")
+        report = self.verify(["ensures r == x;"], "r := x;")
+        self.assertEqual(report.status, "FAIL")
+        report = self.verify(["ensures !samebits(r, x);"], "r := x;")
+        self.assertEqual(report.status, "FAIL")
+        with self.assertRaises(ParseError):
+            self.verify(["ensures samebits(r, 1);"], "r := x;")
+
+    def test_type_errors(self):
+        cases = {
+            "int 与 f32 混用": ("ensures r == x;", "r := x + 1;"),
+            "整数字面量比较": ("ensures r == 1;", "r := x;"),
+            "f32 用 div": ("ensures r == x;", "r := x div 2.0;"),
+            "f32 用 mod": ("ensures r == x;", "r := x mod 2.0;"),
+            "int 用 /": ("ensures n >= 0;", "n := n / 2;", "n: int"),
+            "isnan 用在 int 上": ("ensures isnan(n);", "r := x;", "x: f32, n: int"),
+            "isfinite 用在 int 上": ("ensures isfinite(n);", "r := x;", "x: f32, n: int"),
+        }
+        for name, case in cases.items():
+            with self.subTest(name), self.assertRaises(ParseError):
+                self.verify(case[0], case[1], params=case[2] if len(case) > 2 else "x: f32, y: f32")
+
+    def test_declaration_errors(self):
+        cases = {
+            "map 的键是 f32": "procedure f(a: [f32]int) returns () { }",
+            "map 的值是 f64": "procedure f(a: [int]f64) returns () { }",
+            "未知类型": "procedure f(a: f64) returns () { }",
+            "int 变量赋浮点": "procedure f() returns () { var n: int; n := 1.5; }",
+        }
+        for name, src in cases.items():
+            with self.subTest(name), self.assertRaises(ParseError):
+                verify_source(src)
+
+
 if __name__ == "__main__":
     unittest.main()

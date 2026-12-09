@@ -457,6 +457,111 @@ class TestTritonReduce(unittest.TestCase):
                 verify_triton(text)
 
 
+class TestTritonFloat(unittest.TestCase):
+    """dtype: <指针> = f32：IEEE 754 单精度。"""
+
+    def test_clamp(self):
+        report, program = verify_triton(source("clamp.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("IEEE 754" in note for note in program.notes))
+
+    def test_add_is_bounded_and_finite(self):
+        report, program = verify_triton(source("add_f32.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual(program.overflow, "f32")
+
+    def test_unbounded_inputs_are_not_finite(self):
+        # 去掉输入范围和后条件，只留 overflow: f32：输入可以是 1e38 + 1e38，结果溢出成无穷
+        text = "".join(line for line in source("add_f32.py").splitlines(keepends=True)
+                       if not line.startswith("    requires:") and not line.startswith("    ensures:"))
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "overflow")
+        self.assertIn("不是有限值", failed[0].vc.description)
+        store_line = next(i for i, line in enumerate(text.splitlines(), 1) if "tl.store" in line)
+        self.assertEqual(failed[0].vc.line, store_line)   # 定位到 tl.store 那一行
+        # 有输入范围时结果有限：上限 1.0 + 1.0 = 2.0 远小于 f32 的上限
+        report, _ = verify_triton(source("add_f32.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_relu(self):
+        report, _ = verify_triton(source("relu_f32.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_rounding_is_single_precision(self):
+        # 2^24 + 1 在单精度里舍入回 2^24：实数语义下这个后条件不成立
+        text = source("add_f32.py").replace("x + y, mask=mask", "x + y + 1.0, mask=mask")
+        text = "".join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith("    requires:") and not line.startswith("    ensures:"))
+        text = text.replace('    """\n    pid',
+                            "    requires: not mask or (read(x_ptr, offsets) == 16777216.0"
+                            " and read(y_ptr, offsets) == 0.0)\n"
+                            "    ensures: not mask or read(out_ptr, offsets) == 16777216.0\n"
+                            '    """\n    pid')
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+
+    def test_maxnum_ignores_a_single_nan(self):
+        base = source("clamp.py")
+        text = base.replace("y = tl.minimum(tl.maximum(x, lo), hi)",
+                            "y = tl.maximum(x, lo)")
+        text = "".join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith("    requires:") and not line.startswith("    ensures:")
+                       and not line.startswith("    assumes: isfinite(lo)"))   # lo 可以是 NaN
+        text = text.replace('    """\n    pid', (
+            "    ensures: not mask or (read(out_ptr, offsets) == read(x_ptr, offsets)"
+            " or read(out_ptr, offsets) == lo or (isnan(read(x_ptr, offsets)) and isnan(lo)))\n"
+            '    """\n    pid'))
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+        # 少了"两个都是 NaN"这一种情况：x 和 lo 都是 NaN 时结果是 NaN，与谁都不相等
+        text = text.replace(" or (isnan(read(x_ptr, offsets)) and isnan(lo))", "")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(failed[0].vc.kind, "entry")
+
+    def test_int_literal_is_promoted(self):
+        text = source("relu_f32.py").replace("y = tl.where(x > 0.0, x, 0.0)", "y = x * 2")
+        text = "".join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith("    ensures:"))
+        text = text.replace('    """\n    pid',
+                            "    ensures: not mask or samebits(read(out_ptr, offsets), read(x_ptr, offsets) * 2.0)\n"
+                            '    """\n    pid')
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+        # x 是 NaN 时 x * 2 也是 NaN，而 NaN == NaN 为假：后条件里写 == 就不成立
+        text = text.replace("samebits(read(out_ptr, offsets), read(x_ptr, offsets) * 2.0)",
+                            "read(out_ptr, offsets) == read(x_ptr, offsets) * 2.0")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+
+    def test_rejected(self):
+        # (文件, 第一次替换的原文, 替换成, 第二次替换的原文, 替换成)
+        cases = {
+            "浮点值写入 int 指针": ("add_f32.py", "    dtype: out_ptr = f32\n", "", "", ""),
+            "浮点地址偏移": ("add_f32.py", "", "", "out_ptr + offsets", "out_ptr + offsets + x"),
+            "int 标量与浮点混用": ("clamp.py", "    dtype: lo = f32\n", "", "x", "x * n_elements"),
+            "浮点 tile 归约": ("relu_f32.py", "", "", "y = tl.where(x > 0.0, x, 0.0)",
+                            "y = tl.max(x, axis=0)"),
+            "dtype 不是 f32 / int": ("relu_f32.py", "", "", "    dtype: x_ptr = f32\n",
+                                     "    dtype: x_ptr = f64\n"),
+            "dtype 指向不存在的参数": ("relu_f32.py", "", "", "    dtype: x_ptr = f32\n",
+                                    "    dtype: z_ptr = f32\n"),
+            "overflow 类型不对": ("relu_f32.py", "", "", "    dtype: x_ptr = f32\n",
+                                "    dtype: x_ptr = f32\n    overflow: f16\n"),
+            "浮点用 //": ("add_f32.py", "", "", "x + y", "x // y"),
+        }
+        for name, (name_file, old1, new1, old2, new2) in cases.items():
+            text = source(name_file)
+            assert old1 in text and old2 in text, name
+            text = text.replace(old1, new1).replace(old2, new2)
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
+
 class TestTritonOverflow(unittest.TestCase):
     def test_bounded_kernel_passes(self):
         report, program = verify_triton(source("vector_add_ovf.py"))

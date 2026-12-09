@@ -1,9 +1,10 @@
-"""命令行入口：python -m boogiefv [lock] [--json] [--triton] [--overflow] <文件> [超时毫秒]
+"""命令行入口：python -m boogiefv [lock] [--json] [--triton] [--overflow [int32|int64|f32]] <文件> [超时毫秒]
 
 退出码：0 = PASS，1 = FAIL（有反例），2 = UNKNOWN 或输入错误，3 = 规约锁定被破坏。
 --json 时输出结构化验证报告，否则输出人类可读文本。
 --triton 时把输入当作 @triton.jit 内核，先翻译成 Boogie++ 再验证。
---overflow 时对 Triton 内核打开 int32 溢出检查（内核 docstring 里写 overflow: int32 也一样）。
+--overflow 时对 Triton 内核打开 int32 溢出检查；--overflow f32 检查浮点运算的结果是否有限
+（内核 docstring 里写 overflow: int32 / overflow: f32 也一样）。
 lock 子命令把当前规约的 hash 写入 <文件>.lock.json，供后续验证核对。
 """
 import json
@@ -51,6 +52,10 @@ def main(argv=None):
     json_mode = "--json" in argv
     triton_mode = "--triton" in argv
     overflow_mode = "--overflow" in argv
+    if overflow_mode:
+        index = argv.index("--overflow")
+        if index + 1 < len(argv) and argv[index + 1] in ("int32", "int64", "f32"):
+            overflow_mode = argv.pop(index + 1)   # --overflow f32：检查浮点运算结果是否有限
     argv = [arg for arg in argv if arg not in ("--json", "--triton", "--overflow")]
     if len(argv) < 1:
         print(__doc__)

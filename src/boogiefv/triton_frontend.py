@@ -25,10 +25,14 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   tl.full、tl.maximum / tl.minimum、tl.max / tl.min（沿一条轴归约，参数必须直接是
   不带掩码的 tl.load 的结果）；规约里可以用 all(条件 for j in range(a, b)) 和
   any(...) 写有界量词。
+- 指针的元素类型默认是 int；dtype: <指针> = f32 声明为 IEEE 754 单精度浮点。f32 值支持
+  + - * /（就近舍入）、比较、tl.where、tl.maximum / tl.minimum（按 maxNum / minNum）、
+  tl.full、tl.atomic_add；浮点 tile 的 tl.max / tl.min 暂不支持。整数字面量可以直接出现在
+  f32 表达式里（x * 2），int 变量不行。
 - tl.atomic_add 只验证内存安全：越界，以及它与非原子读写之间没有冲突。两个原子操作之间
   允许冲突。原子写入的指针的最终内容、原子操作的返回值都取决于调度顺序，不能出现在规约里。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
-  covers / tiles / overflow / invariant / disjoint，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+  covers / tiles / overflow / invariant / disjoint / dtype，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
@@ -36,10 +40,14 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   坐标由哪条轴的 tile 铺满（覆盖性里的存在量词由它给出显式见证）。
 """
 import ast
+import math
 import re
+import struct
 from dataclasses import dataclass, field
+from fractions import Fraction
 
-from .ast_nodes import And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Select, Var
+from .ast_nodes import (And, BinOp, BitsEq, BoolLit, Cmp, FloatLit, FloatPred, Imp, Not, Num, Or,
+                        Select, Var)
 from .boogie_parser import BoogieParser
 from .parser import ParseError
 from .solver import parse_array_model
@@ -82,10 +90,11 @@ class TritonProgram:
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
-             "overflow", "invariant", "disjoint"}
+             "overflow", "invariant", "disjoint", "dtype"}
 OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),
                    "int64": (-9223372036854775808, 9223372036854775808)}
-BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod"}
+BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod",
+           ast.Div: "/"}
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
 
@@ -161,7 +170,7 @@ def _uses_two_d(kernel) -> bool:
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
             "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": [],
-            "disjoint": []}
+            "disjoint": [], "dtype": {}}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -193,6 +202,13 @@ def parse_spec(doc: str) -> dict:
             spec["covers"][name.strip()] = (expr.strip(), cond.strip())
         elif key == "overflow":
             spec["overflow"] = rest
+        elif key == "dtype":
+            if "=" not in rest:
+                raise TritonError("dtype: 行需要写成 <指针> = f32")
+            name, ty = (part.strip() for part in rest.split("=", 1))
+            if ty not in ("f32", "int"):
+                raise TritonError(f"dtype: 只支持 f32 和 int，遇到 {ty!r}")
+            spec["dtype"][name] = ty
         elif key == "disjoint":
             names = rest.replace(",", " ").split()
             if len(names) < 2:
@@ -336,6 +352,85 @@ def _free_names(node) -> list:
     return sorted({n.id for n in ast.walk(node) if isinstance(n, ast.Name)})
 
 
+def _float_text(value: float) -> str:
+    """Python 浮点常量在 Boogie++ 里的写法：先取成 f32，再写出能还原它的最短十进制。"""
+    if math.isnan(value) or math.isinf(value):
+        raise TritonError("不支持 inf / nan 字面量")
+    try:
+        return repr(struct.unpack("<f", struct.pack("<f", value))[0])
+    except OverflowError:
+        raise TritonError(f"浮点字面量 {value!r} 超出 f32 的范围")
+
+
+# ---- 反例重放用的 f32 算术：有限值用 Fraction 精确表示，无穷用 math.inf，NaN 用 float("nan") ----
+
+def _is_nan(x) -> bool:
+    return isinstance(x, float) and x != x
+
+
+def _is_inf(x) -> bool:
+    return isinstance(x, float) and math.isinf(x)
+
+
+def _f32(x: Fraction):
+    """把有理数按就近舍入（ties-to-even）取成 f32 的精确值；超出范围返回无穷。"""
+    if x == 0:
+        return Fraction(0)
+    sign = -1 if x < 0 else 1
+    x = abs(x)
+    e = x.numerator.bit_length() - x.denominator.bit_length()
+    if x < Fraction(2) ** e:
+        e -= 1
+    elif x >= Fraction(2) ** (e + 1):
+        e += 1
+    quantum = Fraction(1, 1 << 149) if e < -126 else Fraction(2) ** (e - 23)
+    result = round(x / quantum) * quantum      # round 对 Fraction 是 ties-to-even
+    if result >= Fraction(2) ** 128:
+        return math.inf if sign > 0 else -math.inf
+    return sign * result
+
+
+def _parse_f32_text(text):
+    """反例里 f32 值的文本（见 solver.float_text）还原成 Fraction / 无穷 / NaN。"""
+    if text in ("NaN", "nan"):
+        return float("nan")
+    if text in ("inf", "+inf", "-inf"):
+        return math.inf if not text.startswith("-") else -math.inf
+    return Fraction(float(text))
+
+
+def _fadd(a, b):
+    if _is_nan(a) or _is_nan(b):
+        return float("nan")
+    if _is_inf(a) and _is_inf(b):
+        return float("nan") if (a > 0) != (b > 0) else a
+    if _is_inf(a):
+        return a
+    if _is_inf(b):
+        return b
+    return _f32(a + b)
+
+
+def _fmul(a, b):
+    if _is_nan(a) or _is_nan(b) or (_is_inf(a) and b == 0) or (_is_inf(b) and a == 0):
+        return float("nan")
+    sign = -math.inf if (a < 0) != (b < 0) else math.inf
+    if _is_inf(a) or _is_inf(b):
+        return sign
+    return _f32(a * b)
+
+
+def _fdiv(a, b):
+    if _is_nan(a) or _is_nan(b) or (_is_inf(a) and _is_inf(b)) or (a == 0 and b == 0):
+        return float("nan")
+    sign = -math.inf if (a < 0) != (b < 0) else math.inf
+    if _is_inf(a) or b == 0:
+        return sign
+    if _is_inf(b):
+        return Fraction(0)
+    return _f32(a / b)
+
+
 class Translator:
     """把内核体翻译成 Boogie++ 语句；inline=True 时不产生语句，只记录展开后的表达式。
 
@@ -346,10 +441,13 @@ class Translator:
     def __init__(self, pointers, consts, sizes, inline=False, two_d=False,
                  freeze_at_load=False, decisions=None, overflow=None,
                  invariants=None, single_loop=True, preconditions=None,
-                 disjoint_facts=None):
+                 disjoint_facts=None, dtypes=None, float_check=False):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
+        self.dtypes = dict(dtypes or {})       # 指针参数名 -> "f32"（缺省是 int）
+        self.view_ptrs = set()                 # ensures 里通过只读视图 memf_r 读取的指针
+        self.float_check = float_check         # 浮点溢出检查：每个浮点运算的结果必须是有限值
         self.inline = inline
         self.two_d = two_d
         # freeze_at_load：内联重放到第一次 tl.load / tl.where 为止，之后的变量不再定义。
@@ -396,7 +494,8 @@ class Translator:
         self.params = set(params)
         for name in params:
             text = str(self.consts[name]) if name in self.consts else name
-            self.env[name] = (text, "int", ())
+            kind = "f32" if name not in self.pointers and self.dtypes.get(name) == "f32" else "int"
+            self.env[name] = (text, kind, ())
             self.inline_env[name] = (text, ())
         # 前端引入的符号量：程序号、lane 下标、启动的程序数
         for name in ("__pid0", "__pid1", "__lane0", "__lane1",
@@ -413,16 +512,69 @@ class Translator:
         return f"__t{self.temp}"
 
     def mem(self, ptr):
-        """所有指针共用一张内存图：地址是绝对地址，指针之间是否重叠由地址决定。"""
-        return "mem"
+        """同一种元素类型的指针共用一张内存图：地址是绝对地址，指针之间是否重叠由地址决定。"""
+        return "memf" if self.dtypes.get(ptr) == "f32" else "mem"
 
     def old_mem(self, ptr):
-        return "mem__old"
+        return "memf__old" if self.dtypes.get(ptr) == "f32" else "mem__old"
 
-    def declare(self, name):
+    def declare(self, name, ty="int"):
         if name not in self.declared:
             self.declared.add(name)
-            self.emit(f"var {name}: int;")
+            self.emit(f"var {name}: {ty};")
+
+    def is_float(self, node) -> bool:
+        """表达式是不是 f32 值。"""
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, float)
+        if isinstance(node, ast.Name):
+            return node.id in self.env and self.env[node.id][1] == "f32"
+        if isinstance(node, ast.BinOp):
+            return self.is_float(node.left) or self.is_float(node.right)
+        if isinstance(node, ast.UnaryOp):
+            return self.is_float(node.operand)
+        if isinstance(node, ast.Subscript):
+            return False
+        if isinstance(node, ast.Call):
+            fname = _func_name(node.func)
+            if fname in ("read", "old_read"):
+                return isinstance(node.args[0], ast.Name) \
+                    and self.dtypes.get(node.args[0].id) == "f32"
+            if fname == "tl.load":
+                return bool(node.args) and self.dtypes.get(self.base_pointer(node.args[0])) == "f32"
+            if fname == "tl.where":
+                return self.is_float(node.args[1]) or self.is_float(node.args[2])
+            if fname in ("tl.maximum", "tl.minimum", "tl.atomic_add", "tl.full"):
+                return self.is_float(node.args[1])
+            if fname in ("tl.max", "tl.min"):
+                return self.is_float(node.args[0])
+        return False
+
+    def promote(self, node) -> str:
+        """int 字面量出现在 f32 上下文里：按 Triton 的规则提升成同值的 f32。"""
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+                and not isinstance(node.value, bool):
+            return _float_text(float(node.value))
+        raise TritonError("int 与 f32 不能混用：整数字面量可以直接写（如 x * 2），"
+                          "int 变量要先转成浮点，本前端不支持这种转换")
+
+    def base_pointer(self, node):
+        """p + off1 + off2 ... 形式的指针表达式里的指针参数名；不是这种形式时返回 None。"""
+        terms = []
+
+        def collect(n):
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                collect(n.left)
+                collect(n.right)
+            else:
+                terms.append(n)
+
+        collect(node)
+        bases = [t.id for t in terms if isinstance(t, ast.Name) and t.id in self.pointers]
+        return bases[0] if len(bases) == 1 else None
+
+    def zero(self, ty: str) -> str:
+        return "0.0" if ty == "f32" else "0"
 
     # ---- 类型判定 ----
 
@@ -441,6 +593,8 @@ class Translator:
 
     def eval_arith(self, node):
         if isinstance(node, ast.Constant):
+            if isinstance(node.value, float):
+                return _float_text(node.value), ()
             if isinstance(node.value, bool) or not isinstance(node.value, int):
                 raise TritonError(f"算术表达式中不支持常量 {node.value!r}")
             return str(node.value), ()
@@ -452,7 +606,7 @@ class Translator:
             if self.inline_view and node.id in self.inline_env:
                 return self.inline_env[node.id]
             text, kind, shape = self.env[node.id]
-            if kind != "int":
+            if kind not in ("int", "f32"):
                 raise TritonError(f"布尔变量 {node.id} 不能用在算术表达式里")
             return text, shape
         if isinstance(node, ast.BinOp):
@@ -461,6 +615,18 @@ class Translator:
                 raise TritonError(f"不支持的运算符 {type(node.op).__name__}")
             left, left_shape = self.eval_arith(node.left)
             right, right_shape = self.eval_arith(node.right)
+            if self.is_float(node.left) or self.is_float(node.right):
+                if op in ("div", "mod"):
+                    raise TritonError("浮点值不支持 // 和 %，请用 /")
+                if not self.is_float(node.left):
+                    left = self.promote(node.left)
+                if not self.is_float(node.right):
+                    right = self.promote(node.right)
+                result = f"({left} {op} {right})"
+                self.check_finite(result)
+                return result, _broadcast(left_shape, right_shape)
+            if op == "/":
+                raise TritonError("整数不支持 /，请用 //")
             if op in ("div", "mod") and not re.fullmatch(r"[1-9]\d*", right):
                 raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
             result = f"({left} {op} {right})"
@@ -468,6 +634,10 @@ class Translator:
             return result, _broadcast(left_shape, right_shape)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             text, shape = self.eval_arith(node.operand)
+            if self.is_float(node.operand):
+                result = f"(0.0 - {text})"
+                self.check_finite(result)
+                return result, shape
             self.check_range(f"(-{text})")
             return f"(-{text})", shape
         if isinstance(node, ast.Subscript):
@@ -486,6 +656,14 @@ class Translator:
         lo, hi = self.overflow
         cond = f"({lo} <= {text} && {text} < {hi})"
         self.trace.append(("assert", "溢出", cond, self.src_line))
+        self.emit(f"assert {cond};")
+
+    def check_finite(self, text):
+        """浮点溢出检查：运算结果必须是有限值（不能溢出成无穷，也不能是 NaN）。"""
+        if not self.float_check or self.inline or self.inline_view or self.spec_mode:
+            return
+        cond = f"isfinite({text})"
+        self.trace.append(("assert", "浮点溢出", cond, self.src_line))
         self.emit(f"assert {cond};")
 
     def eval_subscript(self, node):
@@ -522,6 +700,19 @@ class Translator:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id in ("all", "any"):
             return self.eval_quantifier(node.func.id, node)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id in ("isnan", "isinf", "isfinite"):
+            if len(node.args) != 1 or not self.is_float(node.args[0]):
+                raise TritonError(f"{node.func.id} 需要一个 f32 参数")
+            text, shape = self.eval_arith(node.args[0])
+            return f"{node.func.id}({text})", shape
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "samebits":
+            if len(node.args) != 2 or not all(self.is_float(arg) for arg in node.args):
+                raise TritonError("samebits 需要两个 f32 参数")
+            left, left_shape = self.eval_arith(node.args[0])
+            right, right_shape = self.eval_arith(node.args[1])
+            return f"samebits({left}, {right})", _broadcast(left_shape, right_shape)
         if isinstance(node, ast.Name):
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
@@ -553,6 +744,11 @@ class Translator:
                 raise TritonError(f"布尔量之间只支持 == 和 !=，不支持 {op}")
             left, left_shape = self.eval_int_view(node.left)
             right, right_shape = self.eval_int_view(node.comparators[0])
+            if self.is_float(node.left) or self.is_float(node.comparators[0]):
+                if not self.is_float(node.left):
+                    left = self.promote(node.left)
+                if not self.is_float(node.comparators[0]):
+                    right = self.promote(node.comparators[0])
             return f"({left} {op} {right})", _broadcast(left_shape, right_shape)
         if isinstance(node, ast.BoolOp):
             op = "&&" if isinstance(node.op, ast.And) else "||"
@@ -584,11 +780,13 @@ class Translator:
                 continue
             if kind == "flag":
                 out.append(f"((({text})) ==> (({name} == 1))) && ((({name} == 1)) ==> (({text})))")
+            elif kind == "f32":
+                out.append(f"samebits({name}, {text})")   # NaN 与自身 == 不成立，要比逐位相同
             else:
                 out.append(f"({name} == {text})")
         out += [text for text in self.preconditions
                 if not mentions(text)
-                and not (writes_mem and re.search(r"\bmem(__old)?\b", text))]
+                and not (writes_mem and re.search(r"\bmemf?(__old)?\b", text))]
         if writes_mem:
             out += self.disjoint_facts
         out += [f"({text} == 0 || {text} == 1)"
@@ -612,6 +810,8 @@ class Translator:
         axis = axis_node.value
         if not isinstance(src, ast.Name):
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        if self.is_float(src):
+            raise TritonError(f"{fname} 暂不支持浮点 tile：带量词的不变式在浮点理论下求解器判不了")
         if src.id not in self.loads:
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
         ptr, arg_node, mask_node, x_shape = self.loads[src.id]
@@ -753,6 +953,8 @@ class Translator:
         for term in terms:
             if term is bases[0]:
                 continue
+            if self.is_float(term):
+                raise TritonError(f"地址偏移必须是整数：{ast.dump(term)} 是浮点值")
             if not self.relaxed:
                 self.check_poison = True
             try:
@@ -808,16 +1010,19 @@ class Translator:
                 raise TritonError(f"{fname} 的第一个参数必须是指针参数")
             index = f"({ptr.id} + {self.arith(node.args[1])})"
             mem = self.mem(ptr.id) if fname == "read" else self.old_mem(ptr.id)
+            if fname == "read" and ptr.id in self.view_ptrs:
+                mem = f"{mem}_r"   # 只读视图：等于写之前的内存，见 _translate_kernel
             return f"{mem}[{index}]", ()
         if fname == "tl.load":
-            if self.freeze_at_load:
-                self.frozen = True
-                return "0", ()
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
+            ty = "f32" if self.is_float(node) else "int"
+            if self.freeze_at_load:
+                self.frozen = True
+                return self.zero(ty), ()
             if self.inline_view:
                 _ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
-                return "0", index_shape
+                return self.zero(ty), index_shape
             if self.inline and self.loop_names:
                 # 循环里的读取：地址可以随迭代变化，不进旁条件，只记下读了哪个指针
                 self.check_poison, self.relaxed = False, True
@@ -826,30 +1031,36 @@ class Translator:
                 finally:
                     self.relaxed = False
                 self.loop_loads.add(ptr)
-                return "0", index_shape
+                return self.zero(ty), index_shape
             ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
             mask_node = self.keyword(node, "mask")
             mask, mask_shape = self.eval_mask(mask_node, index_shape)
             other_node = self.keyword(node, "other")
-            other, other_shape = (self.eval_arith(other_node) if other_node is not None
-                                  else ("0", ()))
+            if other_node is not None:
+                other, other_shape = self.eval_arith(other_node)
+                if ty == "f32" and not self.is_float(other_node):
+                    other = self.promote(other_node)
+                elif ty == "int" and self.is_float(other_node):
+                    raise TritonError(f"tl.load 的 other= 不能把浮点值读进 int 指针 {ptr}")
+            else:
+                other, other_shape = self.zero(ty), ()
             shape = _broadcast(index_shape, other_shape)
             self.accesses.append(Access("load", ptr, index, mask, self.src_line,
                                         tuple(self.path_conds), offset))
             if self.inline:
                 # 内联重放里读到的值就是 mem[地址]；写过之后再读的值算不出来
-                return ("0" if self.inline_stores else f"mem[{index}]"), shape
+                return (self.zero(ty) if self.inline_stores else f"{self.mem(ptr)}[{index}]"), shape
             self.bounds_assert(ptr, index, mask)
             tmp = self.fresh()
-            self.emit(f"var {tmp}: int;")
+            self.emit(f"var {tmp}: {ty};")
             read = f"{self.mem(ptr)}[{index}]"
             if mask is None:
                 self.emit(f"{tmp} := {read};")
-                self.trace.append(("assign", tmp, read, "int"))
+                self.trace.append(("assign", tmp, read, ty))
             else:
                 self.emit(f"if ({mask}) {{ {tmp} := {read}; }} else {{ {tmp} := {other}; }}")
-                self.trace.append(("if", mask, [("assign", tmp, read, "int")],
-                                   [("assign", tmp, other, "int")]))
+                self.trace.append(("if", mask, [("assign", tmp, read, ty)],
+                                   [("assign", tmp, other, ty)]))
             return tmp, shape
         if fname == "tl.where":
             if self.freeze_at_load:
@@ -860,39 +1071,54 @@ class Translator:
             cond, cond_shape = self.eval_bool(node.args[0])
             left, left_shape = self.eval_arith(node.args[1])
             right, right_shape = self.eval_arith(node.args[2])
+            if self.is_float(node.args[1]) or self.is_float(node.args[2]):
+                ty = "f32"
+                if not self.is_float(node.args[1]):
+                    left = self.promote(node.args[1])
+                if not self.is_float(node.args[2]):
+                    right = self.promote(node.args[2])
+            else:
+                ty = "int"
             shape = _broadcast(_broadcast(left_shape, right_shape), cond_shape)
             if self.inline or self.inline_view:
-                return "0", shape
+                return self.zero(ty), shape
             tmp = self.fresh()
-            self.emit(f"var {tmp}: int;")
+            self.emit(f"var {tmp}: {ty};")
             self.emit(f"if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
-            self.trace.append(("if", cond, [("assign", tmp, left, "int")],
-                               [("assign", tmp, right, "int")]))
+            self.trace.append(("if", cond, [("assign", tmp, left, ty)],
+                               [("assign", tmp, right, ty)]))
             return tmp, shape
         if fname == "tl.atomic_add":
             if len(node.args) < 2:
                 raise TritonError("tl.atomic_add 需要 (指针, 值)")
             ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
             value, value_shape = self.eval_arith(node.args[1])
+            ty = "f32" if self.dtypes.get(ptr) == "f32" else "int"
+            if ty == "f32" and not self.is_float(node.args[1]):
+                value = self.promote(node.args[1])
+            elif ty == "int" and self.is_float(node.args[1]):
+                raise TritonError(f"tl.atomic_add 不能把浮点值加到 int 指针 {ptr} 上")
             shape = _broadcast(value_shape, index_shape)
             mask, mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
             self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
                                         tuple(self.path_conds), offset))
             if self.inline or self.inline_view:
                 self.inline_stores += 1
-                return "0", shape
+                return self.zero(ty), shape
             self.bounds_assert(ptr, index, mask)
             tmp = self.fresh()
-            self.emit(f"var {tmp}: int;")
-            read, write = f"mem[{index}]", f"mem[{index}] := {tmp} + {value};"
+            self.emit(f"var {tmp}: {ty};")
+            mem = self.mem(ptr)
+            read, write = f"{mem}[{index}]", f"{mem}[{index}] := {tmp} + {value};"
             if mask is None:
                 self.emit(f"{tmp} := {read};")
                 self.emit(write)
-                self.trace.append(("assign", tmp, read, "int"))
+                self.trace.append(("assign", tmp, read, ty))
             else:
-                self.emit(f"if ({mask}) {{ {tmp} := {read}; {write} }} else {{ {tmp} := 0; }}")
-                self.trace.append(("if", mask, [("assign", tmp, read, "int")],
-                                   [("assign", tmp, "0", "int")]))
+                zero = self.zero(ty)
+                self.emit(f"if ({mask}) {{ {tmp} := {read}; {write} }} else {{ {tmp} := {zero}; }}")
+                self.trace.append(("if", mask, [("assign", tmp, read, ty)],
+                                   [("assign", tmp, zero, ty)]))
             self.tainted.add(tmp)
             return tmp, shape
         if fname in ("tl.max", "tl.min"):
@@ -913,15 +1139,35 @@ class Translator:
                 raise TritonError(f"{fname} 需要两个参数")
             left, left_shape = self.eval_arith(node.args[0])
             right, right_shape = self.eval_arith(node.args[1])
+            if self.is_float(node.args[0]) or self.is_float(node.args[1]):
+                ty = "f32"
+                if not self.is_float(node.args[0]):
+                    left = self.promote(node.args[0])
+                if not self.is_float(node.args[1]):
+                    right = self.promote(node.args[1])
+            else:
+                ty = "int"
             shape = _broadcast(left_shape, right_shape)
             if self.inline or self.inline_view:
-                return "0", shape
+                return self.zero(ty), shape
             cond = f"({left} > {right})" if fname == "tl.maximum" else f"({left} < {right})"
             tmp = self.fresh()
-            self.emit(f"var {tmp}: int;")
-            self.emit(f"if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
-            self.trace.append(("if", cond, [("assign", tmp, left, "int")],
-                               [("assign", tmp, right, "int")]))
+            self.emit(f"var {tmp}: {ty};")
+            if ty == "f32":
+                # maxNum / minNum：只有一个操作数是 NaN 时返回另一个，两个都是 NaN 才返回 NaN
+                self.emit(f"if (isnan({left})) {{ {tmp} := {right}; }} else {{")
+                self.emit(f"  if (isnan({right})) {{ {tmp} := {left}; }} else {{")
+                self.emit(f"    if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
+                self.emit("  }")
+                self.emit("}")
+                self.trace.append(("if", f"isnan({left})", [("assign", tmp, right, ty)],
+                                   [("if", f"isnan({right})", [("assign", tmp, left, ty)],
+                                     [("if", cond, [("assign", tmp, left, ty)],
+                                       [("assign", tmp, right, ty)])])]))
+            else:
+                self.emit(f"if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
+                self.trace.append(("if", cond, [("assign", tmp, left, ty)],
+                                   [("assign", tmp, right, ty)]))
             return tmp, shape
         raise TritonError(f"不支持的函数调用 {fname}")
 
@@ -983,14 +1229,15 @@ class Translator:
                 self.support[name] = set(self.last_support)   # tl.max / tl.min：与被归约的 lane 无关
             else:
                 self.support[name] = self.expr_support(text, value)
+        ty = "f32" if self.is_float(value) else "int"
         if self.inline:
-            self.env[name] = (text, "int", shape)
+            self.env[name] = (text, ty, shape)
             return
-        self.declare(name)
+        self.declare(name, ty)
         self.emit(f"{name} := {text};")
-        self.env[name] = (name, "int", shape)
-        self.trace.append(("assign", name, text, "int"))
-        self.defs[name] = (text, "int")
+        self.env[name] = (name, ty, shape)
+        self.trace.append(("assign", name, text, ty))
+        self.defs[name] = (text, ty)
         self.inline_env[name] = (self.inline_text(value), shape)
 
     def inline_text(self, value, is_bool=False):
@@ -1009,6 +1256,10 @@ class Translator:
         ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
         value_node = call.args[1]
         value, value_shape = self.eval_arith(value_node)
+        if self.dtypes.get(ptr) == "f32" and not self.is_float(value_node):
+            value = self.promote(value_node)
+        elif self.dtypes.get(ptr) != "f32" and self.is_float(value_node):
+            raise TritonError(f"不能把浮点值写入 int 指针 {ptr}（用 dtype: {ptr} = f32 声明为浮点指针）")
         if not index_shape and value_shape:
             index_shape = value_shape   # 标量地址配 tile 值：地址广播成 tile，每个 lane 写同一个地址
         _broadcast(value_shape, index_shape)
@@ -1041,6 +1292,19 @@ class Translator:
         block, block_trace = self.stmts, self.trace
         self.stmts, self.trace = saved, saved_trace
         return block, block_trace
+
+    def loop_type(self, name, body) -> str:
+        """循环里赋值的变量类型：循环体里有一次赋的是 f32 就按 f32 声明。"""
+        for stmt in body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and target.id == name and self.is_float(stmt.value):
+                        return "f32"
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) \
+                    and stmt.target.id == name:
+                if self.is_float(stmt.value) or (name in self.env and self.env[name][1] == "f32"):
+                    return "f32"
+        return "int"
 
     def stmt(self, node):
         if self.frozen:
@@ -1085,7 +1349,7 @@ class Translator:
             for name in assigned + [var]:
                 if name in self.params:
                     raise TritonError(f"不能给参数 {name} 赋值")
-                self.declare(name)   # 在循环之前声明，出了循环体仍然可见
+                self.declare(name, self.loop_type(name, node.body))   # 在循环之前声明，出了循环体仍然可见
             lo_text, hi_text = self.arith(lo), self.arith(hi)
             for name in assigned + [var]:
                 if re.search(r"\b" + re.escape(name) + r"\b", lo_text + " " + hi_text):
@@ -1179,29 +1443,43 @@ def _all_lines(text: str, src: int) -> dict:
     return {i: src for i in range(0, text.count("\n") + 2)} if src else {}
 
 
-def _array_model(model):
+def _array_model(model, conv=int):
     """把反例里的数组模型整理成 (默认值, {下标: 值})；认不出来的返回 None。
 
     反例里的数组是 solver 给出的结构化字典 {"else": 默认值, "下标": 值, ...}；
-    嵌套 map 等认不出来的形式是截断的文本，按未知处理。
+    嵌套 map 等认不出来的形式是截断的文本，按未知处理。conv 把元素值换成 Python 值。
     """
-    if isinstance(model, dict):
-        default = model.get("else")
-        if not isinstance(default, int):
-            return None
-        return default, {int(k): v for k, v in model.items() if k != "else"}
-    return parse_array_model(model)
+    try:
+        if isinstance(model, dict):
+            if "else" not in model:
+                return None
+            entries = {int(k): conv(v) for k, v in model.items() if k != "else"}
+            return conv(model["else"]), entries
+        return parse_array_model(model, conv)
+    except (ValueError, TypeError):
+        return None
 
 
 def _value(e, env: dict):
-    """在反例赋值下求算术表达式的值；认不出来的 map 读取返回 None。"""
+    """在反例赋值下求算术表达式的值；认不出来的 map 读取返回 None。
+
+    int 表达式的值是 Python int；f32 表达式的值是 Fraction（有限值）、math.inf 或 NaN。
+    """
     if isinstance(e, Num):
         return e.value
+    if isinstance(e, FloatLit):
+        try:
+            return _f32(Fraction(e.text))
+        except (ValueError, ZeroDivisionError):
+            return None
     if isinstance(e, Var):
         v = env.get(e.name)
-        return v if isinstance(v, int) and not isinstance(v, bool) else None
+        return v if isinstance(v, (int, Fraction, float)) and not isinstance(v, bool) else None
     if isinstance(e, Select):
-        model = _array_model(env.get(e.map.name)) if isinstance(e.map, Var) else None
+        if not isinstance(e.map, Var):
+            return None
+        conv = _parse_f32_text if e.map.name.startswith("memf") else int
+        model = _array_model(env.get(e.map.name), conv)
         index = _value(e.index, env)
         if model is None or index is None:
             return None
@@ -1210,6 +1488,16 @@ def _value(e, env: dict):
     if isinstance(e, BinOp):
         a, b = _value(e.left, env), _value(e.right, env)
         if a is None or b is None:
+            return None
+        if isinstance(a, float) or isinstance(b, float) or isinstance(a, Fraction) or isinstance(b, Fraction):
+            if e.op == "+":
+                return _fadd(a, b)
+            if e.op == "-":
+                return _fadd(a, -b)
+            if e.op == "*":
+                return _fmul(a, b)
+            if e.op == "/":
+                return _fdiv(a, b)
             return None
         if e.op == "+":
             return a + b
@@ -1232,8 +1520,23 @@ def _truth(b, env: dict):
         a, c = _value(b.left, env), _value(b.right, env)
         if a is None or c is None:
             return None
+        # Python 对 NaN 的比较与 IEEE 一致：< <= > >= == 为假，!= 为真
         return {"<": a < c, "<=": a <= c, ">": a > c, ">=": a >= c,
                 "==": a == c, "!=": a != c}[b.op]
+    if isinstance(b, FloatPred):
+        v = _value(b.expr, env)
+        if v is None:
+            return None
+        if b.kind == "isnan":
+            return _is_nan(v)
+        if b.kind == "isinf":
+            return _is_inf(v)
+        return not _is_nan(v) and not _is_inf(v)
+    if isinstance(b, BitsEq):
+        a, c = _value(b.left, env), _value(b.right, env)
+        if a is None or c is None:
+            return None
+        return a == c or (_is_nan(a) and _is_nan(c))
     if isinstance(b, Not):
         v = _truth(b.operand, env)
         return None if v is None else not v
@@ -1277,7 +1580,7 @@ def _failed_assert(trace, env: dict):
             if step[0] == "assign":
                 _, name, text, kind = step
                 value = _eval_bool(text, env) if kind == "flag" else _eval_int(text, env)
-                env[name] = None if value is None else int(value)
+                env[name] = None if value is None else (int(value) if kind == "flag" else value)
                 assigned.add(name)
             elif step[0] == "if":
                 cond = _eval_bool(step[1], env)
@@ -1438,9 +1741,18 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         if ptr not in pointers:
             raise TritonError(f"covers: 指向的不是指针参数 {ptr}")
     scalars = [p for p in params if p not in consts]
+    dtypes = dict(spec["dtype"])
+    for name in dtypes:
+        if name not in pointers and name not in params:
+            raise TritonError(f"dtype: 指向的不是指针参数或标量参数 {name}")
+    floats = sorted(ptr for ptr in pointers if dtypes.get(ptr) == "f32")
+
+    def scalar_decl(name):
+        # 指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量
+        return f"{name}: f32" if name not in pointers and dtypes.get(name) == "f32" else f"{name}: int"
 
     # 初始环境：只有参数和常量，用来翻译 requires / assumes / size / covers
-    init = Translator(pointers, consts, {}, two_d=two_d)
+    init = Translator(pointers, consts, {}, two_d=two_d, dtypes=dtypes)
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
@@ -1456,7 +1768,8 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         disjoint_facts.append(f"({a} + {sizes[a]} <= {b} || {b} + {sizes[b]} <= {a})")
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
     # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
-    pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True)
+    pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
+                     dtypes=dtypes)
     pre.setup(params)
     for stmt in kernel.body:
         pre.stmt(stmt)
@@ -1483,7 +1796,7 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         raise TritonError("内核有多个循环时，invariant 要写成 invariant <循环变量>: <表达式>")
 
     # 逐 lane 过程。先空跑一遍拿到网格变量，才能把它们的范围写进循环不变式
-    probe = Translator(pointers, consts, sizes, two_d=two_d,
+    probe = Translator(pointers, consts, sizes, two_d=two_d, dtypes=dtypes,
                        invariants=spec["invariant"], single_loop=len(loops) <= 1)
     probe.setup(params)
     for stmt in kernel.body:
@@ -1493,19 +1806,27 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         raise TritonError("需要内核用 tl.arange 定义 lane 空间")
 
     overflow = spec["overflow"] or overflow
-    if overflow is not None and overflow not in OVERFLOW_RANGES:
-        raise TritonError(f"overflow: 只支持 int32 / int64，遇到 {overflow!r}")
+    if overflow is not None and overflow not in OVERFLOW_RANGES and overflow != "f32":
+        raise TritonError(f"overflow: 只支持 int32 / int64 / f32，遇到 {overflow!r}")
+    fresh = ["mem == mem__old"] + (["memf == memf__old"] if floats else [])
     pre_texts = [f"0 <= {v} && {v} < {grid[v]}" for v in grid]
-    pre_texts += ["mem == mem__old"] + requires + assumes
+    pre_texts += fresh + requires + assumes
     body = Translator(pointers, consts, sizes, two_d=two_d,
                       overflow=OVERFLOW_RANGES.get(overflow),
+                      float_check=(overflow == "f32"),
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                      preconditions=pre_texts, disjoint_facts=disjoint_facts)
+                      preconditions=pre_texts, disjoint_facts=disjoint_facts, dtypes=dtypes)
     body.setup(params)
     for stmt in kernel.body:
         body.stmt(stmt)
     stores = [a for a in body.accesses if a.kind in ("store", "atomic")]
     atomic_ptrs = {a.ptr for a in body.accesses if a.kind == "atomic"}
+    # ensures 里读"没被写、且与所有被写指针声明了不重叠"的 f32 指针时，读只读视图 memf_r
+    # （它等于写之前的 memf）。直接读写后的 memf 会让 Z3 在"读-写-读"上时快时慢。
+    written = {a.ptr for a in stores}
+    declared = {frozenset(pair) for pair in spec["disjoint"]}
+    body.view_ptrs = {p for p in floats if p not in written
+                      and all(frozenset((p, q)) in declared for q in written)}
     for text in spec["ensures"]:
         for node in ast.walk(_parse_expr(text)):
             if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read") \
@@ -1517,15 +1838,24 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     body.spec_mode = True
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
-    frames = [f"!({a.mask}) ==> ({body.mem(a.ptr)}[{a.index}] == {body.old_mem(a.ptr)}[{a.index}])"
-              for a in stores if a.mask is not None]
+    def unchanged(a):
+        """被掩码屏蔽的地址没有被改过：f32 要比逐位相同（NaN 与自身 == 不成立）。"""
+        now, before = f"{body.mem(a.ptr)}[{a.index}]", f"{body.old_mem(a.ptr)}[{a.index}]"
+        return f"samebits({now}, {before})" if dtypes.get(a.ptr) == "f32" else f"({now} == {before})"
+
+    frames = [f"!({a.mask}) ==> {unchanged(a)}" for a in stores if a.mask is not None]
 
     grid_names = list(grid)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
-    decl = [f"{p}: int" for p in scalars + grid_names + bound_params]
+    decl = [scalar_decl(p) for p in scalars] + [f"{p}: int" for p in grid_names + bound_params]
     decl += ["mem: [int]int", "mem__old: [int]int"]
+    if floats:
+        decl += ["memf: [int]f32", "memf__old: [int]f32"]
+    if body.view_ptrs:
+        decl += ["memf_r: [int]f32"]
     pre = [f"0 <= {v} && {v} < {grid[v]}" for v in grid_names]
-    pre += ["mem == mem__old"] + requires + assumes + disjoint_facts
+    pre += fresh + (["memf_r == memf"] if body.view_ptrs else []) \
+        + requires + assumes + disjoint_facts
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ensures + frames]
@@ -1540,7 +1870,8 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     # 旁条件：按分支组合逐条路径在内联模式下重放，拿到只含参数和网格变量的地址表达式
     inl_paths = []
     for decisions in _path_decisions(kernel.body):
-        path = Translator(pointers, consts, sizes, inline=True, two_d=two_d, decisions=decisions)
+        path = Translator(pointers, consts, sizes, inline=True, two_d=two_d, decisions=decisions,
+                          dtypes=dtypes)
         path.setup(params)
         for stmt in kernel.body:
             path.stmt(stmt)
@@ -1553,10 +1884,12 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     # 内存图只在地址依赖读入的数据、或前条件提到内存时才需要声明。
     texts = [text for path in inl_paths for a in path.accesses
              for text in (a.index, a.mask or "") + tuple(a.path)] + requires
-    needs_mem = any(re.search(r"\bmem(__old)?\b", text) for text in texts)
-    side_scalars = ", ".join([f"{p}: int" for p in scalars + bound_params]
-                             + (["mem: [int]int", "mem__old: [int]int"] if needs_mem else []))
-    side_hyps = (["mem == mem__old"] if needs_mem else []) + assumes + disjoint_facts
+    needs_mem = any(re.search(r"\bmemf?(__old)?\b", text) for text in texts)
+    side_scalars = ", ".join([scalar_decl(p) for p in scalars + bound_params]
+                             + (["mem: [int]int", "mem__old: [int]int"] if needs_mem else [])
+                             + (["memf: [int]f32", "memf__old: [int]f32"]
+                                if needs_mem and floats else []))
+    side_hyps = (fresh if needs_mem else []) + assumes + disjoint_facts
 
     def ranges(suffix):
         return " && ".join(f"0 <= {v}{suffix} && {v}{suffix} < {grid[v]}" for v in grid_names)
@@ -1731,9 +2064,15 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     if any(a.kind == "atomic" for a in inl_stores):
         notes.append("tl.atomic_add 只验证内存安全：越界，以及与非原子读写之间没有冲突；"
                      "原子写入的指针的最终内容与原子操作的返回值不在验证范围内。")
-    if overflow:
+    if overflow == "f32":
+        notes.append("溢出检查按 f32 进行：每个浮点运算的结果都必须是有限值"
+                     "（不能溢出成无穷，也不能是 NaN）。")
+    elif overflow:
         notes.append(f"溢出检查按 {overflow} 范围进行：每个算术运算的结果都必须在范围内，"
                      f"保证机器上的回绕值与这里的数学整数一致。")
+    if floats:
+        notes.append("f32 指针按 IEEE 754 单精度建模：+ - * / 就近舍入，比较遇 NaN 为假；"
+                     "tl.maximum / tl.minimum 按 maxNum / minNum（只有一个操作数是 NaN 时返回另一个）。")
     notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in pointers:
         if ptr not in sizes:
@@ -1749,13 +2088,16 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
 
 
 def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
-                  overflow: bool = False):
+                  overflow=False):
     """翻译并验证一个 Triton 内核，返回 (合并后的 Report, TritonProgram)。
 
     lock 给出时先核对规约 hash，不一致直接抛 SpecLockError。
-    overflow=True 时强制打开 int32 溢出检查（内核 docstring 里写了 overflow: 也会打开）。
+    overflow=True 时强制打开 int32 溢出检查；也可以给 "int32" / "int64" / "f32"。
+    内核 docstring 里写了 overflow: 也会打开。
     """
-    program = translate_triton(source, overflow="int32" if overflow else None)
+    if overflow is True:
+        overflow = "int32"
+    program = translate_triton(source, overflow=overflow or None)
     spec_version = triton_spec_hash(program.spec)
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
@@ -1772,7 +2114,10 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
                 failed = _failed_assert(program.traces.get(name, []), r.counterexample)
                 if failed:
                     label, src = failed
-                    if label == "溢出":
+                    if label == "浮点溢出":
+                        kind = "overflow"
+                        desc = f"[{name}] 浮点运算结果不是有限值（溢出成无穷或产生 NaN）"
+                    elif label == "溢出":
                         kind = "overflow"
                         desc = (f"[{name}] {program.overflows.get(name)} 溢出："
                                 f"算术结果可能超出机器整数范围")

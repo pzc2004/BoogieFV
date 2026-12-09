@@ -5,17 +5,50 @@
   sat     → 存在反例，返回模型作为反例输入；
   unknown → 求解器无法判定（超时或超出可判定片段），按拒收处理。
 
-自由变量按类型环境声明：int → Int，map → (Array Int Int)，可嵌套。
+自由变量按类型环境声明：int → Int，bvN → 位向量，f32 → (_ FloatingPoint 8 24)，
+map → 数组，可嵌套。
+
+f32 按 IEEE 754 单精度精确建模：+ - * / 用 SMT-LIB 的浮点理论、就近舍入（roundTiesToEven），
+可以溢出成无穷或产生 NaN；比较遇到 NaN 为假，== 按 IEEE 语义（NaN 不等于自身）。
 """
+import re
+from fractions import Fraction
+
 import z3
 
-from .ast_nodes import (And, BinOp, BoolLit, BoolVar, Cmp, Imp, Not, Num, Or,
-                      Quantifier, Select, Store, Var, free_vars, split_map_type)
+from .ast_nodes import (And, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred, Imp, Not,
+                      Num, Or, Quantifier, Select, Store, Var, free_vars, split_map_type)
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
 BV_CMP = {"<": "bvslt", "<=": "bvsle", ">": "bvsgt", ">=": "bvsge", "==": "=", "!=": "distinct"}
 BV_BINOP = {"+": "bvadd", "-": "bvsub", "*": "bvmul"}
+FP_CMP = {"<": "fp.lt", "<=": "fp.leq", ">": "fp.gt", ">=": "fp.geq", "==": "fp.eq"}
+FP_BINOP = {"+": "fp.add", "-": "fp.sub", "*": "fp.mul", "/": "fp.div"}
+FLOAT_SORT = "(_ FloatingPoint 8 24)"
+
+
+def float_smt(text: str, bits: int = None) -> str:
+    """f32 字面量的 SMT-LIB 文本：十进制写法按就近舍入取 32 位单精度；给出位模式时按位模式取值。"""
+    if bits is not None:
+        return f"(fp #b{bits >> 31} #b{(bits >> 23) & 0xff:08b} #b{bits & 0x7fffff:023b})"
+    value = Fraction(text)
+    magnitude = (f"{value.numerator}.0" if value.denominator == 1
+                 else f"(/ {value.numerator}.0 {value.denominator}.0)")
+    real = f"(- {magnitude})" if value < 0 else magnitude
+    return f"((_ to_fp 8 24) RNE {real})"
+
+
+def float_text(value) -> str:
+    """把 Z3 模型里的 f32 值写成十进制：最短的、能还原出同一个 f32 的写法。"""
+    text = str(value).strip()
+    if text in ("NaN", "+oo", "-oo"):
+        return {"NaN": "NaN", "+oo": "inf", "-oo": "-inf"}[text]
+    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)(?:\*\(2\*\*([+-]?\d+)\))?", text)
+    if m:
+        number = Fraction(m.group(1)) * (Fraction(2) ** int(m.group(2)) if m.group(2) else 1)
+        return repr(float(number))   # 能还原出同一个 f32 的最短十进制
+    return text
 
 
 def smt_sort(ty: str) -> str:
@@ -25,6 +58,8 @@ def smt_sort(ty: str) -> str:
         return "Bool"
     if ty.startswith("bv") and ty[2:].isdigit():
         return f"(_ BitVec {ty[2:]})"
+    if ty == "f32":
+        return FLOAT_SORT
     parts = split_map_type(ty)
     if parts is None:
         raise ValueError(f"未知类型: {ty}")
@@ -38,6 +73,8 @@ def z3_sort(ty: str):
         return z3.BoolSort()
     if ty.startswith("bv") and ty[2:].isdigit():
         return z3.BitVecSort(int(ty[2:]))
+    if ty == "f32":
+        return z3.Float32()
     key, value = split_map_type(ty)
     return z3.ArraySort(z3_sort(key), z3_sort(value))
 
@@ -46,11 +83,13 @@ def expr_type(e, env: dict) -> str:
     """表达式在类型环境 env 下的类型。整数字面量默认是 int，碰到 bv32 时跟着变成 bv32。"""
     if isinstance(e, Num):
         return "int"
+    if isinstance(e, FloatLit):
+        return "f32"
     if isinstance(e, Var):
         return env.get(e.name, "int")
     if isinstance(e, BinOp):
         types = (expr_type(e.left, env), expr_type(e.right, env))
-        return next((t for t in types if t.startswith("bv")), types[0])
+        return next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
     if isinstance(e, Select):
         parts = split_map_type(expr_type(e.map, env))
         return parts[1] if parts else "int"
@@ -68,8 +107,13 @@ def expr_smt(e, env: dict = None, expect: str = None) -> str:
         return str(e.value) if e.value >= 0 else f"(- {-e.value})"
     if isinstance(e, Var):
         return e.name
+    if isinstance(e, FloatLit):
+        return float_smt(e.text, e.bits)
     if isinstance(e, BinOp):
         ty = expr_type(e, env)
+        if ty == "f32":
+            return (f"({FP_BINOP[e.op]} RNE {expr_smt(e.left, env, ty)}"
+                    f" {expr_smt(e.right, env, ty)})")
         op = BV_BINOP[e.op] if ty.startswith("bv") else e.op
         return f"({op} {expr_smt(e.left, env, ty)} {expr_smt(e.right, env, ty)})"
     if isinstance(e, Select):
@@ -92,9 +136,24 @@ def bexpr_smt(b, env: dict = None) -> str:
         return b.name
     if isinstance(b, Cmp):
         types = (expr_type(b.left, env), expr_type(b.right, env))
-        ty = next((t for t in types if t.startswith("bv")), types[0])
+        ty = next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
+        if ty == "f32":
+            left, right = expr_smt(b.left, env, ty), expr_smt(b.right, env, ty)
+            if b.op == "!=":
+                return f"(not (fp.eq {left} {right}))"
+            return f"({FP_CMP[b.op]} {left} {right})"
         op = (BV_CMP if ty.startswith("bv") else CMP_OP)[b.op]
         return f"({op} {expr_smt(b.left, env, ty)} {expr_smt(b.right, env, ty)})"
+    if isinstance(b, FloatPred):
+        inner = expr_smt(b.expr, env, "f32")
+        if b.kind == "isnan":
+            return f"(fp.isNaN {inner})"
+        if b.kind == "isinf":
+            return f"(fp.isInfinite {inner})"
+        return f"(and (not (fp.isNaN {inner})) (not (fp.isInfinite {inner})))"
+    if isinstance(b, BitsEq):
+        left, right = expr_smt(b.left, env, "f32"), expr_smt(b.right, env, "f32")
+        return f"(= ((_ to_ieee_bv) {left}) ((_ to_ieee_bv) {right}))"
     if isinstance(b, And):
         return f"(and {bexpr_smt(b.left, env)} {bexpr_smt(b.right, env)})"
     if isinstance(b, Or):
@@ -140,16 +199,17 @@ class VCResult:
         return f"VCResult({self.vc.kind}, {self.status}, {self.counterexample}, {self.reason})"
 
 
-def parse_array_model(text: str):
+def parse_array_model(text: str, conv=int):
     """把 Z3 打印的数组模型解析成 (默认值, {下标: 值})；认不出来的形式返回 None。
 
     认得 K(Int, v)、Store(基数组, 下标, 值) 和 [i -> v, ..., else d]。
+    conv 把元素值的文本换成 Python 值（int / float 文本）。
     """
     text = text.strip()
     try:
         if text.startswith("K(") and text.endswith(")"):
             _, value = text[2:-1].split(",", 1)
-            return int(value), {}
+            return conv(value.strip()), {}
         if text.startswith("Store(") and text.endswith(")"):
             inner = text[6:-1]
             parts, depth, start = [], 0, 0
@@ -164,22 +224,22 @@ def parse_array_model(text: str):
             parts.append(inner[start:])
             if len(parts) != 3:
                 return None
-            base = parse_array_model(parts[0])
+            base = parse_array_model(parts[0], conv)
             if base is None:
                 return None
             default, entries = base
             entries = dict(entries)
-            entries[int(parts[1])] = int(parts[2])
+            entries[int(parts[1])] = conv(parts[2].strip())
             return default, entries
         if text.startswith("[") and text.endswith("]"):
             default, entries = None, {}
             for item in text[1:-1].split(","):
                 item = item.strip()
                 if item.startswith("else "):
-                    default = int(item[5:])
+                    default = conv(item[5:].strip())
                 elif "->" in item:
                     index, value = item.split("->")
-                    entries[int(index)] = int(value)
+                    entries[int(index)] = conv(value.strip())
                 else:
                     return None
             return (default, entries) if default is not None else None
@@ -207,8 +267,13 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
         if ty.startswith("bv") and ty[2:].isdigit():
             counterexample[name] = value.as_signed_long()
             continue
+        if ty == "f32":
+            counterexample[name] = float_text(value)
+            continue
         text = str(value)
-        parsed = parse_array_model(text) if len(text) <= 160 else None
+        parts = split_map_type(ty)
+        conv = float_text if parts and parts[1] == "f32" else int
+        parsed = parse_array_model(text, conv) if len(text) <= 160 else None
         if parsed is None:
             counterexample[name] = text[:160]
         else:
@@ -217,15 +282,32 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
     return counterexample
 
 
+# 浮点理论下 Z3 的默认求解器时快时慢（同一公式、同一种子也会一次 0.3 秒、一次超时），
+# 所以含浮点的 VC 超时后换策略和种子再试。每一项是 (策略, 随机种子)。
+FP_RETRIES = [(None, 0), (("simplify", "solve-eqs", "smt"), 0), (None, 7)]
+RETRY_TIMEOUT_MS = 4000   # 重试时每次最多 4 秒：能解出来的通常 1 秒内就解出来了
+
+
+def _run(script: str, timeout_ms: int, tactic=None, seed: int = 0):
+    solver = z3.Then(*tactic).solver() if tactic else z3.Solver()
+    solver.set("timeout", timeout_ms)
+    solver.set("random_seed", seed)
+    solver.add(z3.parse_smt2_string(script))
+    return solver, solver.check()
+
+
 def solve_vc(vc: VC, timeout_ms: int = 10000, refine_with=None, decls=None) -> VCResult:
     """refine_with：可选的附加约束（通常是前条件）。
     找到反例后，带上它再解一次，让反例尽量落在满足前条件的输入上；
     附加约束下不可解时保留原反例，并把 precondition_satisfied 标成 False。"""
     script = vc_script(vc, decls=decls)
-    solver = z3.Solver()
-    solver.set("timeout", timeout_ms)
-    solver.add(z3.parse_smt2_string(script))
-    result = solver.check()
+    attempts = FP_RETRIES if FLOAT_SORT in script else [(None, 0)]
+    solver = result = None
+    for i, (tactic, seed) in enumerate(attempts):
+        limit = timeout_ms if i == 0 else min(timeout_ms, RETRY_TIMEOUT_MS)
+        solver, result = _run(script, limit, tactic, seed)
+        if result != z3.unknown:
+            break
     if result == z3.unsat:
         return VCResult(vc, "valid")
     if result == z3.sat:
