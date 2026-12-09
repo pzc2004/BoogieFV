@@ -8,6 +8,7 @@ def inplace_add_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     const: BLOCK_SIZE = 128
     size: x_ptr = n_elements
     size: y_ptr = n_elements
+    disjoint: x_ptr y_ptr
     assumes: n_elements >= 0
     assumes: n_elements <= n_programs0 * 128
     ensures: not mask or read(x_ptr, offsets) == x + read(y_ptr, offsets)

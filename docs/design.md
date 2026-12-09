@@ -54,7 +54,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示，循环体内不能有 `tl.store`）；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词；
-- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些；
@@ -156,7 +156,9 @@ procedure add2d_kernel_cover_1(..., M: int, N: int, n_programs0: int, n_programs
 
 循环翻译成 Boogie++ 的 `while`，不变式来自 docstring 的 `invariant:` 行。前端另外自动补进三类在循环里不变的事实：循环之前定义且循环里不改写的变量的定义式、循环体不改写的前条件、布尔 tile 的 0/1 范围。旁条件不重放循环体，所以循环体内不能写入，循环里赋值的变量也不能用在循环之后的地址或掩码里。
 
-不在证明范围内：不同指针参数指向互不重叠的内存（启动假设）；Triton 编译器把内核编译成 PTX 的正确性；二维内核的步长是 `const:` 固定的具体值（符号步长下地址是非线性约束）。
+所有指针共用一张内存图，地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
+
+不在证明范围内：`disjoint:` 声明的指针区间不重叠（人给的前提）；Triton 编译器把内核编译成 PTX 的正确性；二维内核的步长是 `const:` 固定的具体值（符号步长下地址是非线性约束）。
 
 ## 5. wp 与验证条件
 
@@ -257,7 +259,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 130 个单元测试覆盖：
+现有 140 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -276,6 +278,7 @@ agent 不得修改：
 - Triton 前端：vector add / scale / relu / 原地加法验证通过，运算符写错与无掩码越界被拒收，不支持的语法（循环、除法、缺 `const`、同一路径两次写、缺 `tl.arange`、未知函数）报错；内核体分支、按分支只写一部分、二维 tile 验证通过。
 - 二维 tile：add2d / transpose 验证通过，一维 grid 配二维 tile 验证通过；列区间重叠被不重叠与覆盖性旁条件拒收；裸 `tl.arange`、形状对不上、不支持的下标、缺 `covers` / `tiles`、符号除数报错。
 - 循环：maxpool1d 验证通过（入口、保持、退出三条 VC）；循环次数写错在退出 VC 上失败；缺不变式、循环体内写入、循环变量被赋值、步长非正整数常量、边界依赖循环里会变的量、多个循环没写明循环变量都被拒绝；`all` / `any` 生成式的误用被拒绝。
+- 指针重叠：所有指针共用一张内存图；未声明 `disjoint:` 的指针对按可能重叠处理并生成跨指针旁条件（错位重叠的拷贝被拒收）；声明 `disjoint:`、或用 `assumes` 说明两个指针同基址后通过。
 - 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`；反例里的 map 变量是结构化的 `{else, 下标: 值}`。
 
 ### GPU 对照测试
@@ -293,7 +296,7 @@ agent 不得修改：
 
 ### 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，156 个拒收、34 个前端拒绝、1 个超时、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。
+`tools/mutate.py` 给验证通过的内核注入实现错误，规约不动，逐个跑验证器；`--gpu` 时漏过的变异体再在 GPU 上与参考实现比对。最近一次：193 个变异体，157 个拒收、34 个前端拒绝、2 个漏过（均为等价变异体，GPU 上 0 处不符），输出见 `docs/mutation-output.txt`。
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符。
 
 ### 后续 benchmark

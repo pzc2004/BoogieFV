@@ -4,36 +4,41 @@
 
 ## 演示 1：实现写错，规约正确
 
-规约 hash：`sha256:b844da3e4e92b8942df842b0dc0759c442180b261f0f7fd5d4de2a60a96d9211`
+规约 hash：`sha256:7c9549e3ca0ebf26a79e96d081a3d057e745a49f078c14bd9f802e99a8a8c666`
 
 第 0 轮验证失败，反馈：
 
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:b844da3e4e92b8942df842b0dc0759c442180b261f0f7fd5d4de2a60a96d9211",
+  "spec_version": "sha256:7c9549e3ca0ebf26a79e96d081a3d057e745a49f078c14bd9f802e99a8a8c666",
   "spec_locked": true,
   "failed": [
     {
       "vc_kind": "entry",
       "description": "[add_kernel_lane] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 22,
+      "line": 23,
       "status": "invalid",
       "counterexample": {
         "__lane0": 0,
         "__pid0": 0,
+        "mem": {
+          "else": 12,
+          "-2": 28100,
+          "-1": 1
+        },
         "n_elements": 1,
         "n_programs0": 1,
         "out_ptr": 0,
-        "x_ptr": 0,
-        "y_ptr": 0
+        "x_ptr": -2,
+        "y_ptr": -1
       },
       "precondition_satisfied": true,
       "reason": null
     }
   ],
   "notes": [
-    "不同指针参数指向互不重叠的内存：未验证，作为启动假设。",
+    "disjoint: 声明的指针对（x_ptr 与 y_ptr、x_ptr 与 out_ptr、y_ptr 与 out_ptr）区间不重叠，这是人给的前提；其余指针对按可能重叠处理，跨指针的读写独立与写写不重叠由旁条件证明。",
     "块大小取具体值 128；覆盖性是在这些块大小下证明的。",
     "Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。"
   ]
@@ -45,7 +50,7 @@ agent 的补丁（只改实现）：
 ```diff
 --- before
 +++ after
-@@ -20,3 +20,3 @@
+@@ -21,3 +21,3 @@
      y = tl.load(y_ptr + offsets, mask=mask)
 -    out = x - y  # 规约要求的是 x + y
 +    out = x + y  # 规约要求的是 x + y
@@ -56,14 +61,14 @@ agent 的补丁（只改实现）：
 
 ## 演示 2：规约本身有问题，agent 不能改规约
 
-规约 hash：`sha256:5c4f7b571058062ce9cb4dd63c1a3ecf8ed8949df675ded52c2cd8c7335e55d8`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收：`[oob_kernel_lane] 访存越界：x_ptr 的下标不在 size 声明的范围内`（第 17 行）。
+规约 hash：`sha256:53a5c3e5e1ea29ca4278fb53e49f4d30735b84acb71d911778f36678b38e9fa1`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收：`[oob_kernel_lane] 访存越界：x_ptr 的下标不在 size 声明的范围内`（第 18 行）。
 
 agent 的补丁：
 
 ```diff
 --- before
 +++ after
-@@ -16,3 +16,4 @@
+@@ -17,3 +17,4 @@
      offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 -    x = tl.load(x_ptr + offsets)  # 没有 mask：尾部 lane 会越界
 -    tl.store(out_ptr + offsets, x)
@@ -77,20 +82,25 @@ agent 的补丁：
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:5c4f7b571058062ce9cb4dd63c1a3ecf8ed8949df675ded52c2cd8c7335e55d8",
+  "spec_version": "sha256:53a5c3e5e1ea29ca4278fb53e49f4d30735b84acb71d911778f36678b38e9fa1",
   "spec_locked": true,
   "failed": [
     {
       "vc_kind": "entry",
       "description": "[oob_kernel_lane] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 19,
+      "line": 20,
       "status": "invalid",
       "counterexample": {
         "__lane0": 0,
         "__pid0": 0,
+        "mem": {
+          "else": 9,
+          "-1": 12,
+          "0": 13
+        },
         "n_elements": 0,
         "n_programs0": 1,
-        "out_ptr": 0,
+        "out_ptr": -1,
         "x_ptr": 0
       },
       "precondition_satisfied": true,
@@ -98,7 +108,7 @@ agent 的补丁：
     }
   ],
   "notes": [
-    "不同指针参数指向互不重叠的内存：未验证，作为启动假设。",
+    "disjoint: 声明的指针对（x_ptr 与 out_ptr）区间不重叠，这是人给的前提；其余指针对按可能重叠处理，跨指针的读写独立与写写不重叠由旁条件证明。",
     "块大小取具体值 128；覆盖性是在这些块大小下证明的。",
     "Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。"
   ]
@@ -107,39 +117,41 @@ agent 的补丁：
 
 反例里 `n_elements = 0`、`__lane0 = 0`：这个 lane 不该写，所以后条件不成立。正确做法是改规约，而这必须由人来做。
 
-人工把后条件改成 `not mask or read(out_ptr, offsets) == read(x_ptr, offsets)` 并重新 lock（新 hash `sha256:1a2d559ab1ada8984e52b577a0cbe198e0d0bc53a3d818b7c07e9a8f86d9e929`）之后：PASS。
+人工把后条件改成 `not mask or read(out_ptr, offsets) == read(x_ptr, offsets)` 并重新 lock（新 hash `sha256:7d79d25665aa167aa2988f34dfbd48db5312b5977770652445c24f64aa60a071`）之后：PASS。
 
 ## 演示 3：逐 lane 没错，但 lane 之间互相覆盖
 
-规约 hash：`sha256:b06520608fd7785a8ba0f5e557580a16d87fdb80597d534dc50f082aa0f0f244`。内核是二维逐元素加法，列方向的偏移漏乘了块长。
+规约 hash：`sha256:7a9acbeb190b14cebfe3e8f302ccfdac3dc6da1688951270c8011a90e6eff976`。内核是二维逐元素加法，列方向的偏移漏乘了块长。
 
 逐 lane 过程（`add2d_kernel_lane`）是通过的：每个 lane 自己算的地址和值都对。失败的是两条旁条件——不重叠和覆盖性：
 
 ```json
 {
   "status": "FAIL",
-  "spec_version": "sha256:b06520608fd7785a8ba0f5e557580a16d87fdb80597d534dc50f082aa0f0f244",
+  "spec_version": "sha256:7a9acbeb190b14cebfe3e8f302ccfdac3dc6da1688951270c8011a90e6eff976",
   "spec_locked": true,
   "failed": [
     {
       "vc_kind": "entry",
       "description": "[add2d_kernel_disjoint_1] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 29,
+      "line": 30,
       "status": "invalid",
       "counterexample": {
-        "M": 1,
+        "M": 16,
         "N": 32,
-        "__lane0_1": 0,
-        "__lane0_2": 0,
-        "__lane1_1": 0,
-        "__lane1_2": 1,
+        "__lane0_1": 15,
+        "__lane0_2": 15,
+        "__lane1_1": 1,
+        "__lane1_2": 0,
         "__pid0_1": 0,
         "__pid0_2": 0,
-        "__pid1_1": 31,
-        "__pid1_2": 30,
+        "__pid1_1": 30,
+        "__pid1_2": 31,
         "n_programs0": 1,
         "n_programs1": 32,
-        "out_ptr": 0
+        "out_ptr": -1024,
+        "x_ptr": -2048,
+        "y_ptr": 0
       },
       "precondition_satisfied": true,
       "reason": null
@@ -147,23 +159,25 @@ agent 的补丁：
     {
       "vc_kind": "entry",
       "description": "[add2d_kernel_cover_1] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 29,
+      "line": 30,
       "status": "invalid",
       "counterexample": {
         "M": 1,
-        "N": 32,
+        "N": 18,
         "m": 0,
         "n": 17,
         "n_programs0": 1,
         "n_programs1": 2,
-        "out_ptr": 0
+        "out_ptr": 1024,
+        "x_ptr": -1024,
+        "y_ptr": 0
       },
       "precondition_satisfied": true,
       "reason": null
     }
   ],
   "notes": [
-    "不同指针参数指向互不重叠的内存：未验证，作为启动假设。",
+    "disjoint: 声明的指针对（x_ptr 与 y_ptr、x_ptr 与 out_ptr、y_ptr 与 out_ptr）区间不重叠，这是人给的前提；其余指针对按可能重叠处理，跨指针的读写独立与写写不重叠由旁条件证明。",
     "块大小取具体值 16, 16；覆盖性是在这些块大小下证明的。",
     "二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，SMT 求解器无法判定。",
     "Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。"
@@ -178,7 +192,7 @@ agent 的补丁：
 ```diff
 --- before
 +++ after
-@@ -24,3 +24,3 @@
+@@ -25,3 +25,3 @@
      offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
 -    offs_n = pid_n + tl.arange(0, BLOCK_N)[None, :]  # 漏乘 BLOCK_N：相邻程序的列区间重叠
 +    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]

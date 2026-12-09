@@ -12,6 +12,7 @@ def add2d_kernel(x_ptr, y_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl
     size: x_ptr = 1024
     size: y_ptr = 1024
     size: out_ptr = 1024
+    disjoint: x_ptr y_ptr out_ptr
     assumes: M >= 0 and N >= 0
     assumes: M <= n_programs0 * 16 and N <= n_programs1 * 16
     assumes: M <= 32 and N <= 32

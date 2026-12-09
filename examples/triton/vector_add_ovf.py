@@ -10,6 +10,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     size: x_ptr = n_elements
     size: y_ptr = n_elements
     size: out_ptr = n_elements
+    disjoint: x_ptr y_ptr out_ptr
     assumes: n_elements >= 0
     assumes: n_elements <= n_programs0 * 128
     assumes: n_programs0 <= 16777216

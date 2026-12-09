@@ -11,6 +11,7 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
     const: STRIDE = 32
     size: x_ptr = 1024
     size: out_ptr = 1024
+    disjoint: x_ptr out_ptr
     assumes: M >= 0 and N >= 0
     assumes: M <= n_programs0 * 16 and N <= n_programs1 * 16
     assumes: M <= 32 and N <= 32

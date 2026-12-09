@@ -70,6 +70,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     size: x_ptr = n_elements
     size: y_ptr = n_elements
     size: out_ptr = n_elements
+    disjoint: x_ptr y_ptr out_ptr
     assumes: n_elements >= 0
     assumes: n_elements <= n_programs0 * 128
     ensures: not mask or read(out_ptr, offsets) == read(x_ptr, offsets) + read(y_ptr, offsets)
@@ -85,6 +86,8 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 前端用 Python 标准库 `ast` 解析内核，不依赖 Triton 本身。它引入符号 pid 与符号 lane，把每个 tile 值取成"第 lane 个元素"，于是内核体变成一段标量 Boogie++ 程序；再自动生成三条旁条件——写入地址互不重叠、输出区间被覆盖、同一指针上其他 lane 的写入不影响本 lane 的读取——以及掩码为假时不改写的 frame 条件。逐 lane 过程和旁条件都由同一个 wp/VC/Z3 内核验证。
 
+所有指针共用一张内存图，地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
+
 二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
 
 ```python
@@ -97,6 +100,7 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
     const: STRIDE = 32
     size: x_ptr = 1024
     size: out_ptr = 1024
+    disjoint: x_ptr out_ptr
     assumes: M >= 0 and N >= 0
     assumes: M <= n_programs0 * 16 and N <= n_programs1 * 16
     assumes: M <= 32 and N <= 32
@@ -145,7 +149,7 @@ cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 
 ## 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（9 个内核，193 个变异体）见 `docs/mutation-output.txt`：156 个被验证器给出反例拒收，34 个被前端拒绝，1 个求解器无法判定（按拒收处理），2 个漏过。漏过的两个是等价变异体，在 GPU 上与参考实现比对 0 处不符。
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（9 个内核，193 个变异体）见 `docs/mutation-output.txt`：157 个被验证器给出反例拒收，34 个被前端拒绝，2 个漏过。漏过的两个是等价变异体，在 GPU 上与参考实现比对 0 处不符。
 
 ```bash
 uv run python tools/mutate.py            # 只跑验证器
@@ -181,7 +185,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 初始整数采用数学整数；Boogie++ 另有 `bv32` 类型按 32 位补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
 - 浮点部分优先支持 IEEE 语义、NaN/Inf 与运算顺序问题；通用数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
-- Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；不同指针参数指向互不重叠的内存是未验证的启动假设。
+- Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
 - 验证结论针对 Boogie++ 的形式化模型；模型与真实硬件之间仍需要可信的语义提取。
 
 ## 开发路线
@@ -208,7 +212,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
 
-现有 **130 个单元测试全部通过**。`examples/triton/` 下 13 个内核里 9 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
+现有 **140 个单元测试全部通过**。`examples/triton/` 下 13 个内核里 9 个验证通过，另外 4 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新），被正确拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。多过程、完整 Boogie 兼容层尚未实现；`modifies` 子句在单过程模型下直接报错。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -9,6 +9,7 @@ def scatter_add_kernel(x_ptr, idx_ptr, out_ptr, n_elements, n_vocab, BLOCK_SIZE:
     size: x_ptr = n_elements
     size: idx_ptr = n_elements
     size: out_ptr = n_vocab
+    disjoint: x_ptr idx_ptr out_ptr
     assumes: n_elements >= 0 and n_vocab >= 0
     assumes: n_elements <= n_programs0 * 128
     requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)

@@ -22,7 +22,8 @@ class TestTritonExamples(unittest.TestCase):
         report, program = verify_triton(source("vector_add.py"))
         self.assertEqual(report.status, "PASS")
         self.assertEqual([name for name, _ in program.procedures],
-                         ["add_kernel_lane", "add_kernel_disjoint_1", "add_kernel_cover_1"])
+                         ["add_kernel_lane", "add_kernel_disjoint_1", "add_kernel_cover_1",
+                          "add_kernel_indep_1_1", "add_kernel_indep_2_1"])
 
     def test_scale(self):
         report, _ = verify_triton(source("scale.py"))
@@ -55,7 +56,7 @@ class TestTritonExamples(unittest.TestCase):
 
     def test_notes_list_trust_boundaries(self):
         _, program = verify_triton(source("vector_add.py"))
-        self.assertTrue(any("互不重叠" in note for note in program.notes))
+        self.assertTrue(any("disjoint" in note for note in program.notes))
         self.assertTrue(any("PTX" in note for note in program.notes))
 
 
@@ -70,6 +71,7 @@ ADD2D_DOC = """    const: BLOCK_M = 8
     const: BLOCK_N = 8
     size: x_ptr = 64
     size: out_ptr = 64
+    disjoint: x_ptr out_ptr
     assumes: M >= 0 and N >= 0
     assumes: M <= n_programs0 * 8 and N <= n_programs1 * 8
     assumes: M <= 8 and N <= 8
@@ -93,7 +95,8 @@ class TestTriton2D(unittest.TestCase):
         report, program = verify_triton(source("add2d.py"))
         self.assertEqual(report.status, "PASS")
         self.assertEqual([name for name, _ in program.procedures],
-                         ["add2d_kernel_lane", "add2d_kernel_disjoint_1", "add2d_kernel_cover_1"])
+                         ["add2d_kernel_lane", "add2d_kernel_disjoint_1", "add2d_kernel_cover_1",
+                          "add2d_kernel_indep_1_1", "add2d_kernel_indep_2_1"])
 
     def test_transpose(self):
         report, _ = verify_triton(source("transpose.py"))
@@ -208,7 +211,7 @@ class TestTritonDataDependent(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0].vc.kind, "assert")
         self.assertIn("x_ptr", failed[0].vc.description)
-        self.assertEqual(failed[0].vc.line, 20)   # 去掉 requires 行后 x = tl.load(x_ptr + idx) 的行号
+        self.assertEqual(failed[0].vc.line, 21)   # 去掉 requires 行后 x = tl.load(x_ptr + idx) 的行号
 
     def test_requires_cannot_use_variable_defined_after_a_load(self):
         body = ("    pid = tl.program_id(axis=0)\n"
@@ -227,7 +230,7 @@ class TestTritonSourceLines(unittest.TestCase):
         report, _ = verify_triton(source("oob.py"))
         failed = [r for r in report.results if r.status == "invalid"]
         self.assertEqual(failed[0].vc.kind, "assert")
-        self.assertEqual(failed[0].vc.line, 17)
+        self.assertEqual(failed[0].vc.line, 18)
         self.assertIn("访存越界", failed[0].vc.description)
         self.assertIn("x_ptr", failed[0].vc.description)
 
@@ -235,17 +238,17 @@ class TestTritonSourceLines(unittest.TestCase):
         report, _ = verify_triton(source("vector_add_bug.py"))
         failed = [r for r in report.results if r.status == "invalid"]
         self.assertEqual(failed[0].vc.kind, "entry")
-        self.assertEqual(failed[0].vc.line, 22)
+        self.assertEqual(failed[0].vc.line, 23)
 
     def test_side_conditions_report_the_store(self):
         report, _ = verify_triton(source("add2d_bug.py"))
         failed = [r for r in report.results if r.status == "invalid"]
-        self.assertEqual([r.vc.line for r in failed], [29, 29])
+        self.assertEqual([r.vc.line for r in failed], [30, 30])
 
     def test_independence_reports_the_load(self):
         report, _ = verify_triton(source("scatter_add.py"))
         failed = [r for r in report.results if r.status == "invalid"]
-        self.assertEqual([r.vc.line for r in failed], [23, 23, 22])
+        self.assertEqual([r.vc.line for r in failed], [24, 24, 23])
 
 
 COUNT_DOC = ("    const: BLOCK = 4\n"
@@ -360,7 +363,7 @@ class TestTritonOverflow(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0].vc.kind, "overflow")
         self.assertIn("int32", failed[0].vc.description)
-        self.assertEqual(failed[0].vc.line, 23)   # 去掉两行 requires 后 out = x + y 的行号
+        self.assertEqual(failed[0].vc.line, 24)   # 去掉两行 requires 后 out = x + y 的行号
 
     def test_unbounded_grid_overflows_the_offsets(self):
         text = source("vector_add_ovf.py").replace("    assumes: n_programs0 <= 16777216\n", "")
@@ -369,7 +372,7 @@ class TestTritonOverflow(unittest.TestCase):
         failed = [r for r in report.results if r.status == "invalid"]
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0].vc.kind, "overflow")
-        self.assertEqual(failed[0].vc.line, 20)   # 去掉一行 assumes 后 offsets = pid * BLOCK_SIZE + ... 的行号
+        self.assertEqual(failed[0].vc.line, 21)   # 去掉一行 assumes 后 offsets = pid * BLOCK_SIZE + ... 的行号
 
     def test_flag_turns_the_check_on(self):
         report, _ = verify_triton(source("vector_add.py"), overflow=True)
@@ -385,10 +388,82 @@ class TestTritonOverflow(unittest.TestCase):
                 "    const: BLOCK_SIZE = 128\n", "    const: BLOCK_SIZE = 128\n    overflow: int16\n"))
 
 
+COPY_DOC = ("    const: BLOCK = 8\n"
+            "    size: x_ptr = n\n"
+            "    size: out_ptr = n\n"
+            "    assumes: n >= 0\n"
+            "    assumes: n <= n_programs0 * 8\n"
+            "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n")
+COPY_BODY = ("    pid = tl.program_id(axis=0)\n"
+             "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+             "    mask = offs < n\n"
+             "    x = tl.load(x_ptr + offs, mask=mask)\n"
+             "    tl.store(out_ptr + offs, x, mask=mask)\n")
+SHIFT_BODY = COPY_BODY.replace("tl.store(out_ptr + offs, x, mask=mask)",
+                               "tl.store(out_ptr + offs + 1, x, mask=mask)")
+
+
+class TestTritonAliasing(unittest.TestCase):
+    """所有指针共用一张内存图：指针之间是否重叠由地址决定，不再是启动假设。"""
+
+    def test_undeclared_pair_is_treated_as_maybe_overlapping(self):
+        report, _ = verify_triton(kernel(COPY_BODY, COPY_DOC))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[k_indep_1_1]", failed[0])
+
+    def test_declared_disjoint_passes(self):
+        report, _ = verify_triton(kernel(COPY_BODY, COPY_DOC.replace(
+            "    assumes: n >= 0\n", "    disjoint: x_ptr out_ptr\n    assumes: n >= 0\n")))
+        self.assertEqual(report.status, "PASS")
+
+    def test_in_place_copy_passes_without_disjoint(self):
+        # 不声明 disjoint: 时两个指针可以任意错位重叠：x_ptr = -9、out_ptr = 0 时
+        # lane 9 读的 x[9] 和 lane 0 写的 out[0] 是同一个地址，验证器必须拒收
+        report, _ = verify_triton(kernel(COPY_BODY, COPY_DOC))
+        self.assertEqual(report.status, "FAIL")
+        self.assertIn("[k_indep_1_1]",
+                      [r.vc.description for r in report.results if r.status == "invalid"][0])
+
+    def test_in_place_copy_passes_when_bases_are_equal(self):
+        # 原地拷贝：两个指针指向同一块内存，每个 lane 读的是自己那个地址
+        doc = COPY_DOC.replace("    assumes: n >= 0\n", "    assumes: n >= 0\n    assumes: out_ptr == x_ptr\n")
+        report, _ = verify_triton(kernel(COPY_BODY, doc))
+        self.assertEqual(report.status, "PASS")
+
+    def test_shifted_store_conflicts_with_other_lanes_reads(self):
+        # 写入地址比读取地址大 1：别的 lane 写的就是本 lane 读的，x_ptr 与 out_ptr 重叠时是竞态
+        doc = ("    const: BLOCK = 8\n"
+               "    size: x_ptr = n\n"
+               "    size: out_ptr = n + 1\n"
+               "    assumes: n >= 0\n"
+               "    assumes: n <= n_programs0 * 8\n"
+               "    covers: out_ptr = i + 1 where 0 <= i and i < n\n"
+               "    tiles: i = offs\n"
+               "    ensures: not mask or read(out_ptr, offs + 1) == read(x_ptr, offs)\n")
+        report, _ = verify_triton(kernel(SHIFT_BODY, doc))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[k_indep_1_1]", failed[0])
+
+    def test_disjoint_needs_sizes(self):
+        doc = COPY_DOC.replace("    size: out_ptr = n\n", "    disjoint: x_ptr out_ptr\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(COPY_BODY, doc))
+
+    def test_disjoint_rejects_unknown_pointer(self):
+        doc = COPY_DOC.replace("    assumes: n >= 0\n", "    disjoint: x_ptr y_ptr\n    assumes: n >= 0\n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(COPY_BODY, doc))
+
+
 class TestTritonBranches(unittest.TestCase):
     DOC = ("    const: BLOCK = 8\n"
            "    size: x_ptr = n\n"
            "    size: out_ptr = n\n"
+           "    disjoint: x_ptr out_ptr\n"
            "    assumes: n >= 0\n"
            "    assumes: n <= n_programs0 * 8\n"
            "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n")
@@ -406,7 +481,8 @@ class TestTritonBranches(unittest.TestCase):
         self.assertEqual(report.status, "PASS")
         self.assertEqual([name for name, _ in program.procedures],
                          ["k_lane", "k_disjoint_1", "k_disjoint_1_2", "k_disjoint_2_1",
-                          "k_disjoint_2", "k_cover_1"])
+                          "k_disjoint_2", "k_cover_1",
+                          "k_indep_1_1", "k_indep_1_2", "k_indep_2_1", "k_indep_2_2"])
 
     FIRST_ONLY = ("    ensures: pid != 0 or not mask or read(out_ptr, offs) == read(x_ptr, offs)\n")
 

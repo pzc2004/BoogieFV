@@ -8,6 +8,7 @@ def maxpool1d_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     const: BLOCK = 4
     size: x_ptr = n_elements + 3
     size: out_ptr = n_elements
+    disjoint: x_ptr out_ptr
     assumes: n_elements >= 0
     assumes: n_elements <= n_programs0 * 4
     requires: all(read(x_ptr, offsets + j) >= -2147483648 for j in range(4))

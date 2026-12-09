@@ -6,7 +6,12 @@
 wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证：
   - 不同 (pid, lane) 的写入地址互不相同（否则互相覆盖，逐 lane 结论不成立）；
   - 输出地址空间里的每个地址都被某个 (pid, lane) 写到（覆盖性）；
-  - 同一指针上，其他 lane 的写入地址不等于本 lane 的读取地址（读写独立）。
+  - 其他 lane 的写入地址不等于本 lane 的读取地址（读写独立）。
+
+所有指针共用一张内存图（mem），地址是绝对地址，所以指针之间是否重叠由地址决定，
+不再假设"不同指针指向互不重叠的内存"。disjoint: 声明的指针对按区间不重叠处理
+（这是人给的前提）；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠
+也生成旁条件，证不出来就拒收。
 
 支持的子集：
 - 参数：指针（默认按 _ptr 后缀识别，或用 pointers: 列出）、int 标量、
@@ -18,7 +23,7 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   tl.full、tl.maximum / tl.minimum；规约里可以用 all(条件 for j in range(a, b)) 和
   any(...) 写有界量词。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
-  covers / tiles / overflow / invariant，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+  covers / tiles / overflow / invariant / disjoint，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
@@ -50,6 +55,7 @@ class Access:
     mask: str | None     # 启用条件（Boogie++ 布尔文本），无掩码时为 None
     line: int = 0        # 内核源码里的行号
     path: tuple = ()     # 到达这次访存要经过的分支条件（Boogie++ 布尔文本）
+    offset: str = ""     # 相对指针的偏移（Boogie++ 文本，不含指针参数本身）
 
 
 @dataclass
@@ -65,7 +71,7 @@ class TritonProgram:
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
-             "overflow", "invariant"}
+             "overflow", "invariant", "disjoint"}
 OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),
                    "int64": (-9223372036854775808, 9223372036854775808)}
 BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod"}
@@ -111,7 +117,8 @@ def _uses_two_d(kernel) -> bool:
 
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
-            "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": []}
+            "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": [],
+            "disjoint": []}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -143,6 +150,13 @@ def parse_spec(doc: str) -> dict:
             spec["covers"][name.strip()] = (expr.strip(), cond.strip())
         elif key == "overflow":
             spec["overflow"] = rest
+        elif key == "disjoint":
+            names = rest.replace(",", " ").split()
+            if len(names) < 2:
+                raise TritonError("disjoint: 至少列出两个指针")
+            for i in range(len(names)):
+                for j in range(i + 1, len(names)):
+                    spec["disjoint"].append((names[i], names[j]))
         elif key == "tiles":
             for item in rest.split(","):
                 if "=" not in item:
@@ -298,6 +312,7 @@ class Translator:
         self.defs = {}           # 变量名 -> (定义它的表达式, "int" | "flag")，循环入口处成立
         self.params = set()
         self.poisoned = set()      # 内联重放时跳过的循环里赋值的变量：之后不能用在地址或掩码里
+        self.inline_stores = 0     # 内联重放里已经遇到几次写入
         self.loop_loads = set()    # 被跳过的循环体里读取过的指针
         self.loop_depth = 0
         self.spec_mode = False
@@ -333,10 +348,11 @@ class Translator:
         return f"__t{self.temp}"
 
     def mem(self, ptr):
-        return f"mem_{ptr}"
+        """所有指针共用一张内存图：地址是绝对地址，指针之间是否重叠由地址决定。"""
+        return "mem"
 
     def old_mem(self, ptr):
-        return f"mem_{ptr}__old"
+        return "mem__old"
 
     def declare(self, name):
         if name not in self.declared:
@@ -560,8 +576,8 @@ class Translator:
             text, term_shape = self.eval_arith(term)
             parts.append(text)
             shape = _broadcast(shape, term_shape)
-        index = ptr + "".join(" + " + part for part in parts)
-        return ptr, f"({index})", shape
+        offset = " + ".join(parts)
+        return ptr, f"({ptr} + {offset})", shape, offset
 
     def bounds_assert(self, ptr, index, mask):
         size = self.sizes.get(ptr)
@@ -604,7 +620,7 @@ class Translator:
                 return "0", ()
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
-            ptr, index, index_shape = self.pointer_expr(node.args[0])
+            ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
             mask_node = self.keyword(node, "mask")
             mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
                                 else (None, ()))
@@ -615,9 +631,10 @@ class Translator:
                                   else ("0", ()))
             shape = _broadcast(index_shape, other_shape)
             self.accesses.append(Access("load", ptr, index, mask, self.src_line,
-                                        tuple(self.path_conds)))
+                                        tuple(self.path_conds), offset))
             if self.inline:
-                return "0", shape
+                # 内联重放里读到的值就是 mem[地址]；写过之后再读的值算不出来
+                return ("0" if self.inline_stores else f"mem[{index}]"), shape
             self.bounds_assert(ptr, index, mask)
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
@@ -713,7 +730,7 @@ class Translator:
             raise TritonError("暂不支持循环体内的 tl.store：旁条件无法覆盖循环里的写入")
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
-        ptr, index, index_shape = self.pointer_expr(call.args[0])
+        ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
         if self.inline:
             # 内联重放只需要值的形状：循环里赋值的变量可以出现在值里，不能出现在地址和掩码里
             saved, self.poisoned = self.poisoned, set()
@@ -732,8 +749,9 @@ class Translator:
         if ptr in self.loop_loads:
             raise TritonError(f"循环体内读取了 {ptr}，循环外又写入 {ptr}，无法生成读写独立旁条件")
         self.accesses.append(Access("store", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds)))
+                                    tuple(self.path_conds), offset))
         if self.inline:
+            self.inline_stores += 1
             return
         self.bounds_assert(ptr, index, mask)
         if mask is None:
@@ -1088,6 +1106,16 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
+    disjoint_facts = []
+    for a, b in spec["disjoint"]:
+        for ptr in (a, b):
+            if ptr not in pointers:
+                raise TritonError(f"disjoint: 指向的不是指针参数 {ptr}")
+        if a == b:
+            raise TritonError(f"disjoint: 不能写同一个指针 {a}")
+        if a not in sizes or b not in sizes:
+            raise TritonError(f"disjoint: {a} 和 {b} 都需要先用 size: 声明大小")
+        disjoint_facts.append(f"({a} + {sizes[a]} <= {b} || {b} + {sizes[b]} <= {a})")
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
     # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
     pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True)
@@ -1130,7 +1158,7 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     if overflow is not None and overflow not in OVERFLOW_RANGES:
         raise TritonError(f"overflow: 只支持 int32 / int64，遇到 {overflow!r}")
     pre_texts = [f"0 <= {v} && {v} < {grid[v]}" for v in grid]
-    pre_texts += [f"{probe.mem(ptr)} == {probe.old_mem(ptr)}" for ptr in pointers]
+    pre_texts += ["mem == mem__old"]
     pre_texts += requires + assumes
     body = Translator(pointers, consts, sizes, two_d=two_d,
                       overflow=OVERFLOW_RANGES.get(overflow),
@@ -1149,11 +1177,9 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     grid_names = list(grid)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
     decl = [f"{p}: int" for p in scalars + grid_names + bound_params]
-    for ptr in pointers:
-        decl += [f"{body.mem(ptr)}: [int]int", f"{body.old_mem(ptr)}: [int]int"]
+    decl += ["mem: [int]int", "mem__old: [int]int"]
     pre = [f"0 <= {v} && {v} < {grid[v]}" for v in grid_names]
-    pre += [f"{body.mem(ptr)} == {body.old_mem(ptr)}" for ptr in pointers]
-    pre += requires + assumes
+    pre += ["mem == mem__old"] + requires + assumes + disjoint_facts
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ensures + frames]
@@ -1177,7 +1203,14 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             raise TritonError("要求每条路径上每个指针参数最多写一次")
         inl_paths.append(path)
     inl = inl_paths[0]
-    side_scalars = ", ".join(f"{p}: int" for p in scalars + bound_params)
+    # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
+    # 内存图只在地址依赖读入的数据、或前条件提到内存时才需要声明。
+    texts = [text for path in inl_paths for a in path.accesses
+             for text in (a.index, a.mask or "") + tuple(a.path)] + requires
+    needs_mem = any(re.search(r"\bmem(__old)?\b", text) for text in texts)
+    side_scalars = ", ".join([f"{p}: int" for p in scalars + bound_params]
+                             + (["mem: [int]int", "mem__old: [int]int"] if needs_mem else []))
+    side_hyps = (["mem == mem__old"] if needs_mem else []) + assumes + disjoint_facts
 
     def ranges(suffix):
         return " && ".join(f"0 <= {v}{suffix} && {v}{suffix} < {grid[v]}" for v in grid_names)
@@ -1188,21 +1221,26 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind == "store"]
     inl_loads = [a for path in inl_paths for a in path.accesses if a.kind == "load"]
 
+    def lane_facts(suffix):
+        """内核的前条件是对每个 (pid, lane) 说的：落在范围内就成立。"""
+        return [f"({ranges(suffix)}) ==> ({_rename(r, suffix, grid_names)})" for r in requires]
+
     def guard(a, suffix):
-        """这次写入/读取实际发生的条件：路径条件 && 掩码。"""
+        """这次写入/读取实际发生的条件：路径条件 && 掩码 && 落在声明的缓冲区范围内。"""
         parts = list(a.path) + ([a.mask] if a.mask else [])
+        size = sizes.get(a.ptr)
+        if size is not None:
+            parts.append(f"0 <= {a.index} - {a.ptr} && {a.index} - {a.ptr} < {size}")
         text = " && ".join(f"({part})" for part in parts) if parts else "true"
         return _rename(text, suffix, grid_names)
 
-    # 不重叠：同一条路径上两次写入之间，以及不同路径上的写入之间
+    # 不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)
     for k, a in enumerate(inl_stores, 1):
         for k2, b in enumerate(inl_stores, 1):
-            if a.ptr != b.ptr:
-                continue
             name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
             lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
-            lines += [f"  requires {c};" for c in assumes]
+            lines += [f"  requires {c};" for c in side_hyps + lane_facts("_1") + lane_facts("_2")]
             lines.append(f"  ensures (({differ}) && ({guard(a, '_1')}) && ({guard(b, '_2')}))"
                          f" ==> ({_rename(a.index, '_1', grid_names)} != {_rename(b.index, '_2', grid_names)});")
             lines.append("{ }")
@@ -1218,22 +1256,37 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
         name = f"{kernel.name}_cover_{k0}"
         if ptr in covers:
             addr, cond, free = covers[ptr]
-            extra = "".join(f", {n}: int" for n in free)
-            head = f"procedure {name}({side_scalars}{extra})"
-            req = [f"  requires {cond};"]
-            missing = [n for n in free if n not in spec["tiles"]]
+            hints = {coord: ("expr", spec["tiles"][coord]) if coord in spec["tiles"] else None
+                     for coord in free}
+            missing = [coord for coord, hint in hints.items() if hint is None]
             if missing:
                 raise TritonError(f"covers: 的坐标 {', '.join(missing)} 需要在 tiles: 里"
                                   f"说明它由哪条轴的 tile 铺满")
+        else:
+            size = sizes.get(ptr)
+            if size is None:
+                continue
+            if two_d:
+                raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {ptr} 的输出地址空间")
+            addr, cond, free = "i", f"0 <= i && i < {size}", ["i"]
+            # 偏移形如 程序号 * 块长 + lane 时自动取见证，不需要存在量词
+            tiles = [_tile_offset(a.offset) for _, a in group]
+            canonical = all(t is not None and t == tiles[0] and t[1] == 0 for t in tiles)
+            hints = {"i": ("tile", tiles[0]) if canonical else None}
+        extra = "".join(f", {n}: int" for n in free)
+        head = f"procedure {name}({side_scalars}{extra})"
+        req = [f"  requires {cond};"]
+        if all(hint is not None for hint in hints.values()):
             # 显式见证：坐标 c 落在 pid * A + lane 形式的 tile 偏移上时，取
             # pid = min(c div A, 程序数 - 1)、lane = c - pid * A。这个取法在
             # "存在某个 (pid, lane) 写到 c" 成立时一定能取到，所以断言失败就是真的没覆盖到。
             witness = {}
             decls, setup = [], []
             for coord in free:
-                tile = _tile_offset(inl.arith(_parse_expr(spec["tiles"][coord])))
+                kind, hint = hints[coord]
+                tile = hint if kind == "tile" else _tile_offset(inl.arith(_parse_expr(hint)))
                 if tile is None:
-                    raise TritonError(f"tiles: 的表达式 {spec['tiles'][coord]!r} 必须是"
+                    raise TritonError(f"tiles: 的表达式 {hint!r} 必须是"
                                       f" <程序号> * <常数> + <lane 下标> 的形式")
                 pid_axis, lane_axis, block = tile
                 if pid_axis is None:
@@ -1258,34 +1311,28 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             goals = " || ".join(f"(({_substitute(guard(a, ''), witness)})"
                                 f" && {_substitute(f'{a.index} == {ptr} + ({addr})', witness)})"
                                 for _, a in group)
-            inside = " && ".join([f"0 <= {witness[v]} && {witness[v]} < {grid[v]}" for v in used]
-                                 + [f"({goals})"])
-            lines = [head] + req + [f"  requires {c};" for c in assumes]
+            w_ranges = " && ".join(f"0 <= {witness[v]} && {witness[v]} < {grid[v]}" for v in used)
+            inside = " && ".join([w_ranges, f"({goals})"])
+            w_facts = [f"({w_ranges}) ==> ({_substitute(r, witness)})" for r in requires]
+            lines = [head] + req + [f"  requires {c};" for c in side_hyps + w_facts]
             lines += ["{"] + decls + setup + [f"  assert {inside};", "}"]
         else:
-            size = sizes.get(ptr)
-            if size is None:
-                continue
-            if two_d:
-                raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {ptr} 的输出地址空间")
-            head = f"procedure {name}({side_scalars}, i: int)"
-            req = [f"  requires 0 <= i && i < {size};"]
-            goals = " || ".join(f"(({guard(a, '')}) && {a.index} == {ptr} + i)" for _, a in group)
-            lines = [head] + req + [f"  requires {c};" for c in assumes]
-            lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({goals}));")
+            # 存在量词形式：内核的前条件对范围内每个 (pid, lane) 都成立，并进量词里
+            facts = " && ".join(f"({r})" for r in requires) or "true"
+            goals = " || ".join(f"(({guard(a, '')}) && {a.index} == {ptr} + ({addr}))" for _, a in group)
+            lines = [head] + req + [f"  requires {c};" for c in side_hyps]
+            lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({facts}) && ({goals}));")
             lines.append("{ }")
         procedures.append((name, "\n".join(lines)))
         line_maps[name] = _all_lines("\n".join(lines), first.line)
 
-    # 读写独立：其他 lane（可能走另一条路径）的写入不能命中本 lane 的读取
+    # 读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取
     for li, l in enumerate(inl_loads, 1):
         for k, a in enumerate(inl_stores, 1):
-            if l.ptr != a.ptr:
-                continue
             name = f"{kernel.name}_indep_{li}_{k}"
             lines = [f"procedure {name}({side_scalars}, {', '.join(copies)})",
                      f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
-            lines += [f"  requires {c};" for c in assumes]
+            lines += [f"  requires {c};" for c in side_hyps + lane_facts("_1") + lane_facts("_2")]
             lines.append(f"  ensures (({differ}) && ({guard(l, '_1')}) && ({guard(a, '_2')}))"
                          f" ==> ({_rename(l.index, '_1', grid_names)} != {_rename(a.index, '_2', grid_names)});")
             lines.append("{ }")
@@ -1293,10 +1340,15 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             line_maps[name] = _all_lines("\n".join(lines), l.line)
 
     blocks = [grid[v] for v in grid_names if v.startswith("__lane")]
-    notes = [
-        "不同指针参数指向互不重叠的内存：未验证，作为启动假设。",
-        f"块大小取具体值 {', '.join(blocks)}；覆盖性是在这些块大小下证明的。",
-    ]
+    pairs = {frozenset((a.ptr, b.ptr)) for a in inl_stores for b in inl_loads + inl_stores
+             if a.ptr != b.ptr}
+    if pairs:
+        listed = "、".join(f"{a} 与 {b}" for a, b in spec["disjoint"]) or "无"
+        notes = [f"disjoint: 声明的指针对（{listed}）区间不重叠，这是人给的前提；其余指针对按可能重叠"
+                 f"处理，跨指针的读写独立与写写不重叠由旁条件证明。"]
+    else:
+        notes = ["只访问了一个指针，不涉及指针之间的重叠。"]
+    notes.append(f"块大小取具体值 {', '.join(blocks)}；覆盖性是在这些块大小下证明的。")
     if two_d:
         notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
                      "SMT 求解器无法判定。")
