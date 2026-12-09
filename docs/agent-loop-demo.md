@@ -1,6 +1,6 @@
 # agent 修复闭环演示
 
-演示里的“agent”都是本次会话中的 Claude：根据验证反馈手写补丁，再用 `ScriptedAgent` 注入 `run_loop`。规约先由人确认并 `lock`。反馈里的数组变量（`mem_*`）已略去。
+演示里的“agent”都是本次会话中的 Claude：根据验证反馈手写补丁，再用 `ScriptedAgent` 注入 `run_loop`。规约先由人确认并 `lock`。反馈里的数组变量（`mem_*`）已略去；行号是内核源码行号。
 
 ## 演示 1：实现写错，规约正确
 
@@ -17,7 +17,7 @@
     {
       "vc_kind": "entry",
       "description": "[add_kernel_lane] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 12,
+      "line": 22,
       "status": "invalid",
       "counterexample": {
         "__lane0": 0,
@@ -56,7 +56,7 @@ agent 的补丁（只改实现）：
 
 ## 演示 2：规约本身有问题，agent 不能改规约
 
-规约 hash：`sha256:c2ad60b73e5b2719f4577bbc59338d0d08f7eb49582d85c3ae66a875f29bf2ab`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收。
+规约 hash：`sha256:c2ad60b73e5b2719f4577bbc59338d0d08f7eb49582d85c3ae66a875f29bf2ab`。原内核没有 mask，尾部 lane 越界，第 0 轮被越界 `assert` 拒收：`[oob_kernel_lane] 访存越界：x_ptr 的下标不在 size 声明的范围内`（第 17 行）。
 
 agent 的补丁：
 
@@ -83,7 +83,7 @@ agent 的补丁：
     {
       "vc_kind": "entry",
       "description": "[oob_kernel_lane] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 11,
+      "line": 19,
       "status": "invalid",
       "counterexample": {
         "__lane0": 0,
@@ -124,21 +124,21 @@ agent 的补丁：
     {
       "vc_kind": "entry",
       "description": "[add2d_kernel_disjoint_1] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 0,
+      "line": 29,
       "status": "invalid",
       "counterexample": {
         "M": 1,
         "N": 32,
         "__lane0_1": 0,
         "__lane0_2": 0,
-        "__lane1_1": 1,
-        "__lane1_2": 0,
+        "__lane1_1": 0,
+        "__lane1_2": 1,
         "__pid0_1": 0,
         "__pid0_2": 0,
-        "__pid1_1": 0,
-        "__pid1_2": 1,
+        "__pid1_1": 31,
+        "__pid1_2": 30,
         "n_programs0": 1,
-        "n_programs1": 2,
+        "n_programs1": 32,
         "out_ptr": 0
       },
       "precondition_satisfied": true,
@@ -147,7 +147,7 @@ agent 的补丁：
     {
       "vc_kind": "entry",
       "description": "[add2d_kernel_cover_1] 前条件推出程序的 wp（含最内层不变式入口）",
-      "line": 7,
+      "line": 29,
       "status": "invalid",
       "counterexample": {
         "M": 1,

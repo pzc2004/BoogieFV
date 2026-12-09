@@ -9,9 +9,10 @@
 注意：Triton 3.0 首次运行时会用 setuptools 现场编译一个小扩展，而 setuptools 会读当前目录的
 pyproject.toml。所以在含 pyproject.toml 的目录里直接运行会报错，先 cd 到别的目录再跑。
 
-期望：6 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
+期望：7 个验证通过的内核与参考实现一致；vector_add_bug 的输出与参考不一致；
 oob 内核改写了 n 之后的哨兵元素（越界写入确实发生）；add2d_bug 漏写最后几列，
-漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上。
+漏写的元素个数与"列方向的程序数 + 块长 - 1"对得上；scatter_add 在两个 lane 命中
+同一个下标时丢更新（同一 warp 内先读后写，结果与顺序参考不符）。
 """
 import ctypes
 import importlib.util
@@ -29,6 +30,7 @@ BLOCK_M = BLOCK_N = 16
 STRIDE = 32
 SHAPES = [(0, 0), (1, 1), (15, 17), (16, 16), (17, 17), (18, 18), (20, 5), (5, 20), (32, 32)]
 PAD = 256            # 给越界内核预留的额外空间，避免真的写到未分配显存
+VOCAB = 64           # gather / scatter_add 的表大小
 SENTINEL = -999999
 
 cudart = ctypes.CDLL("libcudart.so")
@@ -114,8 +116,8 @@ def padded(n, rng):
     return random_values(n, rng) + [SENTINEL] * PAD
 
 
-def launch(kernel, args, n):
-    kernel[(triton.cdiv(n, BLOCK),)](*args, n, BLOCK_SIZE=BLOCK)
+def launch(kernel, args, n, *extra):
+    kernel[(triton.cdiv(n, BLOCK),)](*args, n, *extra, BLOCK_SIZE=BLOCK)
     check(cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
 
 
@@ -173,6 +175,36 @@ def run_oob(kernel, n, rng):
     touched = sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
     dx.free(); dout.free()
     return touched
+
+
+def run_gather(kernel, n, rng):
+    table = random_values(VOCAB, rng)
+    idx = [rng.randrange(VOCAB) for _ in range(n)]
+    dtable, didx, dout = to_device(table), to_device(idx), to_device(padded(n, rng))
+    launch(kernel, (dtable, didx, dout), n, VOCAB)
+    out = from_device(dout)
+    bad = sum(1 for i in range(n) if out[i] != table[idx[i]])
+    bad += sum(1 for i in range(n, n + PAD) if out[i] != SENTINEL)
+    dtable.free(); didx.free(); dout.free()
+    return bad
+
+
+def scatter_add_collides(kernel, n, rng):
+    """本组随机下标里是否存在两个 lane 命中同一个下标（存在则一定丢更新）。"""
+    return len({rng.randrange(VOCAB) for _ in range(n)}) < n
+
+
+def run_scatter_add(kernel, n, rng):
+    x = random_values(n, rng)
+    idx = [rng.randrange(VOCAB) for _ in range(n)]
+    dx, didx, dout = to_device(x), to_device(idx), to_device([0] * VOCAB)
+    launch(kernel, (dx, didx, dout), n, VOCAB)
+    out = from_device(dout)
+    expected = [0] * VOCAB
+    for i in range(n):
+        expected[idx[i]] += x[i]
+    dx.free(); didx.free(); dout.free()
+    return count_bad(out, expected)
 
 
 def launch2d(kernel, args, M, N):
@@ -234,6 +266,8 @@ CASES = [
     ("add2d", "add2d_kernel", run_add2d, "一致", MATRIX),
     ("transpose", "transpose_kernel", run_transpose, "一致", MATRIX),
     ("add2d_bug", "add2d_kernel", run_add2d, "漏写", MATRIX),
+    ("gather", "gather_kernel", run_gather, "一致", VECTOR),
+    ("scatter_add", "scatter_add_kernel", run_scatter_add, "丢更新", VECTOR),
 ]
 
 
@@ -256,6 +290,10 @@ def main():
             elif expect == "不一致":
                 # n = 0 时没有任何元素可比，错误不会显现
                 ok = (value > 0) if n > 0 else (value == 0)
+                shown = f"{value} 处不符"
+            elif expect == "丢更新":
+                # 下标互不相同时与顺序参考一致；有重复下标时同一 warp 里先读后写，必丢更新
+                ok = (value > 0) if scatter_add_collides(kernel, n, random.Random(n)) else (value == 0)
                 shown = f"{value} 处不符"
             elif expect == "漏写":
                 expected = missing_elements(n)
