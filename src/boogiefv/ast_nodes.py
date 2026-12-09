@@ -23,7 +23,7 @@ class Var(Expr):
 
 @dataclass
 class BinOp(Expr):
-    op: str  # '+' | '-' | '*'
+    op: str  # '+' | '-' | '*' | 'div' | 'mod'
     left: Expr
     right: Expr
 

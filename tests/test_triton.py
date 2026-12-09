@@ -59,6 +59,131 @@ class TestTritonExamples(unittest.TestCase):
         self.assertTrue(any("PTX" in note for note in program.notes))
 
 
+def kernel2d(body, doc, signature="x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr"):
+    return ("import triton\nimport triton.language as tl\n\n\n"
+            "@triton.jit\n"
+            f"def k({signature}):\n"
+            f'    """triton-fv\n{doc}"""\n' + body)
+
+
+ADD2D_DOC = """    const: BLOCK_M = 8
+    const: BLOCK_N = 8
+    size: x_ptr = 64
+    size: out_ptr = 64
+    assumes: M >= 0 and N >= 0
+    assumes: M <= n_programs0 * 8 and N <= n_programs1 * 8
+    assumes: M <= 8 and N <= 8
+    covers: out_ptr = m * 8 + n where 0 <= m and m < M and 0 <= n and n < N
+    tiles: m = offs_m, n = offs_n
+    ensures: not mask or read(out_ptr, offs_m * 8 + offs_n) == read(x_ptr, offs_m * 8 + offs_n)
+"""
+
+ADD2D_BODY = """    pid_m = tl.program_id(axis=0)
+    pid_n = tl.program_id(axis=1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    mask = (offs_m < M) and (offs_n < N)
+    x = tl.load(x_ptr + offs_m * 8 + offs_n, mask=mask)
+    tl.store(out_ptr + offs_m * 8 + offs_n, x, mask=mask)
+"""
+
+
+class TestTriton2D(unittest.TestCase):
+    def test_add2d(self):
+        report, program = verify_triton(source("add2d.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([name for name, _ in program.procedures],
+                         ["add2d_kernel_lane", "add2d_kernel_disjoint_1", "add2d_kernel_cover_1"])
+
+    def test_transpose(self):
+        report, _ = verify_triton(source("transpose.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_overlapping_tiles_fail_disjointness_and_coverage(self):
+        report, _ = verify_triton(source("add2d_bug.py"))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 2)
+        self.assertIn("[add2d_kernel_disjoint_1]", failed[0])
+        self.assertIn("[add2d_kernel_cover_1]", failed[1])
+
+    def test_two_d_tile_with_one_d_grid(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]\n"
+                "    offs_n = tl.arange(0, BLOCK_N)[None, :]\n"
+                "    mask = (offs_m < M) and (offs_n < N)\n"
+                "    x = tl.load(x_ptr + offs_m * 8 + offs_n, mask=mask)\n"
+                "    tl.store(out_ptr + offs_m * 8 + offs_n, x, mask=mask)\n")
+        doc = ADD2D_DOC.replace("N <= n_programs1 * 8", "N <= 8")
+        report, _ = verify_triton(kernel2d(body, doc))
+        self.assertEqual(report.status, "PASS")
+
+    def test_coverage_counterexample_is_a_real_hole(self):
+        # 列方向一个程序都没启动，却声明了非空的输出：每个地址都没人写
+        doc = ADD2D_DOC.replace("N <= n_programs1 * 8", "N <= n_programs1 * 8 + 8")
+        report, _ = verify_triton(kernel2d(ADD2D_BODY, doc))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[k_cover_1]", failed[0].vc.description)
+        self.assertEqual(failed[0].counterexample["n_programs1"], 0)
+        self.assertTrue(failed[0].precondition_satisfied)
+
+    def test_notes_mention_fixed_stride(self):
+        _, program = verify_triton(source("transpose.py"))
+        self.assertTrue(any("步长" in note for note in program.notes))
+
+
+class TestTriton2DRejects(unittest.TestCase):
+    def test_bare_arange_in_two_d_kernel_rejected(self):
+        body = ADD2D_BODY.replace("tl.arange(0, BLOCK_M)[:, None]", "tl.arange(0, BLOCK_M)")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+    def test_shape_mismatch_rejected(self):
+        body = ADD2D_BODY.replace("tl.arange(0, BLOCK_N)[None, :]", "tl.arange(0, BLOCK_N)[:, None]")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+    def test_unsupported_subscript_rejected(self):
+        body = ADD2D_BODY.replace("tl.arange(0, BLOCK_N)[None, :]", "tl.arange(0, BLOCK_N)[0, None]")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+    def test_missing_covers_in_two_d_rejected(self):
+        doc = "".join(line for line in ADD2D_DOC.splitlines(keepends=True)
+                      if not line.startswith(("    covers:", "    tiles:")))
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(ADD2D_BODY, doc))
+
+    def test_missing_tiles_rejected(self):
+        doc = "".join(line for line in ADD2D_DOC.splitlines(keepends=True)
+                      if not line.startswith("    tiles:"))
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(ADD2D_BODY, doc))
+
+    def test_tiles_not_matching_the_kernel_rejected(self):
+        # 两个程序号都取 axis=0：列方向没有独立的程序号，tiles: 的提示对不上
+        body = ADD2D_BODY.replace("tl.program_id(axis=1)", "tl.program_id(axis=0)")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+    def test_tiles_for_unknown_coordinate_rejected(self):
+        doc = ADD2D_DOC.replace("tiles: m = offs_m, n = offs_n", "tiles: m = offs_m, k = offs_n")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(ADD2D_BODY, doc))
+
+    def test_program_id_axis_two_rejected(self):
+        body = ADD2D_BODY.replace("tl.program_id(axis=1)", "tl.program_id(axis=2)")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+    def test_symbolic_divisor_rejected(self):
+        body = ADD2D_BODY.replace("offs_m * 8 + offs_n", "offs_m * 8 + offs_n % N")
+        with self.assertRaises(TritonError):
+            verify_triton(kernel2d(body, ADD2D_DOC))
+
+
 class TestTritonRejects(unittest.TestCase):
     def test_loop_rejected(self):
         body = ("    pid = tl.program_id(axis=0)\n"

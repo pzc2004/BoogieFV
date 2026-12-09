@@ -97,6 +97,10 @@ def _type_of(expr, declared: dict) -> str:
         for side in (expr.left, expr.right):
             if _type_of(side, declared) != "int":
                 raise ParseError("算术运算的操作数必须是 int")
+        if expr.op in ("div", "mod"):
+            divisor = expr.right
+            if not (isinstance(divisor, Num) and divisor.value > 0):
+                raise ParseError(f"{expr.op} 的除数必须是正整数常量（符号除数会超出线性整数算术）")
         return "int"
     if isinstance(expr, Select):
         ty = _type_of(expr.map, declared)

@@ -77,6 +77,38 @@ class TestCore(unittest.TestCase):
                "{ if ((x > 0) && (y > 0)) { z := 1; } else { z := 0; } }")
         self.assertEqual(verify_source(src).status, "PASS")
 
+    def test_div_and_mod(self):
+        src = ("procedure split(n: int) returns (q: int, r: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures q * 4 + r == n;\n"
+               "  ensures 0 <= r && r < 4;\n"
+               "{ q := n div 4; r := n mod 4; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+
+    def test_div_wrong_divisor_fails(self):
+        src = ("procedure split(n: int) returns (q: int, r: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures q * 4 + r == n;\n"
+               "{ q := n div 8; r := n mod 4; }")
+        self.assertEqual(verify_source(src).status, "FAIL")
+
+    def test_symbolic_divisor_rejected(self):
+        src = ("procedure half(n: int, d: int) returns (q: int)\n"
+               "  requires d > 0;\n"
+               "  ensures true;\n"
+               "{ q := n div d; }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_nonpositive_divisor_rejected(self):
+        for divisor in ("0", "-2"):
+            src = ("procedure half(n: int) returns (q: int)\n"
+                   "  requires true;\n"
+                   "  ensures true;\n"
+                   f"{{ q := n div {divisor}; }}")
+            with self.assertRaises(ParseError):
+                verify_source(src)
+
     def test_while_without_invariant_rejected(self):
         src = ("procedure f(x: int)\n"
                "  requires x >= 0;\n"

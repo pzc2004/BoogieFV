@@ -9,7 +9,8 @@ from .ast_nodes import And, BinOp, BoolLit, Cmp, Not, Num, Or, Var
 
 KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
-            "assume", "havoc", "invariant", "int", "bool", "forall", "exists"}
+            "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
+            "div", "mod"}
 
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+|//[^\n]*)                       # 空白与注释
@@ -121,7 +122,7 @@ class Parser:
         right = self.parse_aexpr()
         return Cmp(op, left, right)
 
-    # ---- 算术表达式：+ - > * > 一元负号/括号 ----
+    # ---- 算术表达式：+ - > * div mod > 一元负号/括号 ----
 
     def parse_aexpr(self):
         left = self.parse_term()
@@ -132,9 +133,9 @@ class Parser:
 
     def parse_term(self):
         left = self.parse_factor()
-        while self.peek()[1] == "*":
-            self.next()
-            left = BinOp("*", left, self.parse_factor())
+        while self.peek()[1] in ("*", "div", "mod"):
+            op = self.next()[1]
+            left = BinOp(op, left, self.parse_factor())
         return left
 
     def parse_factor(self):

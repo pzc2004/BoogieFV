@@ -58,15 +58,16 @@ def boogie_spec_hash(program: Program) -> str:
 
 def triton_spec_hash(spec: dict) -> str:
     """Triton 规约来自 docstring：压缩空白后序列化，改排版不算改规约。"""
-    normalized = {}
-    for key, value in spec.items():
-        if isinstance(value, list):
-            normalized[key] = [" ".join(x.split()) for x in value]
-        elif isinstance(value, dict):
-            normalized[key] = {k: (" ".join(v.split()) if isinstance(v, str) else v)
-                               for k, v in value.items()}
-        else:
-            normalized[key] = value
+    def squeeze(value):
+        if isinstance(value, str):
+            return " ".join(value.split())
+        if isinstance(value, (list, tuple)):
+            return [squeeze(v) for v in value]
+        if isinstance(value, dict):
+            return {k: squeeze(v) for k, v in value.items()}
+        return value
+
+    normalized = {key: squeeze(value) for key, value in spec.items()}
     payload = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

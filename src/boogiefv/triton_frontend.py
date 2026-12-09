@@ -1,21 +1,25 @@
 """Triton 子集前端：把 @triton.jit 内核翻译成 Boogie++ 的逐 lane 过程与旁条件。
 
 思路：一个 Triton 内核对所有 lane 的行为是"同一个标量程序作用在不同的 lane 下标上"。
-所以前端引入一个符号 lane（以及符号 pid），把 tile 值都取成"第 lane 个元素"，
-内核体就变成一段标量代码，可以直接交给 Boogie++ 的 wp/VC/Z3 验证。
-"所有 lane 合起来也对"由自动生成的旁条件保证：
-  - 不同 (pid, lane) 的写入下标互不相同（否则互相覆盖，逐 lane 结论不成立）；
-  - 输出区间里的每个下标都被某个 (pid, lane) 写到（覆盖性）；
-  - 同一指针上，其他 lane 的写入不会影响本 lane 的读取（读写独立）。
+所以前端引入符号化的程序号（__pid0/__pid1）和 lane 下标（__lane0/__lane1），把 tile 值
+都取成"第 (lane0, lane1) 个元素"，内核体就变成一段标量代码，可以直接交给 Boogie++ 的
+wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证：
+  - 不同 (pid, lane) 的写入地址互不相同（否则互相覆盖，逐 lane 结论不成立）；
+  - 输出地址空间里的每个地址都被某个 (pid, lane) 写到（覆盖性）；
+  - 同一指针上，其他 lane 的写入地址不等于本 lane 的读取地址（读写独立）。
 
-v1 支持的子集：
+支持的子集：
 - 参数：指针（默认按 _ptr 后缀识别，或用 pointers: 列出）、int 标量、
   tl.constexpr 常量（必须用 const: 给出具体值，覆盖性证明需要）。
 - 语句：赋值、if/else、tl.load、tl.store、tl.where、pass。
-- 表达式：+ - *、一元负号、比较、and/or/not、tl.program_id(axis=0)、tl.arange(0, BLOCK)。
-- 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers，
-  其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
-- 每个指针参数最多写一次；旁条件生成要求内核体没有分支（逐 lane 过程本身允许 if/else）。
+- 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
+  tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标。
+- 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
+  covers / tiles，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+- 每个指针参数最多写一次；旁条件生成要求内核体没有分支。
+- 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
+  SMT 求解器判不了。二维的覆盖性还要用 covers: 声明输出地址空间、用 tiles: 说明每个
+  坐标由哪条轴的 tile 铺满（覆盖性里的存在量词由它给出显式见证）。
 """
 import ast
 import re
@@ -46,8 +50,8 @@ class TritonProgram:
     spec: dict = field(default_factory=dict)         # docstring 里解析出的规约
 
 
-SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers"}
-BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}
+SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles"}
+BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod"}
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
 
@@ -79,9 +83,18 @@ def find_kernel(tree) -> ast.FunctionDef:
     return kernels[0]
 
 
+def _uses_two_d(kernel) -> bool:
+    """内核里出现了带下标的 tl.arange（[:, None] / [None, :]）就算二维。"""
+    for node in ast.walk(kernel):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call) \
+                and _func_name(node.value.func) == "tl.arange":
+            return True
+    return False
+
+
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
-            "pointers": None}
+            "pointers": None, "covers": {}, "tiles": {}}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -98,38 +111,94 @@ def parse_spec(doc: str) -> dict:
             name, expr = rest.split("=", 1)
             name, expr = name.strip(), expr.strip()
             spec[key][name] = int(expr) if key == "const" else expr
+        elif key == "covers":
+            if "=" not in rest or " where " not in rest:
+                raise TritonError("covers: 行需要写成 <指针> = <地址表达式> where <下标范围>")
+            lhs, cond = rest.split(" where ", 1)
+            name, expr = lhs.split("=", 1)
+            spec["covers"][name.strip()] = (expr.strip(), cond.strip())
+        elif key == "tiles":
+            for item in rest.split(","):
+                if "=" not in item:
+                    raise TritonError("tiles: 行需要写成 <坐标> = <tile 偏移>, ...")
+                name, expr = item.split("=", 1)
+                spec["tiles"][name.strip()] = expr.strip()
         else:
             spec["pointers"] = rest.replace(",", " ").split()
     return spec
 
 
-class Translator:
-    """把内核体翻译成 Boogie++ 语句；inline=True 时不产生语句，只记录展开后的表达式。"""
+def _is_full_slice(node) -> bool:
+    return (isinstance(node, ast.Slice) and node.lower is None
+            and node.upper is None and node.step is None)
 
-    def __init__(self, pointers, consts, sizes, inline=False):
+
+def _is_none(node) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _subscript_axis(slice_node) -> int:
+    """[:, None] 标第 0 维，[None, :] 标第 1 维。"""
+    if isinstance(slice_node, ast.Tuple) and len(slice_node.elts) == 2:
+        first, second = slice_node.elts
+        if _is_full_slice(first) and _is_none(second):
+            return 0
+        if _is_none(first) and _is_full_slice(second):
+            return 1
+    raise TritonError("下标只支持 [:, None]（第 0 维）和 [None, :]（第 1 维）")
+
+
+def _broadcast(a: tuple, b: tuple) -> tuple:
+    """按 NumPy 规则右对齐广播；形状里放的是长度文本，只用于比较。"""
+    n = max(len(a), len(b))
+    pa = (1,) * (n - len(a)) + a
+    pb = (1,) * (n - len(b)) + b
+    out = []
+    for x, y in zip(pa, pb):
+        if x == y or y == 1:
+            out.append(x)
+        elif x == 1:
+            out.append(y)
+        else:
+            raise TritonError(f"形状无法广播：{a} 与 {b}")
+    return tuple(out)
+
+
+def _free_names(node) -> list:
+    return sorted({n.id for n in ast.walk(node) if isinstance(n, ast.Name)})
+
+
+class Translator:
+    """把内核体翻译成 Boogie++ 语句；inline=True 时不产生语句，只记录展开后的表达式。
+
+    每个 tile 值都表示成"第 (lane0, lane1) 个元素"的标量表达式，同时记下形状，
+    用来检查广播是否合法。
+    """
+
+    def __init__(self, pointers, consts, sizes, inline=False, two_d=False):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
         self.inline = inline
+        self.two_d = two_d
         self.spec_mode = False
         self.stmts = []
-        self.env = {}          # Python 名字 -> (Boogie++ 文本, 'int' | 'flag' | 'formula')
+        self.env = {}          # Python 名字 -> (Boogie++ 文本, 'int' | 'flag' | 'formula', 形状)
         self.declared = set()
         self.temp = 0
         self.accesses = []
-        self.block = None      # tl.arange 的上界文本
+        self.grid = {}         # 网格变量名 -> 上界文本（__pid{k} / __lane{k}）
 
     # ---- 环境 ----
 
     def setup(self, params):
         for name in params:
-            if name in self.consts:
-                self.env[name] = (str(self.consts[name]), "int")
-            else:
-                self.env[name] = (name, "int")
+            text = str(self.consts[name]) if name in self.consts else name
+            self.env[name] = (text, "int", ())
         # 前端引入的符号量：程序号、lane 下标、启动的程序数
-        for name in ("__pid", "__lane", "n_programs"):
-            self.env.setdefault(name, (name, "int"))
+        for name in ("__pid0", "__pid1", "__lane0", "__lane1",
+                     "n_programs0", "n_programs1"):
+            self.env.setdefault(name, (name, "int", ()))
 
     def emit(self, line):
         if self.spec_mode:
@@ -164,42 +233,84 @@ class Translator:
             return self.env[node.id][1] in ("flag", "formula")
         return False
 
-    # ---- 表达式 ----
+    # ---- 算术表达式：返回 (文本, 形状) ----
 
-    def arith(self, node) -> str:
+    def eval_arith(self, node):
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool) or not isinstance(node.value, int):
                 raise TritonError(f"算术表达式中不支持常量 {node.value!r}")
-            return str(node.value)
+            return str(node.value), ()
         if isinstance(node, ast.Name):
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
-            text, kind = self.env[node.id]
+            text, kind, shape = self.env[node.id]
             if kind != "int":
                 raise TritonError(f"布尔变量 {node.id} 不能用在算术表达式里")
-            return text
+            return text, shape
         if isinstance(node, ast.BinOp):
             op = BIN_OPS.get(type(node.op))
             if op is None:
                 raise TritonError(f"不支持的运算符 {type(node.op).__name__}")
-            return f"({self.arith(node.left)} {op} {self.arith(node.right)})"
+            left, left_shape = self.eval_arith(node.left)
+            right, right_shape = self.eval_arith(node.right)
+            if op in ("div", "mod") and not re.fullmatch(r"[1-9]\d*", right):
+                raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
+            return f"({left} {op} {right})", _broadcast(left_shape, right_shape)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            return f"(-{self.arith(node.operand)})"
+            text, shape = self.eval_arith(node.operand)
+            return f"(-{text})", shape
+        if isinstance(node, ast.Subscript):
+            return self.eval_subscript(node)
         if isinstance(node, ast.Call):
-            return self.call_arith(node)
+            return self.eval_call(node)
         raise TritonError(f"不支持的算术表达式 {ast.dump(node)}")
 
-    def boolean(self, node) -> str:
+    def arith(self, node) -> str:
+        return self.eval_arith(node)[0]
+
+    def eval_subscript(self, node):
+        axis = _subscript_axis(node.slice)
+        value = node.value
+        if isinstance(value, ast.Call) and _func_name(value.func) == "tl.arange":
+            length = self._arange_length(value)
+            return self._lane(axis, length), ((length, 1) if axis == 0 else (1, length))
+        text, shape = self.eval_arith(value)
+        if len(shape) == 1:
+            return text, ((shape[0], 1) if axis == 0 else (1, shape[0]))
+        if len(shape) == 2:
+            return text, ((shape[0], 1) if axis == 0 else (1, shape[1]))
+        raise TritonError("下标只能用在 tile 上")
+
+    def _arange_length(self, call) -> str:
+        if len(call.args) != 2:
+            raise TritonError("tl.arange 需要两个参数")
+        start, end = call.args
+        if not (isinstance(start, ast.Constant) and start.value == 0):
+            raise TritonError("只支持 tl.arange(0, BLOCK)")
+        return self.arith(end)
+
+    def _lane(self, axis: int, length: str) -> str:
+        name = f"__lane{axis}"
+        previous = self.grid.get(name)
+        if previous is None:
+            self.grid[name] = length
+        elif previous != length:
+            raise TritonError(f"第 {axis} 维出现了两个不同的长度：{previous} 与 {length}")
+        return name
+
+    # ---- 布尔表达式：返回 (文本, 形状) ----
+
+    def eval_bool(self, node):
         if isinstance(node, ast.Constant) and isinstance(node.value, bool):
-            return "true" if node.value else "false"
+            return ("true" if node.value else "false"), ()
         if isinstance(node, ast.Name):
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
-            text, kind = self.env[node.id]
+            text, kind, shape = self.env[node.id]
             if kind == "flag":
-                return f"({text} == 1)"
+                return f"({text} == 1)", shape
             if kind == "formula":
-                return text
+                return text, shape
             raise TritonError(f"变量 {node.id} 不是布尔值，不能当条件")
         if isinstance(node, ast.Compare):
             if len(node.ops) != 1:
@@ -207,25 +318,37 @@ class Translator:
             op = CMP_OPS.get(type(node.ops[0]))
             if op is None:
                 raise TritonError(f"不支持的比较运算符 {type(node.ops[0]).__name__}")
-            return f"({self.int_view(node.left)} {op} {self.int_view(node.comparators[0])})"
+            left, left_shape = self.eval_int_view(node.left)
+            right, right_shape = self.eval_int_view(node.comparators[0])
+            return f"({left} {op} {right})", _broadcast(left_shape, right_shape)
         if isinstance(node, ast.BoolOp):
             op = "&&" if isinstance(node.op, ast.And) else "||"
-            return "(" + f" {op} ".join(self.boolean(v) for v in node.values) + ")"
+            parts = [self.eval_bool(v) for v in node.values]
+            shape = ()
+            for _, part_shape in parts:
+                shape = _broadcast(shape, part_shape)
+            return "(" + f" {op} ".join(text for text, _ in parts) + ")", shape
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return f"!({self.boolean(node.operand)})"
+            text, shape = self.eval_bool(node.operand)
+            return f"!({text})", shape
         raise TritonError(f"不支持的布尔表达式 {ast.dump(node)}")
 
-    def int_view(self, node) -> str:
+    def boolean(self, node) -> str:
+        return self.eval_bool(node)[0]
+
+    def eval_int_view(self, node):
         """比较运算的两侧：布尔量按 0/1 整数看待。"""
         if not self.is_bool(node):
-            return self.arith(node)
+            return self.eval_arith(node)
         if isinstance(node, ast.Constant):
-            return "1" if node.value else "0"
+            return ("1" if node.value else "0"), ()
         if isinstance(node, ast.Name):
-            text, kind = self.env[node.id]
+            text, kind, shape = self.env[node.id]
             if kind == "flag":
-                return text
+                return text, shape
         raise TritonError("布尔表达式不能直接参与比较，请先赋给变量")
+
+    # ---- 函数调用 ----
 
     def keyword(self, call, name):
         for kw in call.keywords:
@@ -234,12 +357,31 @@ class Translator:
         return None
 
     def pointer_expr(self, node):
-        """把 p + off 形式的指针表达式拆成 (指针参数, 绝对地址文本)。"""
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            for base, off in ((node.left, node.right), (node.right, node.left)):
-                if isinstance(base, ast.Name) and base.id in self.pointers:
-                    return base.id, f"({base.id} + {self.arith(off)})"
-        raise TritonError(f"指针表达式必须写成 <指针参数> + <偏移>，遇到 {ast.dump(node)}")
+        """把 p + off1 + off2 ... 形式的指针表达式拆成 (指针参数, 绝对地址文本, 形状)。"""
+        terms = []
+
+        def collect(n):
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                collect(n.left)
+                collect(n.right)
+            else:
+                terms.append(n)
+
+        collect(node)
+        bases = [t for t in terms if isinstance(t, ast.Name) and t.id in self.pointers]
+        if len(bases) != 1:
+            raise TritonError(f"指针表达式必须写成 <指针参数> + <偏移>（可多项相加），遇到 {ast.dump(node)}")
+        ptr = bases[0].id
+        shape = ()
+        parts = []
+        for term in terms:
+            if term is bases[0]:
+                continue
+            text, term_shape = self.eval_arith(term)
+            parts.append(text)
+            shape = _broadcast(shape, term_shape)
+        index = ptr + "".join(" + " + part for part in parts)
+        return ptr, f"({index})", shape
 
     def bounds_assert(self, ptr, index, mask):
         size = self.sizes.get(ptr)
@@ -248,28 +390,23 @@ class Translator:
         cond = f"(0 <= {index} - {ptr} && {index} - {ptr} < {size})"
         self.emit(f"assert {cond};" if mask is None else f"assert ({mask}) ==> {cond};")
 
-    def call_arith(self, node) -> str:
+    def eval_call(self, node):
         fname = _func_name(node.func)
         if fname == "tl.arange":
-            if len(node.args) != 2:
-                raise TritonError("tl.arange 需要两个参数")
-            start, end = node.args
-            if not (isinstance(start, ast.Constant) and start.value == 0):
-                raise TritonError("v1 只支持 tl.arange(0, BLOCK)")
-            block = self.arith(end)
-            if self.block is None:
-                self.block = block
-            elif self.block != block:
-                raise TritonError("出现了多个不同的 lane 长度")
-            return "__lane"
+            length = self._arange_length(node)
+            if self.two_d:
+                raise TritonError("二维内核里 tl.arange 必须用 [:, None] 或 [None, :] 标明轴")
+            return self._lane(0, length), (length,)
         if fname == "tl.program_id":
             axis = node.args[0] if node.args else self.keyword(node, "axis")
             if not (isinstance(axis, ast.Constant) and isinstance(axis.value, int)
                     and not isinstance(axis.value, bool)):
                 raise TritonError("tl.program_id 的 axis 必须是整数常量")
-            if axis.value != 0:
-                raise TritonError("v1 只支持 tl.program_id(axis=0)")
-            return "__pid"
+            if axis.value not in (0, 1):
+                raise TritonError("只支持 tl.program_id(axis=0) 和 axis=1")
+            name = f"__pid{axis.value}"
+            self.grid.setdefault(name, f"n_programs{axis.value}")
+            return name, ()
         if fname in ("read", "old_read"):
             if len(node.args) != 2:
                 raise TritonError(f"{fname} 需要 (指针, 偏移) 两个参数")
@@ -278,18 +415,23 @@ class Translator:
                 raise TritonError(f"{fname} 的第一个参数必须是指针参数")
             index = f"({ptr.id} + {self.arith(node.args[1])})"
             mem = self.mem(ptr.id) if fname == "read" else self.old_mem(ptr.id)
-            return f"{mem}[{index}]"
+            return f"{mem}[{index}]", ()
         if fname == "tl.load":
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
-            ptr, index = self.pointer_expr(node.args[0])
+            ptr, index, index_shape = self.pointer_expr(node.args[0])
             mask_node = self.keyword(node, "mask")
-            mask = self.boolean(mask_node) if mask_node is not None else None
+            mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
+                                else (None, ()))
+            if mask is not None:
+                _broadcast(mask_shape, index_shape)
             other_node = self.keyword(node, "other")
-            other = self.arith(other_node) if other_node is not None else "0"
+            other, other_shape = (self.eval_arith(other_node) if other_node is not None
+                                  else ("0", ()))
+            shape = _broadcast(index_shape, other_shape)
             self.accesses.append(Access("load", ptr, index, mask))
             if self.inline:
-                return "0"
+                return "0", shape
             self.bounds_assert(ptr, index, mask)
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
@@ -298,48 +440,53 @@ class Translator:
             else:
                 self.emit(f"if ({mask}) {{ {tmp} := {self.mem(ptr)}[{index}]; }}"
                           f" else {{ {tmp} := {other}; }}")
-            return tmp
+            return tmp, shape
         if fname == "tl.where":
             if len(node.args) != 3:
                 raise TritonError("tl.where 需要 (条件, 真值, 假值)")
-            cond = self.boolean(node.args[0])
-            left = self.arith(node.args[1])
-            right = self.arith(node.args[2])
+            cond, cond_shape = self.eval_bool(node.args[0])
+            left, left_shape = self.eval_arith(node.args[1])
+            right, right_shape = self.eval_arith(node.args[2])
+            shape = _broadcast(_broadcast(left_shape, right_shape), cond_shape)
             if self.inline:
-                return "0"
+                return "0", shape
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
             self.emit(f"if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
-            return tmp
+            return tmp, shape
         raise TritonError(f"不支持的函数调用 {fname}")
 
     # ---- 语句 ----
 
     def assign(self, name, value):
         if self.is_bool(value):
-            text = self.boolean(value)
+            text, shape = self.eval_bool(value)
             if self.inline:
-                self.env[name] = (text, "formula")
+                self.env[name] = (text, "formula", shape)
                 return
             self.declare(name)
             self.emit(f"if ({text}) {{ {name} := 1; }} else {{ {name} := 0; }}")
-            self.env[name] = (name, "flag")
+            self.env[name] = (name, "flag", shape)
             return
-        text = self.arith(value)
+        text, shape = self.eval_arith(value)
         if self.inline:
-            self.env[name] = (text, "int")
+            self.env[name] = (text, "int", shape)
             return
         self.declare(name)
         self.emit(f"{name} := {text};")
-        self.env[name] = (name, "int")
+        self.env[name] = (name, "int", shape)
 
     def store(self, call):
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
-        ptr, index = self.pointer_expr(call.args[0])
-        value = self.arith(call.args[1])
+        ptr, index, index_shape = self.pointer_expr(call.args[0])
+        value, value_shape = self.eval_arith(call.args[1])
+        _broadcast(value_shape, index_shape)
         mask_node = self.keyword(call, "mask")
-        mask = self.boolean(mask_node) if mask_node is not None else None
+        mask, mask_shape = (self.eval_bool(mask_node) if mask_node is not None
+                            else (None, ()))
+        if mask is not None:
+            _broadcast(mask_shape, index_shape)
         self.accesses.append(Access("store", ptr, index, mask))
         if self.inline:
             return
@@ -377,7 +524,7 @@ class Translator:
             return
         if isinstance(node, ast.If):
             if self.inline:
-                raise TritonError("v1 的旁条件生成要求内核体没有分支")
+                raise TritonError("旁条件生成要求内核体没有分支")
             cond = self.boolean(node.test)
             then_text = self.block_text(node.body)
             else_text = self.block_text(node.orelse)
@@ -396,10 +543,38 @@ class Translator:
         raise TritonError(f"不支持的语句 {type(node).__name__}")
 
 
-def _rename(expr: str, pid: str, lane: str) -> str:
-    """把内联表达式里的保留名 __pid/__lane 换成给定名字。"""
-    expr = re.sub(r"\b__pid\b", pid, expr)
-    return re.sub(r"\b__lane\b", lane, expr)
+def _rename(expr: str, suffix: str, names) -> str:
+    """给内联表达式里的网格变量名加后缀，得到另一份副本。"""
+    for name in names:
+        expr = re.sub(r"\b" + re.escape(name) + r"\b", name + suffix, expr)
+    return expr
+
+
+def _tile_offset(expr: str):
+    """把内联后的 tile 偏移拆成 (程序号所在轴, lane 所在轴, 块长)。
+
+    接受 <程序号> * <常数> + <lane 下标>（两种顺序）、<程序号> + <lane 下标>（块长为 1）
+    和单独的 <lane 下标>；程序号所在轴为 None 表示偏移里没有程序号。不是这些形式时返回 None。
+    """
+    m = re.fullmatch(r"\(\(__pid(\d) \* (\d+)\) \+ __lane(\d)\)", expr)
+    if m:
+        return int(m.group(1)), int(m.group(3)), int(m.group(2))
+    m = re.fullmatch(r"\(__lane(\d) \+ \(__pid(\d) \* (\d+)\)\)", expr)
+    if m:
+        return int(m.group(2)), int(m.group(1)), int(m.group(3))
+    m = re.fullmatch(r"\(__pid(\d) \+ __lane(\d)\)", expr)
+    if m:
+        return int(m.group(1)), int(m.group(2)), 1
+    m = re.fullmatch(r"__lane(\d)", expr)
+    if m:
+        return None, int(m.group(1)), 1
+    return None
+
+
+def _substitute(expr: str, mapping: dict) -> str:
+    for name, replacement in mapping.items():
+        expr = re.sub(r"\b" + re.escape(name) + r"\b", replacement, expr)
+    return expr
 
 
 def _parse_expr(text: str):
@@ -415,6 +590,7 @@ def translate_triton(source: str) -> TritonProgram:
     except SyntaxError as e:
         raise TritonError(f"内核源码语法错误：第 {e.lineno} 行 {e.msg}")
     kernel = find_kernel(tree)
+    two_d = _uses_two_d(kernel)
     spec = parse_spec(ast.get_docstring(kernel))
     params = [a.arg for a in kernel.args.args]
     constexprs = [a.arg for a in kernel.args.args if _is_constexpr(a.annotation)]
@@ -426,104 +602,174 @@ def translate_triton(source: str) -> TritonProgram:
     for ptr in spec["size"]:
         if ptr not in pointers:
             raise TritonError(f"size: 指向的不是指针参数 {ptr}")
+    for ptr in spec["covers"]:
+        if ptr not in pointers:
+            raise TritonError(f"covers: 指向的不是指针参数 {ptr}")
     scalars = [p for p in params if p not in consts]
 
-    # 初始环境：只有参数和常量，用来翻译 requires / assumes / size
-    init = Translator(pointers, consts, {})
+    # 初始环境：只有参数和常量，用来翻译 requires / assumes / size / covers
+    init = Translator(pointers, consts, {}, two_d=two_d)
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
     requires = [init.boolean(_parse_expr(text)) for text in spec["requires"]]
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
+    covers = {}
+    for ptr, (addr_text, cond_text) in spec["covers"].items():
+        addr_node, cond_node = _parse_expr(addr_text), _parse_expr(cond_text)
+        # 坐标：既不是内核参数、也不是前端引入的符号量的名字
+        free = list(dict.fromkeys(n for n in _free_names(addr_node) + _free_names(cond_node)
+                                  if n not in init.env and not n.startswith("__")))
+        for name in free:
+            init.env[name] = (name, "int", ())
+        covers[ptr] = (init.arith(addr_node), init.boolean(cond_node), free)
+    for name in spec["tiles"]:
+        if name not in {c for entry in covers.values() for c in entry[2]}:
+            raise TritonError(f"tiles: 里的坐标 {name} 没有出现在任何 covers: 行里")
 
     # 逐 lane 过程
-    body = Translator(pointers, consts, sizes)
+    body = Translator(pointers, consts, sizes, two_d=two_d)
     body.setup(params)
     for stmt in kernel.body:
         body.stmt(stmt)
-    if body.block is None:
-        raise TritonError("v1 需要内核用 tl.arange(0, BLOCK) 定义 lane 空间")
+    grid = body.grid
+    if not any(name.startswith("__lane") for name in grid):
+        raise TritonError("需要内核用 tl.arange 定义 lane 空间")
     stores = [a for a in body.accesses if a.kind == "store"]
     if len({a.ptr for a in stores}) != len(stores):
-        raise TritonError("v1 要求每个指针参数最多写一次")
+        raise TritonError("要求每个指针参数最多写一次")
     body.spec_mode = True
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
     frames = [f"!({a.mask}) ==> ({body.mem(a.ptr)}[{a.index}] == {body.old_mem(a.ptr)}[{a.index}])"
               for a in stores if a.mask is not None]
 
-    block = body.block
-    decl = ", ".join(f"{p}: int" for p in scalars)
-    decl += ", __pid: int, __lane: int, n_programs: int"
+    grid_names = list(grid)
+    bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
+    decl = [f"{p}: int" for p in scalars + grid_names + bound_params]
     for ptr in pointers:
-        decl += f", {body.mem(ptr)}: [int]int, {body.old_mem(ptr)}: [int]int"
-    pre = ["0 <= __lane && __lane < " + block, "0 <= __pid && __pid < n_programs"]
+        decl += [f"{body.mem(ptr)}: [int]int", f"{body.old_mem(ptr)}: [int]int"]
+    pre = [f"0 <= {v} && {v} < {grid[v]}" for v in grid_names]
     pre += [f"{body.mem(ptr)} == {body.old_mem(ptr)}" for ptr in pointers]
     pre += requires + assumes
-    post = ensures + frames
-    main = [f"procedure {kernel.name}_lane({decl})"]
+    main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
-    main += [f"  ensures {c};" for c in post]
+    main += [f"  ensures {c};" for c in ensures + frames]
     main.append("{")
     main.append("\n".join("  " + line for line in body.stmts))
     main.append("}")
 
     procedures = [(f"{kernel.name}_lane", "\n".join(main))]
 
-    # 旁条件：在内联模式下重放一遍，拿到只含参数、__pid、__lane 的下标表达式
-    inl = Translator(pointers, consts, sizes, inline=True)
+    # 旁条件：在内联模式下重放一遍，拿到只含参数和网格变量的地址表达式
+    inl = Translator(pointers, consts, sizes, inline=True, two_d=two_d)
     inl.setup(params)
     for stmt in kernel.body:
         inl.stmt(stmt)
-    side_scalars = ", ".join(f"{p}: int" for p in scalars) + ", n_programs: int"
-    range1 = f"0 <= __pid1 && __pid1 < n_programs && 0 <= __lane1 && __lane1 < {block}"
-    range2 = f"0 <= __pid2 && __pid2 < n_programs && 0 <= __lane2 && __lane2 < {block}"
+    side_scalars = ", ".join(f"{p}: int" for p in scalars + bound_params)
 
-    for k, a in enumerate([x for x in inl.accesses if x.kind == "store"], 1):
-        e1 = _rename(a.index, "__pid1", "__lane1")
-        e2 = _rename(a.index, "__pid2", "__lane2")
-        lines = [f"procedure {kernel.name}_disjoint_{k}({side_scalars}, __pid1: int, __lane1: int,"
-                 " __pid2: int, __lane2: int)",
-                 f"  requires {range1};", f"  requires {range2};"]
+    def ranges(suffix):
+        return " && ".join(f"0 <= {v}{suffix} && {v}{suffix} < {grid[v]}" for v in grid_names)
+
+    copies = [f"{v}_1: int" for v in grid_names] + [f"{v}_2: int" for v in grid_names]
+    differ = " || ".join(f"{v}_1 != {v}_2" for v in grid_names)
+    exists = ", ".join(f"{v}: int" for v in grid_names)
+    inl_stores = [x for x in inl.accesses if x.kind == "store"]
+
+    for k, a in enumerate(inl_stores, 1):
+        e1 = _rename(a.index, "_1", grid_names)
+        e2 = _rename(a.index, "_2", grid_names)
+        lines = [f"procedure {kernel.name}_disjoint_{k}({side_scalars}, {', '.join(copies)})",
+                 f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
         lines += [f"  requires {c};" for c in assumes]
-        lines.append(f"  ensures (__pid1 != __pid2 || __lane1 != __lane2) ==> ({e1} != {e2});")
+        lines.append(f"  ensures (({differ}) && ({_rename(a.mask or 'true', '_1', grid_names)})"
+                     f" && ({_rename(a.mask or 'true', '_2', grid_names)})) ==> ({e1} != {e2});")
         lines.append("{ }")
         procedures.append((f"{kernel.name}_disjoint_{k}", "\n".join(lines)))
 
-        size = sizes.get(a.ptr)
-        if size is not None:
-            lines = [f"procedure {kernel.name}_cover_{k}({side_scalars}, i: int)",
-                     f"  requires 0 <= i && i < {size};"]
-            lines += [f"  requires {c};" for c in assumes]
-            lines.append(f"  ensures exists __pid: int, __lane: int ::"
-                         f" (0 <= __pid && __pid < n_programs && 0 <= __lane && __lane < {block}"
-                         f" && {a.index} == {a.ptr} + i);")
+        if a.ptr in covers:
+            addr, cond, free = covers[a.ptr]
+            extra = "".join(f", {n}: int" for n in free)
+            head = f"procedure {kernel.name}_cover_{k}({side_scalars}{extra})"
+            req = [f"  requires {cond};"]
+            goal = f"{a.index} == {a.ptr} + ({addr})"
+            missing = [n for n in free if n not in spec["tiles"]]
+            if missing:
+                raise TritonError(f"covers: 的坐标 {', '.join(missing)} 需要在 tiles: 里"
+                                  f"说明它由哪条轴的 tile 铺满")
+            # 显式见证：坐标 c 落在 pid * A + lane 形式的 tile 偏移上时，取
+            # pid = min(c div A, 程序数 - 1)、lane = c - pid * A。这个取法在
+            # "存在某个 (pid, lane) 写到 c" 成立时一定能取到，所以断言失败就是真的没覆盖到。
+            witness = {}
+            decls, setup = [], []
+            for name in free:
+                tile = _tile_offset(inl.arith(_parse_expr(spec["tiles"][name])))
+                if tile is None:
+                    raise TritonError(f"tiles: 的表达式 {spec['tiles'][name]!r} 必须是"
+                                      f" <程序号> * <常数> + <lane 下标> 的形式")
+                pid_axis, lane_axis, block = tile
+                if pid_axis is None:
+                    parts = {f"__lane{lane_axis}": name}
+                else:
+                    pvar, lvar = f"__wp{pid_axis}", f"__wl{lane_axis}"
+                    bound = grid[f"__pid{pid_axis}"]
+                    decls += [f"  var {pvar}: int;", f"  var {lvar}: int;"]
+                    setup += [f"  if ({name} < {bound} * {block}) {{ {pvar} := {name} div {block}; }}"
+                              f" else {{ {pvar} := {bound} - 1; }}",
+                              f"  {lvar} := {name} - {pvar} * {block};"]
+                    parts = {f"__pid{pid_axis}": pvar, f"__lane{lane_axis}": lvar}
+                for var, replacement in parts.items():
+                    if var in witness:
+                        raise TritonError(f"tiles: 里 {var} 被两个不同的坐标共用，"
+                                          f"tile 划分与 covers: 声明的地址空间对不上")
+                    witness[var] = replacement
+            used = [v for v in grid_names
+                    if re.search(r"\b" + v + r"\b", a.index + " " + (a.mask or ""))]
+            if any(v not in witness for v in used):
+                raise TritonError(f"tiles: 没有覆盖 {a.ptr} 地址里用到的全部轴")
+            inside = " && ".join([f"0 <= {witness[v]} && {witness[v]} < {grid[v]}" for v in used]
+                                 + [f"({_substitute(a.mask or 'true', witness)})",
+                                    _substitute(goal, witness)])
+            lines = [head] + req + [f"  requires {c};" for c in assumes]
+            lines += ["{"] + decls + setup + [f"  assert {inside};", "}"]
+        else:
+            size = sizes.get(a.ptr)
+            if size is None:
+                continue
+            if two_d:
+                raise TritonError(f"二维内核需要用 covers: 和 tiles: 声明 {a.ptr} 的输出地址空间")
+            head = f"procedure {kernel.name}_cover_{k}({side_scalars}, i: int)"
+            req = [f"  requires 0 <= i && i < {size};"]
+            goal = f"{a.index} == {a.ptr} + i"
+            lines = [head] + req + [f"  requires {c};" for c in assumes]
+            lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({a.mask or 'true'}) && {goal});")
             lines.append("{ }")
-            procedures.append((f"{kernel.name}_cover_{k}", "\n".join(lines)))
+        procedures.append((f"{kernel.name}_cover_{k}", "\n".join(lines)))
 
-    loads = [x for x in inl.accesses if x.kind == "load"]
-    for li, l in enumerate(loads, 1):
-        for k, a in enumerate([x for x in inl.accesses if x.kind == "store"], 1):
+    for li, l in enumerate([x for x in inl.accesses if x.kind == "load"], 1):
+        for k, a in enumerate(inl_stores, 1):
             if l.ptr != a.ptr:
                 continue
-            m1 = _rename(l.mask or "true", "__pid1", "__lane1")
-            m2 = _rename(a.mask or "true", "__pid2", "__lane2")
-            e1 = _rename(l.index, "__pid1", "__lane1")
-            e2 = _rename(a.index, "__pid2", "__lane2")
-            lines = [f"procedure {kernel.name}_indep_{li}_{k}({side_scalars}, __pid1: int, __lane1: int,"
-                     " __pid2: int, __lane2: int)",
-                     f"  requires {range1};", f"  requires {range2};"]
+            m1 = _rename(l.mask or "true", "_1", grid_names)
+            m2 = _rename(a.mask or "true", "_2", grid_names)
+            e1 = _rename(l.index, "_1", grid_names)
+            e2 = _rename(a.index, "_2", grid_names)
+            lines = [f"procedure {kernel.name}_indep_{li}_{k}({side_scalars}, {', '.join(copies)})",
+                     f"  requires {ranges('_1')};", f"  requires {ranges('_2')};"]
             lines += [f"  requires {c};" for c in assumes]
-            lines.append(f"  ensures (({m1}) && ({m2}) && (__pid1 != __pid2 || __lane1 != __lane2))"
-                         f" ==> ({e1} != {e2});")
+            lines.append(f"  ensures (({m1}) && ({m2}) && ({differ})) ==> ({e1} != {e2});")
             lines.append("{ }")
             procedures.append((f"{kernel.name}_indep_{li}_{k}", "\n".join(lines)))
 
+    blocks = [grid[v] for v in grid_names if v.startswith("__lane")]
     notes = [
         "不同指针参数指向互不重叠的内存：未验证，作为启动假设。",
-        f"lane 长度取具体值 {block}；覆盖性是在这个块大小下证明的。",
-        "Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。",
+        f"块大小取具体值 {', '.join(blocks)}；覆盖性是在这些块大小下证明的。",
     ]
+    if two_d:
+        notes.append("二维内核的步长用 const: 固定；符号步长下不重叠与覆盖性是非线性约束，"
+                     "SMT 求解器无法判定。")
+    notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in pointers:
         if ptr not in sizes:
             notes.append(f"指针 {ptr} 没有声明 size:，其访存越界检查被跳过。")

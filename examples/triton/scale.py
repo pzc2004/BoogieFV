@@ -9,7 +9,7 @@ def scale_kernel(x_ptr, out_ptr, alpha, n_elements, BLOCK_SIZE: tl.constexpr):
     size: x_ptr = n_elements
     size: out_ptr = n_elements
     assumes: n_elements >= 0
-    assumes: n_elements <= n_programs * 128
+    assumes: n_elements <= n_programs0 * 128
     ensures: not mask or read(out_ptr, offsets) == read(x_ptr, offsets) * alpha
     """
     pid = tl.program_id(axis=0)
