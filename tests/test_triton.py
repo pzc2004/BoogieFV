@@ -184,6 +184,70 @@ class TestTriton2DRejects(unittest.TestCase):
             verify_triton(kernel2d(body, ADD2D_DOC))
 
 
+class TestTritonDataDependent(unittest.TestCase):
+    def test_gather(self):
+        report, _ = verify_triton(source("gather.py"))
+        self.assertEqual(report.status, "PASS")
+
+    def test_scatter_add_rejected_by_side_conditions(self):
+        # 逐 lane 过程通过：每个 lane 自己的读和写都对。失败的是三条旁条件。
+        report, _ = verify_triton(source("scatter_add.py"))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 3)
+        self.assertIn("[scatter_add_kernel_disjoint_1]", failed[0])
+        self.assertIn("[scatter_add_kernel_cover_1]", failed[1])
+        self.assertIn("[scatter_add_kernel_indep_3_1]", failed[2])
+
+    def test_gather_without_index_bound_fails_on_bounds_assert(self):
+        text = source("gather.py").replace(
+            "    requires: not mask or (0 <= read(idx_ptr, offsets) and read(idx_ptr, offsets) < n_vocab)\n", "")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "assert")
+        self.assertIn("x_ptr", failed[0].vc.description)
+        self.assertEqual(failed[0].vc.line, 20)   # 去掉 requires 行后 x = tl.load(x_ptr + idx) 的行号
+
+    def test_requires_cannot_use_variable_defined_after_a_load(self):
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    idx = tl.load(x_ptr + offs)\n"
+                "    tl.store(out_ptr + offs, idx)\n")
+        doc = "    const: BLOCK = 8\n    requires: read(out_ptr, offs) == idx\n"
+        with self.assertRaises(TritonError):
+            verify_triton(kernel(body, doc))
+
+
+class TestTritonSourceLines(unittest.TestCase):
+    """失败 VC 的行号是内核源码行号，不是生成的 Boogie++ 行号。"""
+
+    def test_out_of_bounds_reports_the_failing_load(self):
+        report, _ = verify_triton(source("oob.py"))
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(failed[0].vc.kind, "assert")
+        self.assertEqual(failed[0].vc.line, 17)
+        self.assertIn("访存越界", failed[0].vc.description)
+        self.assertIn("x_ptr", failed[0].vc.description)
+
+    def test_wrong_value_reports_the_store(self):
+        report, _ = verify_triton(source("vector_add_bug.py"))
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual(failed[0].vc.kind, "entry")
+        self.assertEqual(failed[0].vc.line, 22)
+
+    def test_side_conditions_report_the_store(self):
+        report, _ = verify_triton(source("add2d_bug.py"))
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual([r.vc.line for r in failed], [29, 29])
+
+    def test_independence_reports_the_load(self):
+        report, _ = verify_triton(source("scatter_add.py"))
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual([r.vc.line for r in failed], [23, 23, 22])
+
+
 class TestTritonRejects(unittest.TestCase):
     def test_loop_rejected(self):
         body = ("    pid = tl.program_id(axis=0)\n"

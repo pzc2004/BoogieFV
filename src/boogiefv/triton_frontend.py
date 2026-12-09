@@ -16,6 +16,7 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
   covers / tiles，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+  requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
 - 每个指针参数最多写一次；旁条件生成要求内核体没有分支。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
   SMT 求解器判不了。二维的覆盖性还要用 covers: 声明输出地址空间、用 tiles: 说明每个
@@ -25,6 +26,9 @@ import ast
 import re
 from dataclasses import dataclass, field
 
+from .ast_nodes import And, BinOp, BoolLit, Cmp, Imp, Not, Num, Or, Select, Var
+from .boogie_parser import BoogieParser
+from .parser import ParseError
 from .speclock import SpecLockError, source_hash, triton_spec_hash
 from .vcgen import VC
 from .verify import Report, verify_source
@@ -40,6 +44,7 @@ class Access:
     ptr: str             # 指针参数名
     index: str           # 绝对地址表达式（Boogie++ 文本）
     mask: str | None     # 启用条件（Boogie++ 布尔文本），无掩码时为 None
+    line: int = 0        # 内核源码里的行号
 
 
 @dataclass
@@ -48,6 +53,9 @@ class TritonProgram:
     procedures: list = field(default_factory=list)   # [(过程名, Boogie++ 源码)]
     notes: list = field(default_factory=list)        # 信任边界与未验证项
     spec: dict = field(default_factory=dict)         # docstring 里解析出的规约
+    lines: dict = field(default_factory=dict)        # 过程名 -> {生成代码行号: 内核源码行号}
+    trace: list = field(default_factory=list)        # 逐 lane 过程的执行轨迹，用来在反例上定位失败的断言
+    store_line: int = 0                              # 第一条 tl.store 的行号
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles"}
@@ -175,14 +183,22 @@ class Translator:
     用来检查广播是否合法。
     """
 
-    def __init__(self, pointers, consts, sizes, inline=False, two_d=False):
+    def __init__(self, pointers, consts, sizes, inline=False, two_d=False,
+                 freeze_at_load=False):
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
         self.inline = inline
         self.two_d = two_d
+        # freeze_at_load：内联重放到第一次 tl.load / tl.where 为止，之后的变量不再定义。
+        # requires 用它：前条件只能引用"读内存之前"就能算出来的内核变量。
+        self.freeze_at_load = freeze_at_load
+        self.frozen = False
         self.spec_mode = False
-        self.stmts = []
+        self.stmts = []       # (Boogie++ 文本, 内核源码行号)
+        self.src_line = 0     # 当前正在翻译的内核语句的行号
+        self.trace = []       # 执行轨迹：("assign", 变量, 表达式, "int" | "flag") / ("assert", 指针, 条件, 行号)
+                              #             / ("if", 条件, then 轨迹, else 轨迹)
         self.env = {}          # Python 名字 -> (Boogie++ 文本, 'int' | 'flag' | 'formula', 形状)
         self.declared = set()
         self.temp = 0
@@ -203,7 +219,7 @@ class Translator:
     def emit(self, line):
         if self.spec_mode:
             raise TritonError("规约里不能出现会产生临时变量的调用（如 tl.load / tl.where）")
-        self.stmts.append(line)
+        self.stmts.append((line, self.src_line))
 
     def fresh(self):
         self.temp += 1
@@ -388,7 +404,9 @@ class Translator:
         if size is None:
             return
         cond = f"(0 <= {index} - {ptr} && {index} - {ptr} < {size})"
-        self.emit(f"assert {cond};" if mask is None else f"assert ({mask}) ==> {cond};")
+        text = cond if mask is None else f"({mask}) ==> {cond}"
+        self.trace.append(("assert", ptr, text, self.src_line))
+        self.emit(f"assert {text};")
 
     def eval_call(self, node):
         fname = _func_name(node.func)
@@ -417,6 +435,9 @@ class Translator:
             mem = self.mem(ptr.id) if fname == "read" else self.old_mem(ptr.id)
             return f"{mem}[{index}]", ()
         if fname == "tl.load":
+            if self.freeze_at_load:
+                self.frozen = True
+                return "0", ()
             if not node.args:
                 raise TritonError("tl.load 缺少指针参数")
             ptr, index, index_shape = self.pointer_expr(node.args[0])
@@ -429,19 +450,25 @@ class Translator:
             other, other_shape = (self.eval_arith(other_node) if other_node is not None
                                   else ("0", ()))
             shape = _broadcast(index_shape, other_shape)
-            self.accesses.append(Access("load", ptr, index, mask))
+            self.accesses.append(Access("load", ptr, index, mask, self.src_line))
             if self.inline:
                 return "0", shape
             self.bounds_assert(ptr, index, mask)
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
+            read = f"{self.mem(ptr)}[{index}]"
             if mask is None:
-                self.emit(f"{tmp} := {self.mem(ptr)}[{index}];")
+                self.emit(f"{tmp} := {read};")
+                self.trace.append(("assign", tmp, read, "int"))
             else:
-                self.emit(f"if ({mask}) {{ {tmp} := {self.mem(ptr)}[{index}]; }}"
-                          f" else {{ {tmp} := {other}; }}")
+                self.emit(f"if ({mask}) {{ {tmp} := {read}; }} else {{ {tmp} := {other}; }}")
+                self.trace.append(("if", mask, [("assign", tmp, read, "int")],
+                                   [("assign", tmp, other, "int")]))
             return tmp, shape
         if fname == "tl.where":
+            if self.freeze_at_load:
+                self.frozen = True
+                return "0", ()
             if len(node.args) != 3:
                 raise TritonError("tl.where 需要 (条件, 真值, 假值)")
             cond, cond_shape = self.eval_bool(node.args[0])
@@ -453,30 +480,42 @@ class Translator:
             tmp = self.fresh()
             self.emit(f"var {tmp}: int;")
             self.emit(f"if ({cond}) {{ {tmp} := {left}; }} else {{ {tmp} := {right}; }}")
+            self.trace.append(("if", cond, [("assign", tmp, left, "int")],
+                               [("assign", tmp, right, "int")]))
             return tmp, shape
         raise TritonError(f"不支持的函数调用 {fname}")
 
     # ---- 语句 ----
 
     def assign(self, name, value):
+        if self.frozen:
+            return
         if self.is_bool(value):
             text, shape = self.eval_bool(value)
+            if self.frozen:   # 求值时遇到了第一次读内存：这个变量不算"读内存之前"能算出来的
+                return
             if self.inline:
                 self.env[name] = (text, "formula", shape)
                 return
             self.declare(name)
             self.emit(f"if ({text}) {{ {name} := 1; }} else {{ {name} := 0; }}")
             self.env[name] = (name, "flag", shape)
+            self.trace.append(("assign", name, text, "flag"))
             return
         text, shape = self.eval_arith(value)
+        if self.frozen:
+            return
         if self.inline:
             self.env[name] = (text, "int", shape)
             return
         self.declare(name)
         self.emit(f"{name} := {text};")
         self.env[name] = (name, "int", shape)
+        self.trace.append(("assign", name, text, "int"))
 
     def store(self, call):
+        if self.frozen:
+            return
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
         ptr, index, index_shape = self.pointer_expr(call.args[0])
@@ -487,7 +526,7 @@ class Translator:
                             else (None, ()))
         if mask is not None:
             _broadcast(mask_shape, index_shape)
-        self.accesses.append(Access("store", ptr, index, mask))
+        self.accesses.append(Access("store", ptr, index, mask, self.src_line))
         if self.inline:
             return
         self.bounds_assert(ptr, index, mask)
@@ -496,15 +535,19 @@ class Translator:
         else:
             self.emit(f"if ({mask}) {{ {self.mem(ptr)}[{index}] := {value}; }}")
 
-    def block_text(self, stmts):
-        saved, self.stmts = self.stmts, []
+    def block_stmts(self, stmts):
+        saved, saved_trace = self.stmts, self.trace
+        self.stmts, self.trace = [], []
         for stmt in stmts:
             self.stmt(stmt)
-        text = "\n".join(self.stmts)
-        self.stmts = saved
-        return text
+        block, block_trace = self.stmts, self.trace
+        self.stmts, self.trace = saved, saved_trace
+        return block, block_trace
 
     def stmt(self, node):
+        if self.frozen:
+            return
+        self.src_line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) \
                 and isinstance(node.value.value, str):
             return  # docstring
@@ -526,9 +569,15 @@ class Translator:
             if self.inline:
                 raise TritonError("旁条件生成要求内核体没有分支")
             cond = self.boolean(node.test)
-            then_text = self.block_text(node.body)
-            else_text = self.block_text(node.orelse)
-            self.emit(f"if ({cond}) {{\n{then_text}\n}} else {{\n{else_text}\n}}")
+            then_stmts, then_trace = self.block_stmts(node.body)
+            else_stmts, else_trace = self.block_stmts(node.orelse)
+            self.trace.append(("if", cond, then_trace, else_trace))
+            self.src_line = node.lineno
+            self.emit(f"if ({cond}) {{")
+            self.stmts += then_stmts
+            self.emit("} else {")
+            self.stmts += else_stmts
+            self.emit("}")
             return
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             fname = _func_name(node.value.func)
@@ -541,6 +590,172 @@ class Translator:
                 self.emit("skip;")
             return
         raise TritonError(f"不支持的语句 {type(node).__name__}")
+
+
+def _render(stmts):
+    """把 (文本, 源码行号) 列表渲染成带缩进的代码，并给出 生成行号 -> 内核源码行号 的映射。"""
+    out, lines = [], {}
+    for text, src in stmts:
+        for piece in text.split("\n"):
+            out.append("  " + piece)
+            if src:
+                lines[len(out)] = src
+    return "\n".join(out), lines
+
+
+def _all_lines(text: str, src: int) -> dict:
+    # 空过程体的 VC 行号是 0，一并映射
+    return {i: src for i in range(0, text.count("\n") + 2)} if src else {}
+
+
+def _array_model(text):
+    """把 Z3 打印的数组模型解析成 (默认值, {下标: 值})；认不出来的形式返回 None。
+
+    认得 K(Int, v)、Store(基数组, 下标, 值) 和 [i -> v, ..., else d]。反例里的数组模型
+    是截断到 160 字符的文本，截断后解析不出来，按未知处理。
+    """
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    try:
+        if text.startswith("K(") and text.endswith(")"):
+            _, value = text[2:-1].split(",", 1)
+            return int(value), {}
+        if text.startswith("Store(") and text.endswith(")"):
+            parts, depth, start = [], 0, 0
+            for i, ch in enumerate(text[6:-1]):
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    parts.append(text[6:-1][start:i])
+                    start = i + 1
+            parts.append(text[6:-1][start:])
+            if len(parts) != 3:
+                return None
+            base = _array_model(parts[0])
+            if base is None:
+                return None
+            default, entries = base
+            entries = dict(entries)
+            entries[int(parts[1])] = int(parts[2])
+            return default, entries
+        if text.startswith("[") and text.endswith("]"):
+            default, entries = None, {}
+            for item in text[1:-1].split(","):
+                item = item.strip()
+                if item.startswith("else "):
+                    default = int(item[5:])
+                elif "->" in item:
+                    index, value = item.split("->")
+                    entries[int(index)] = int(value)
+                else:
+                    return None
+            return (default, entries) if default is not None else None
+    except ValueError:
+        return None
+    return None
+
+
+def _value(e, env: dict):
+    """在反例赋值下求算术表达式的值；认不出来的 map 读取返回 None。"""
+    if isinstance(e, Num):
+        return e.value
+    if isinstance(e, Var):
+        v = env.get(e.name)
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    if isinstance(e, Select):
+        model = _array_model(env.get(e.map.name)) if isinstance(e.map, Var) else None
+        index = _value(e.index, env)
+        if model is None or index is None:
+            return None
+        default, entries = model
+        return entries.get(index, default)
+    if isinstance(e, BinOp):
+        a, b = _value(e.left, env), _value(e.right, env)
+        if a is None or b is None:
+            return None
+        if e.op == "+":
+            return a + b
+        if e.op == "-":
+            return a - b
+        if e.op == "*":
+            return a * b
+        if e.op == "div":
+            return a // b
+        if e.op == "mod":
+            return a % b
+    return None
+
+
+def _truth(b, env: dict):
+    """三值求值：True / False / None（未知）。量词一律未知。"""
+    if isinstance(b, BoolLit):
+        return b.value
+    if isinstance(b, Cmp):
+        a, c = _value(b.left, env), _value(b.right, env)
+        if a is None or c is None:
+            return None
+        return {"<": a < c, "<=": a <= c, ">": a > c, ">=": a >= c,
+                "==": a == c, "!=": a != c}[b.op]
+    if isinstance(b, Not):
+        v = _truth(b.operand, env)
+        return None if v is None else not v
+    if isinstance(b, (And, Or, Imp)):
+        left, right = _truth(b.left, env), _truth(b.right, env)
+        if left is None or right is None:
+            return None
+        if isinstance(b, And):
+            return left and right
+        if isinstance(b, Or):
+            return left or right
+        return (not left) or right
+    return None
+
+
+def _eval_int(text: str, env: dict):
+    try:
+        return _value(BoogieParser(text).parse_aexpr(), env)
+    except ParseError:
+        return None
+
+
+def _eval_bool(text: str, env: dict):
+    try:
+        return _truth(BoogieParser(text).parse_bexpr(), env)
+    except ParseError:
+        return None
+
+
+def _failed_assert(trace, env: dict):
+    """按反例把逐 lane 过程具体执行一遍（只算标量），返回第一条不成立的访存断言。
+
+    反例里只有 VC 的自由变量，程序变量在 wp 里被代换掉了，所以要顺着轨迹重新算出来。
+    数组模型按 Z3 打印的文本解析（见 _array_model），解析不出来的地址算不出值，
+    该断言视为未知，不定位。
+    """
+    assigned = set()
+
+    def run(steps, env):
+        for step in steps:
+            if step[0] == "assign":
+                _, name, text, kind = step
+                value = _eval_bool(text, env) if kind == "flag" else _eval_int(text, env)
+                env[name] = None if value is None else int(value)
+                assigned.add(name)
+            elif step[0] == "if":
+                cond = _eval_bool(step[1], env)
+                if cond is None:
+                    for name in assigned:
+                        env[name] = None
+                else:
+                    run(step[2] if cond else step[3], env)
+            elif step[0] == "assert" and _eval_bool(step[2], env) is False:
+                return step[1], step[3]
+        return None
+
+    return run(trace, dict(env))
 
 
 def _rename(expr: str, suffix: str, names) -> str:
@@ -612,8 +827,13 @@ def translate_triton(source: str) -> TritonProgram:
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
-    requires = [init.boolean(_parse_expr(text)) for text in spec["requires"]]
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
+    # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
+    pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True)
+    pre.setup(params)
+    for stmt in kernel.body:
+        pre.stmt(stmt)
+    requires = [pre.boolean(_parse_expr(text)) for text in spec["requires"]]
     covers = {}
     for ptr, (addr_text, cond_text) in spec["covers"].items():
         addr_node, cond_node = _parse_expr(addr_text), _parse_expr(cond_text)
@@ -656,9 +876,11 @@ def translate_triton(source: str) -> TritonProgram:
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ensures + frames]
     main.append("{")
-    main.append("\n".join("  " + line for line in body.stmts))
+    body_text, body_lines = _render(body.stmts)
+    main.append(body_text)
     main.append("}")
-
+    # main 此时是 [过程头, 规约…, "{", 函数体, "}"]，函数体第一行的行号是 len(main) - 2
+    line_maps = {f"{kernel.name}_lane": {n + len(main) - 2: src for n, src in body_lines.items()}}
     procedures = [(f"{kernel.name}_lane", "\n".join(main))]
 
     # 旁条件：在内联模式下重放一遍，拿到只含参数和网格变量的地址表达式
@@ -686,6 +908,7 @@ def translate_triton(source: str) -> TritonProgram:
                      f" && ({_rename(a.mask or 'true', '_2', grid_names)})) ==> ({e1} != {e2});")
         lines.append("{ }")
         procedures.append((f"{kernel.name}_disjoint_{k}", "\n".join(lines)))
+        line_maps[f"{kernel.name}_disjoint_{k}"] = _all_lines("\n".join(lines), a.line)
 
         if a.ptr in covers:
             addr, cond, free = covers[a.ptr]
@@ -732,6 +955,7 @@ def translate_triton(source: str) -> TritonProgram:
                                     _substitute(goal, witness)])
             lines = [head] + req + [f"  requires {c};" for c in assumes]
             lines += ["{"] + decls + setup + [f"  assert {inside};", "}"]
+            line_maps[f"{kernel.name}_cover_{k}"] = _all_lines("\n".join(lines), a.line)
         else:
             size = sizes.get(a.ptr)
             if size is None:
@@ -744,6 +968,7 @@ def translate_triton(source: str) -> TritonProgram:
             lines = [head] + req + [f"  requires {c};" for c in assumes]
             lines.append(f"  ensures exists {exists} :: ({ranges('')} && ({a.mask or 'true'}) && {goal});")
             lines.append("{ }")
+            line_maps[f"{kernel.name}_cover_{k}"] = _all_lines("\n".join(lines), a.line)
         procedures.append((f"{kernel.name}_cover_{k}", "\n".join(lines)))
 
     for li, l in enumerate([x for x in inl.accesses if x.kind == "load"], 1):
@@ -760,6 +985,7 @@ def translate_triton(source: str) -> TritonProgram:
             lines.append(f"  ensures (({m1}) && ({m2}) && ({differ})) ==> ({e1} != {e2});")
             lines.append("{ }")
             procedures.append((f"{kernel.name}_indep_{li}_{k}", "\n".join(lines)))
+            line_maps[f"{kernel.name}_indep_{li}_{k}"] = _all_lines("\n".join(lines), l.line)
 
     blocks = [grid[v] for v in grid_names if v.startswith("__lane")]
     notes = [
@@ -773,7 +999,8 @@ def translate_triton(source: str) -> TritonProgram:
     for ptr in pointers:
         if ptr not in sizes:
             notes.append(f"指针 {ptr} 没有声明 size:，其访存越界检查被跳过。")
-    return TritonProgram(kernel.name, procedures, notes, spec)
+    return TritonProgram(kernel.name, procedures, notes, spec, line_maps, body.trace,
+                         stores[0].line if stores else 0)
 
 
 def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None):
@@ -788,8 +1015,20 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None):
     results = []
     for name, bpl in program.procedures:
         report = verify_source(bpl, timeout_ms)
+        mapping = program.lines.get(name, {})
         for r in report.results:
-            r.vc = VC(r.vc.kind, f"[{name}] {r.vc.description}", r.vc.formula, r.vc.line)
+            # 行号换回内核源码；逐 lane 过程失败时再定位到具体是哪条访存断言不成立
+            kind, desc = r.vc.kind, f"[{name}] {r.vc.description}"
+            line = mapping.get(r.vc.line, 0)
+            if name.endswith("_lane") and r.status == "invalid":
+                line = program.store_line
+                failed = _failed_assert(program.trace, r.counterexample)
+                if failed:
+                    ptr, src = failed
+                    kind = "assert"
+                    desc = f"[{name}] 访存越界：{ptr} 的下标不在 size 声明的范围内"
+                    line = src
+            r.vc = VC(kind, desc, r.vc.formula, line)
             results.append(r)
     return Report(results, spec_version, source_hash(source),
                   spec_locked=lock is not None,
