@@ -1,0 +1,48 @@
+{
+  "title": "规约太弱",
+  "frontend": "triton",
+  "buggy": "buggy.py",
+  "strict": "strict.py",
+  "fixed": "fixed.py",
+  "note": "规约只说了 out >= lo，没说上界；实现把上界写成了 hi - 1，x = 20 时输出 9 而不是 10。strict 是同一份实现补全规约后的版本：验证器能拒收它，说明漏检的原因是规约太弱。",
+  "trigger": {
+    "args": {
+      "n_elements": 4,
+      "lo": 0,
+      "hi": 10
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 4,
+        "init": [
+          -5,
+          3,
+          20,
+          7
+        ]
+      },
+      "out_ptr": {
+        "base": 100,
+        "size": 4
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "pass",
+      "replay": "wrong"
+    },
+    "strict": {
+      "static": "reject",
+      "replay": "postcondition"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

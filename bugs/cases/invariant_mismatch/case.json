@@ -1,0 +1,22 @@
+{
+  "title": "循环不变式与实现不一致",
+  "frontend": "python",
+  "buggy": "examples/python/sum_to_bug.py",
+  "fixed": "examples/python/sum_to.py",
+  "note": "循环体多加了 1，不变式 2 * s == i * (i - 1) 保持不住：n = 5 时结果是 15 而不是 10。",
+  "trigger": {
+    "args": {
+      "n": 5
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "postcondition"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

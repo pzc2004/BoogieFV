@@ -1,0 +1,28 @@
+{
+  "title": "槽位写溢出",
+  "frontend": "triton",
+  "buggy": "examples/tensorlean/kv_cache_spill.py",
+  "fixed": "examples/tensorlean/kv_cache_spill_fixed.py",
+  "note": "每个 head 的槽只有 80 列，内核按 96 列写：head 0 的后 16 列落在 head 1 的槽里。",
+  "trigger": {
+    "grid": {
+      "n_programs0": 2
+    },
+    "buffers": {
+      "cache_ptr": {
+        "base": 0,
+        "size": 160
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "race"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "title": "归约函数用错",
+  "frontend": "triton",
+  "buggy": "buggy.py",
+  "fixed": "examples/triton/tile_max.py",
+  "note": "每行应取最大值，实现用了 tl.min：第 0 行输出 0 而不是 15。",
+  "trigger": {
+    "args": {
+      "M": 16
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 1024,
+        "init": "iota"
+      },
+      "out_ptr": {
+        "base": 2000,
+        "size": 1024
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "wrong"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

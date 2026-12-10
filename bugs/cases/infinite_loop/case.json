@@ -1,0 +1,22 @@
+{
+  "title": "循环变量不收敛",
+  "frontend": "python",
+  "buggy": "examples/python/grow_forever.py",
+  "fixed": "fixed.py",
+  "note": "x = x + 1 永远大于 0。只验证部分正确性，验证器判 PASS；重放时超过步数上限。",
+  "trigger": {
+    "args": {
+      "x": 3
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "pass",
+      "replay": "diverge"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

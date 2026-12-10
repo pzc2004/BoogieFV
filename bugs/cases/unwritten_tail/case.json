@@ -1,0 +1,38 @@
+{
+  "title": "掩码少写一列",
+  "frontend": "triton",
+  "buggy": "examples/tensorlean/unwritten_tail.py",
+  "fixed": "examples/tensorlean/unwritten_tail_fixed.py",
+  "note": "M = 3, N = 5：每行最后一列（列号 4）没有任何 lane 写，输出里留着初始值 0。",
+  "trigger": {
+    "args": {
+      "M": 3,
+      "N": 5
+    },
+    "grid": {
+      "n_programs0": 1,
+      "n_programs1": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 15,
+        "init": "iota"
+      },
+      "out_ptr": {
+        "base": 100,
+        "size": 15
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "wrong"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

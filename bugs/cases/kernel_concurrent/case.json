@@ -1,0 +1,118 @@
+{
+  "title": "并发内核共用缓冲区",
+  "frontend": "triton",
+  "buggy": "examples/triton/multi_kernel_bug.py",
+  "fixed": "examples/triton/multi_kernel.py",
+  "note": "add_kernel 与 relu_kernel 同时启动，add 写的 out_ptr 正是 relu 读的 x_ptr：relu 读到的是 add 写之前还是写之后的值，取决于调度顺序。",
+  "trigger": {
+    "buggy": {
+      "args": {
+        "n_elements": 4
+      },
+      "grid": {
+        "n_programs0": 1
+      },
+      "buffers": {
+        "add_kernel.x_ptr": {
+          "base": 0,
+          "size": 4,
+          "init": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "add_kernel.y_ptr": {
+          "base": 100,
+          "size": 4,
+          "init": [
+            10,
+            20,
+            30,
+            40
+          ]
+        },
+        "add_kernel.out_ptr": {
+          "base": 200,
+          "size": 4
+        },
+        "relu_kernel.x_ptr": {
+          "base": 200,
+          "size": 4
+        },
+        "relu_kernel.out_ptr": {
+          "base": 300,
+          "size": 4
+        }
+      }
+    },
+    "fixed": {
+      "args": {
+        "n_elements": 4,
+        "alpha": 2
+      },
+      "grid": {
+        "n_programs0": 1
+      },
+      "buffers": {
+        "scale_kernel.x_ptr": {
+          "base": 0,
+          "size": 4,
+          "init": [
+            1,
+            -2,
+            3,
+            -4
+          ]
+        },
+        "scale_kernel.out_ptr": {
+          "base": 300,
+          "size": 4
+        },
+        "add_kernel.x_ptr": {
+          "base": 300,
+          "size": 4
+        },
+        "add_kernel.y_ptr": {
+          "base": 400,
+          "size": 4,
+          "init": [
+            10,
+            20,
+            30,
+            40
+          ]
+        },
+        "add_kernel.out_ptr": {
+          "base": 500,
+          "size": 4
+        },
+        "relu_kernel.x_ptr": {
+          "base": 700,
+          "size": 4,
+          "init": [
+            1,
+            -2,
+            3,
+            -4
+          ]
+        },
+        "relu_kernel.out_ptr": {
+          "base": 600,
+          "size": 4
+        }
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "frontend",
+      "replay": "race"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

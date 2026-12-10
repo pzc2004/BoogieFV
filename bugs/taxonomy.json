@@ -1,0 +1,406 @@
+{
+  "nodes": [
+    {
+      "id": "defect",
+      "title": "缺陷分类",
+      "description": "自顶向下的缺陷分类：症状 → 细分 → 最细的 bug 类型（叶子），叶子下面挂具体样例。一个节点可以有多个父节点（同一个 bug 类型从不同角度归类）。"
+    },
+    {
+      "id": "memory",
+      "title": "内存访问错误",
+      "parents": [
+        "defect"
+      ],
+      "description": "读或写了不属于目标缓冲区的地址，或者缓冲区之间发生非预期的重叠。TensorLean 报告的 66 个新 bug 里有 42 个属于这一类。"
+    },
+    {
+      "id": "memory.oob",
+      "title": "越界访问",
+      "parents": [
+        "memory"
+      ],
+      "description": "访问的下标落在缓冲区之外。"
+    },
+    {
+      "id": "memory.oob.missing_mask",
+      "title": "访存缺掩码",
+      "parents": [
+        "memory.oob"
+      ],
+      "cases": [
+        "oob_missing_mask"
+      ],
+      "description": "tile 的尾部 lane 超出数据范围，却没有用 mask 屏蔽。"
+    },
+    {
+      "id": "memory.oob.layout_index",
+      "title": "下标 / 布局算错",
+      "parents": [
+        "memory.oob"
+      ],
+      "cases": [
+        "oob_layout_index"
+      ],
+      "description": "地址表达式里多乘或少乘了某个维度，把一维偏移当成了二维下标。"
+    },
+    {
+      "id": "memory.oob.stride_2d",
+      "title": "二维步长算错",
+      "parents": [
+        "memory.oob"
+      ],
+      "cases": [
+        "oob_stride_2d"
+      ],
+      "description": "列偏移漏乘块长：相邻程序的 tile 重叠，同时漏掉最后几列。"
+    },
+    {
+      "id": "memory.oob.list_index",
+      "title": "列表下标越界",
+      "parents": [
+        "memory.oob"
+      ],
+      "cases": [
+        "index_oob"
+      ],
+      "description": "Python 前端：下标等于 len(a)，读到的是列表之外的位置。"
+    },
+    {
+      "id": "memory.alias",
+      "title": "缓冲区重叠",
+      "parents": [
+        "memory"
+      ],
+      "description": "两个本应独立的缓冲区实际指向同一段内存，或者输出与输入重叠。"
+    },
+    {
+      "id": "memory.alias.inplace",
+      "title": "原地修改还在被读的缓冲区",
+      "parents": [
+        "memory.alias"
+      ],
+      "cases": [
+        "race_inplace_stencil"
+      ],
+      "description": "把结果写回输入缓冲区，而别的 lane 还要读这段输入；也是一个读-写竞争。"
+    },
+    {
+      "id": "race",
+      "title": "并发与数据竞争",
+      "parents": [
+        "defect"
+      ],
+      "description": "多个 (pid, lane) 或多个内核并发执行时，结果取决于谁先谁后。TensorLean 报告了 10 个。"
+    },
+    {
+      "id": "race.ww",
+      "title": "写-写冲突",
+      "parents": [
+        "race"
+      ],
+      "description": "两个 lane 写同一个地址，后写的覆盖先写的。"
+    },
+    {
+      "id": "race.ww.tile_overlap",
+      "title": "尾块写进下一组",
+      "parents": [
+        "race.ww"
+      ],
+      "cases": [
+        "ww_tile_overlap"
+      ],
+      "description": "数据规模不是块大小的整数倍时，上一组的尾块与下一组的首块写同一段地址。"
+    },
+    {
+      "id": "race.ww.slot_spill",
+      "title": "槽位写溢出",
+      "parents": [
+        "race.ww"
+      ],
+      "cases": [
+        "ww_slot_spill"
+      ],
+      "description": "每个槽位的容量比 tile 小，写到后部时落进下一个槽位。"
+    },
+    {
+      "id": "race.ww.scatter_lost_update",
+      "title": "非原子 scatter 丢更新",
+      "parents": [
+        "race.ww"
+      ],
+      "cases": [
+        "ww_scatter"
+      ],
+      "description": "读-改-写没有用原子操作：两个 lane 都读到旧值，后写的把先写的更新丢了。"
+    },
+    {
+      "id": "race.rw",
+      "title": "读-写冲突",
+      "parents": [
+        "race"
+      ],
+      "description": "一个 lane 读的地址被另一个 lane 写了，读到的是旧值还是新值取决于顺序。"
+    },
+    {
+      "id": "race.rw.inplace_stencil",
+      "title": "原地 stencil",
+      "parents": [
+        "race.rw"
+      ],
+      "cases": [
+        "race_inplace_stencil"
+      ],
+      "description": "相邻 lane 之间有数据依赖（lane i+1 读 lane i 写的地址），却原地写回。"
+    },
+    {
+      "id": "race.kernel",
+      "title": "跨内核",
+      "parents": [
+        "race"
+      ],
+      "description": "同时启动的多个内核读写同一段缓冲区。"
+    },
+    {
+      "id": "race.kernel.concurrent",
+      "title": "并发内核共用缓冲区",
+      "parents": [
+        "race.kernel"
+      ],
+      "cases": [
+        "kernel_concurrent"
+      ],
+      "description": "launch: 里同一个阶段的两个内核，一个写的缓冲区正是另一个读和写的。"
+    },
+    {
+      "id": "race.atomic",
+      "title": "原子操作",
+      "parents": [
+        "race"
+      ],
+      "description": "原子操作用得不对，或者用了它带来的新问题。"
+    },
+    {
+      "id": "race.atomic.mixed",
+      "title": "原子加与普通写混用",
+      "parents": [
+        "race.atomic"
+      ],
+      "cases": [
+        "atomic_mixed"
+      ],
+      "description": "同一个地址上既有原子加又有普通写：普通写会抹掉别的 lane 已经完成的累加。"
+    },
+    {
+      "id": "race.atomic.return_value",
+      "title": "原子操作的返回值依赖调度",
+      "parents": [
+        "race.atomic"
+      ],
+      "cases": [
+        "atomic_return"
+      ],
+      "description": "tl.atomic_add 的返回值是“加之前读到的值”，取决于这个 lane 排在第几个。内存访问是安全的，验证器查不出来（已知的不覆盖项）。"
+    },
+    {
+      "id": "coverage",
+      "title": "输出没写全",
+      "parents": [
+        "defect"
+      ],
+      "description": "输出地址空间里有地址没有任何 lane 写，读到的是未初始化的值。TensorLean 报告了 8 个。"
+    },
+    {
+      "id": "coverage.unwritten",
+      "title": "漏写",
+      "parents": [
+        "coverage"
+      ],
+      "description": "掩码或循环范围少覆盖了一部分输出。"
+    },
+    {
+      "id": "coverage.unwritten.tail_mask",
+      "title": "掩码少写一列",
+      "parents": [
+        "coverage.unwritten"
+      ],
+      "cases": [
+        "unwritten_tail"
+      ],
+      "description": "掩码条件写得太紧，每行最后一列没人写。"
+    },
+    {
+      "id": "functional",
+      "title": "算法与功能错误",
+      "parents": [
+        "defect"
+      ],
+      "description": "内存访问都对，但算出来的不是规约要的东西。TensorLean 报告了 13 个。"
+    },
+    {
+      "id": "functional.operator",
+      "title": "运算符写错",
+      "parents": [
+        "functional"
+      ],
+      "cases": [
+        "op_wrong"
+      ],
+      "description": "加减乘除或比较运算符与规约不一致。"
+    },
+    {
+      "id": "functional.reduction",
+      "title": "归约函数用错",
+      "parents": [
+        "functional"
+      ],
+      "cases": [
+        "reduce_wrong"
+      ],
+      "description": "tl.max / tl.min / tl.sum 用成了另一个。"
+    },
+    {
+      "id": "functional.threshold",
+      "title": "阈值 / 边界写错",
+      "parents": [
+        "functional"
+      ],
+      "cases": [
+        "threshold_wrong"
+      ],
+      "description": "截断、比较的边界差一。"
+    },
+    {
+      "id": "functional.loop_bound",
+      "title": "循环上界差一",
+      "parents": [
+        "functional"
+      ],
+      "cases": [
+        "loop_bound"
+      ],
+      "description": "循环少跑或多跑一轮，累加或遍历的结果不对。"
+    },
+    {
+      "id": "numerical",
+      "title": "数值错误",
+      "parents": [
+        "defect"
+      ],
+      "description": "机器数值的有限精度带来的问题：整数回绕、NaN、无穷。TensorLean 报告了 4 个。"
+    },
+    {
+      "id": "numerical.int_overflow",
+      "title": "整数溢出",
+      "parents": [
+        "numerical"
+      ],
+      "cases": [
+        "int_overflow"
+      ],
+      "description": "算术结果超出机器整数的范围而回绕。"
+    },
+    {
+      "id": "numerical.nan_inf",
+      "title": "NaN / 无穷",
+      "parents": [
+        "numerical"
+      ],
+      "cases": [
+        "nan_inf"
+      ],
+      "description": "浮点运算产生了 NaN 或无穷（-inf - (-inf) = NaN、溢出成 inf）。"
+    },
+    {
+      "id": "termination",
+      "title": "不终止",
+      "parents": [
+        "defect"
+      ],
+      "description": "循环永远不结束，或者内核互相等待。TensorLean 报告了 22 个。BoogieFV 只验证部分正确性，这一类整体查不出来。"
+    },
+    {
+      "id": "termination.infinite_loop",
+      "title": "循环变量不收敛",
+      "parents": [
+        "termination"
+      ],
+      "cases": [
+        "infinite_loop"
+      ],
+      "description": "循环体没有让循环变量朝结束条件走。验证器判 PASS（已知的不覆盖项），重放时超过步数上限。"
+    },
+    {
+      "id": "termination.deadlock",
+      "title": "死锁",
+      "parents": [
+        "termination"
+      ],
+      "description": "同步原语（__syncthreads / __syncwarp）用错导致互相等待。前端不建模同步原语，暂无样例。"
+    },
+    {
+      "id": "spec",
+      "title": "规约与前提问题",
+      "parents": [
+        "defect"
+      ],
+      "description": "问题不在实现，而在人给的规约或前提：太弱、缺失，或者与实现对不上。规约由人确认并锁定，所以这一类要靠流程（评审、锁定）而不是验证器来防。"
+    },
+    {
+      "id": "spec.weak",
+      "title": "规约太弱",
+      "parents": [
+        "spec"
+      ],
+      "cases": [
+        "weak_spec"
+      ],
+      "description": "规约没有说出关键性质，实现错了也满足规约。"
+    },
+    {
+      "id": "spec.missing_precondition",
+      "title": "前提缺失",
+      "parents": [
+        "spec"
+      ],
+      "cases": [
+        "nan_inf"
+      ],
+      "description": "调用方可能传入规约没有排除的输入（这里是 -inf），实现没有处理。"
+    },
+    {
+      "id": "spec.invariant_mismatch",
+      "title": "循环不变式与实现不一致",
+      "parents": [
+        "spec"
+      ],
+      "cases": [
+        "invariant_mismatch"
+      ],
+      "description": "不变式描述的循环与实际写的不一样：验证器会拒收，但根因是规约要改。"
+    },
+    {
+      "id": "unmodeled",
+      "title": "未建模的语义",
+      "parents": [
+        "defect"
+      ],
+      "description": "Boogie++ 的模型里没有的东西，验证器无从查起。"
+    },
+    {
+      "id": "unmodeled.ub",
+      "title": "未定义行为",
+      "parents": [
+        "unmodeled"
+      ],
+      "description": "移位位数越界、未对齐访问等指令级 UB。整数按数学整数建模（打开 overflow 检查时只保证不回绕），暂无样例。TensorLean 报告了 8 个。"
+    },
+    {
+      "id": "unmodeled.miscompile",
+      "title": "编译器生成的代码有错",
+      "parents": [
+        "unmodeled"
+      ],
+      "description": "验证的是 Triton 源码的模型，不是编译后的 PTX；编译器自身的 bug 不在范围内。"
+    }
+  ]
+}

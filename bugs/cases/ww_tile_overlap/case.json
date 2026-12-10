@@ -1,0 +1,31 @@
+{
+  "title": "尾块写进下一组",
+  "frontend": "triton",
+  "buggy": "examples/tensorlean/grouped_tiles.py",
+  "fixed": "examples/tensorlean/grouped_tiles_fixed.py",
+  "note": "M = 200 不是 128 的整数倍：程序 1 的尾块与程序 2 的首块写同一段行 [200, 256)，最终值是 1 还是 2 取决于谁后写。",
+  "trigger": {
+    "args": {
+      "M": 200
+    },
+    "grid": {
+      "n_programs0": 4
+    },
+    "buffers": {
+      "out_ptr": {
+        "base": 0,
+        "size": 400
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "race"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

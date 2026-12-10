@@ -1,0 +1,42 @@
+{
+  "title": "原地写回还在被读的缓冲区",
+  "frontend": "triton",
+  "buggy": "buggy.py",
+  "fixed": "fixed.py",
+  "note": "lane i 写 x[i]，lane i+1 要读 x[i+1]：正序执行得到 [3, 6, 12, 20]，逆序得到 [15, 14, 12, 20]。",
+  "trigger": {
+    "args": {
+      "n_elements": 4
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 5,
+        "init": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ]
+      },
+      "out_ptr": {
+        "base": 100,
+        "size": 4
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "race"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

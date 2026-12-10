@@ -1,0 +1,25 @@
+{
+  "title": "列表下标越界",
+  "frontend": "python",
+  "buggy": "examples/python/index_oob.py",
+  "fixed": "fixed.py",
+  "note": "a[len(a)] 越界：a = [3, 5] 时读到的是列表之外的位置。",
+  "trigger": {
+    "args": {
+      "a": [
+        3,
+        5
+      ]
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "assert"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

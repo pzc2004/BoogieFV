@@ -1,0 +1,43 @@
+{
+  "title": "二维步长算错",
+  "frontend": "triton",
+  "buggy": "examples/triton/add2d_bug.py",
+  "fixed": "examples/triton/add2d.py",
+  "note": "列偏移漏乘 BLOCK_N：两个程序的列区间重叠，第 17 到 19 列没人写。重叠处写的是同一个值，所以最终内存与执行顺序无关，只是少写了几列。",
+  "trigger": {
+    "args": {
+      "M": 20,
+      "N": 20
+    },
+    "grid": {
+      "n_programs0": 2,
+      "n_programs1": 2
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 1024,
+        "init": "iota"
+      },
+      "y_ptr": {
+        "base": 2000,
+        "size": 1024,
+        "init": "ones"
+      },
+      "out_ptr": {
+        "base": 4000,
+        "size": 1024
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "wrong"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

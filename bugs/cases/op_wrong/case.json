@@ -1,0 +1,51 @@
+{
+  "title": "运算符写错",
+  "frontend": "triton",
+  "buggy": "examples/triton/vector_add_bug.py",
+  "fixed": "examples/triton/vector_add.py",
+  "note": "规约要求 out = x + y，实现写成了 x - y：x = [1, 2, 3, 4] 时输出 [-9, -18, -27, -36]。",
+  "trigger": {
+    "args": {
+      "n_elements": 4
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 4,
+        "init": [
+          1,
+          2,
+          3,
+          4
+        ]
+      },
+      "y_ptr": {
+        "base": 100,
+        "size": 4,
+        "init": [
+          10,
+          20,
+          30,
+          40
+        ]
+      },
+      "out_ptr": {
+        "base": 200,
+        "size": 4
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "postcondition"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

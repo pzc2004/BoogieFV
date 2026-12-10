@@ -1,0 +1,36 @@
+{
+  "title": "访存缺掩码",
+  "frontend": "triton",
+  "buggy": "examples/triton/oob.py",
+  "fixed": "fixed.py",
+  "note": "n_elements = 300 不是块大小 128 的整数倍：第 2 个程序的后 84 个 lane 读写越界。",
+  "trigger": {
+    "args": {
+      "n_elements": 300
+    },
+    "grid": {
+      "n_programs0": 3
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 300,
+        "init": "iota"
+      },
+      "out_ptr": {
+        "base": 1000,
+        "size": 300
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "assert"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

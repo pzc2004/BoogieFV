@@ -1,0 +1,45 @@
+{
+  "title": "-inf 减 -inf 得 NaN",
+  "frontend": "triton",
+  "buggy": "examples/tensorlean/softmax_rescale.py",
+  "fixed": "examples/tensorlean/softmax_rescale_fixed.py",
+  "note": "m = m_new = -inf 时 m - m_new = NaN。修好的版本把两个操作数都限制在有限范围内，所以这组触发数据对它是合法的反例：它会报“前提不成立”。",
+  "trigger": {
+    "buffers": {
+      "m_ptr": {
+        "base": 0,
+        "size": 16,
+        "init": [
+          "-inf",
+          1.0,
+          2.0,
+          3.0
+        ]
+      },
+      "m_new_ptr": {
+        "base": 100,
+        "size": 16,
+        "init": [
+          "-inf",
+          1.0,
+          2.0,
+          3.0
+        ]
+      },
+      "out_ptr": {
+        "base": 200,
+        "size": 16
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "assert"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "precondition"
+    }
+  }
+}

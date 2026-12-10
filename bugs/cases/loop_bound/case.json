@@ -1,0 +1,42 @@
+{
+  "title": "循环上界差一",
+  "frontend": "triton",
+  "buggy": "buggy.py",
+  "fixed": "examples/triton/loop_store.py",
+  "note": "窗口宽 4，循环只跑 3 次：x = [1, 2, 4, 8, …] 时 out[0] = 7 而不是 15。",
+  "trigger": {
+    "args": {
+      "n_elements": 2
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 5,
+        "init": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ]
+      },
+      "out_ptr": {
+        "base": 100,
+        "size": 2
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "postcondition"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "title": "int32 溢出",
+  "frontend": "triton",
+  "buggy": "buggy.py",
+  "fixed": "examples/triton/vector_add_ovf.py",
+  "note": "2147483647 + 1 在 int32 里回绕成 -2147483648。修好的版本靠前条件限制输入范围，所以这组触发数据对它是合法的反例：它会报“前提不成立”。",
+  "trigger": {
+    "args": {
+      "n_elements": 2
+    },
+    "grid": {
+      "n_programs0": 1
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 2,
+        "init": [
+          2147483647,
+          1
+        ]
+      },
+      "y_ptr": {
+        "base": 100,
+        "size": 2,
+        "init": [
+          1,
+          1
+        ]
+      },
+      "out_ptr": {
+        "base": 200,
+        "size": 2
+      }
+    }
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "assert"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "precondition"
+    }
+  }
+}
