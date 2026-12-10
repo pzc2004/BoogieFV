@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bug 分类体系</title>
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">
+    <h1>bug 分类体系</h1>
+    <div id="summary" aria-live="polite"></div>
+  </div>
+  <div class="controls">
+    <input id="search" type="search" placeholder="搜索分类、样例、说明…" autocomplete="off" aria-label="搜索">
+    <div class="seg" role="tablist" aria-label="视图">
+      <button data-view="tree" class="on" role="tab">分类树</button>
+      <button data-view="matrix" role="tab">检出矩阵</button>
+    </div>
+    <button id="recheck" title="重新跑一遍验证器与触发数据重放">全部重新验证</button>
+  </div>
+</header>
+<nav id="chips" aria-label="大类"></nav>
+<main>
+  <section id="stage">
+    <div id="notice" hidden></div>
+    <svg id="graph" role="img" aria-label="分类树"><g id="viewport"></g></svg>
+    <div id="matrix" hidden></div>
+    <div id="toolbar">
+      <button id="zoom-in" title="放大" aria-label="放大">＋</button>
+      <button id="zoom-out" title="缩小" aria-label="缩小">－</button>
+      <button id="zoom-fit" title="适应窗口">适应</button>
+    </div>
+  </section>
+  <aside id="panel" aria-live="polite"></aside>
+</main>
+<noscript>这个页面需要 JavaScript。</noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>
