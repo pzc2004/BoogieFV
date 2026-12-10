@@ -22,8 +22,11 @@ class TestAgentLoop(unittest.TestCase):
         dst = self.dir / pathlib.Path(relative).name
         shutil.copy(EXAMPLES / relative, dst)
         text = dst.read_text(encoding="utf-8")
-        spec = (triton_spec_hash(translate_triton(text).spec) if triton
-                else boogie_spec_hash(parse_boogie(text)))
+        if triton:
+            program = translate_triton(text)
+            spec = triton_spec_hash(program.spec, program.signature)
+        else:
+            spec = boogie_spec_hash(parse_boogie(text))
         write_lock(dst, spec)
         return dst
 

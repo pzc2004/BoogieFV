@@ -240,6 +240,30 @@ class TestPythonLock(unittest.TestCase):
             verify_python(fn("return x", ["ensures: result == x + 1"]), lock=report.spec_version)
         self.assertEqual(verify_python(base, lock=report.spec_version)[0].status, "PASS")
 
+    def test_invariant_is_not_part_of_the_spec(self):
+        """循环不变式是证明提示：换一种写法不算改规约。"""
+        body = "s = 0\ni = 0\nwhile i < n:\n    s = s + i\n    i = i + 1\nreturn s"
+        doc = ["requires: n >= 0", "ensures: 2 * result == n * (n - 1)",
+               "invariant: 0 <= i and i <= n", "invariant: 2 * s == i * (i - 1)"]
+        base, _ = verify_python(fn(body, doc, params="n: int"))
+        tuned, _ = verify_python(fn(body, doc[:2] + ["invariant: i >= 0 and i <= n"] + doc[3:],
+                                    params="n: int"))
+        self.assertEqual(base.status, "PASS")
+        self.assertEqual(tuned.status, "PASS")
+        self.assertEqual(base.spec_version, tuned.spec_version)
+
+    def test_signature_is_part_of_the_spec(self):
+        """参数签名（名字、类型、返回类型）进规约 hash：改了直接拒收。"""
+        base, _ = verify_python(fn("return x", ["ensures: result == x"]))
+        for params, ret in (("x: bool", "bool"), ("x: int, y: int", "int")):
+            with self.subTest(params=params):
+                changed, _ = verify_python(fn("return x", ["ensures: result == x"],
+                                               params=params, ret=ret))
+                self.assertNotEqual(base.spec_version, changed.spec_version)
+                with self.assertRaises(SpecLockError):
+                    verify_python(fn("return x", ["ensures: result == x"],
+                                     params=params, ret=ret), lock=base.spec_version)
+
     def test_notes_list_the_model_assumptions(self):
         _, program = verify_python(fn("return len(a)", params="a: list[int]"))
         self.assertTrue(any("a__len >= 0" in note for note in program.notes))

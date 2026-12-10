@@ -129,7 +129,12 @@ def translate_python(source: str) -> PythonProgram:
         "只验证部分正确性：不证明循环终止。",
         "没有建模：浮点、异常、类、闭包、生成器、推导式。",
     ]
-    return PythonProgram(functions[-1].name, procedures, notes, spec, lines, traces, overflows)
+    signature = {"functions": {name: {"params": [[n, ty] for n, ty in info.params],
+                                        "returns": info.ret}
+                                 for name, info in infos.items()},
+                 "entry": functions[-1].name}
+    return PythonProgram(functions[-1].name, procedures, notes, spec, lines, traces, overflows,
+                         signature)
 
 
 def verify_python(source: str, timeout_ms: int = 10000, lock: str = None):
@@ -139,7 +144,7 @@ def verify_python(source: str, timeout_ms: int = 10000, lock: str = None):
     整个文件作为一条 Boogie++ 程序验证（函数之间按契约调用），行号再换回 Python 源码。
     """
     program = translate_python(source)
-    spec_version = triton_spec_hash(program.spec)
+    spec_version = triton_spec_hash(program.spec, program.signature)
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
     text, starts = "", {}

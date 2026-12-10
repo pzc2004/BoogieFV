@@ -26,3 +26,4 @@ class PythonProgram:
     lines: dict = field(default_factory=dict)        # 过程名 -> {生成代码行号: Python 源码行号}
     traces: dict = field(default_factory=dict)       # 过程名 -> 执行轨迹
     overflows: dict = field(default_factory=dict)    # 过程名 -> 溢出检查宽度
+    signature: dict = field(default_factory=dict)    # {functions: {名: {params, returns}}, entry}

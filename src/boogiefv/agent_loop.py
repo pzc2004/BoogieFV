@@ -34,7 +34,8 @@ class Round:
 
 def spec_hash_of(text: str, triton: bool) -> str:
     if triton:
-        return triton_spec_hash(translate_triton(text).spec)
+        program = translate_triton(text)
+        return triton_spec_hash(program.spec, program.signature)
     return boogie_spec_hash(parse_boogie(text))
 
 

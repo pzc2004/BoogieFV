@@ -36,9 +36,11 @@ def lock_main(argv):
         return 2
     try:
         if triton_mode:
-            spec = triton_spec_hash(translate_triton(text).spec)
+            program = translate_triton(text)
+            spec = triton_spec_hash(program.spec, program.signature)
         elif python_mode:
-            spec = triton_spec_hash(translate_python(text).spec)
+            program = translate_python(text)
+            spec = triton_spec_hash(program.spec, program.signature)
         else:
             spec = boogie_spec_hash(parse_boogie(text))
     except (ParseError, TritonError, PythonError) as e:

@@ -60,25 +60,50 @@ class TestTritonSpecHash(unittest.TestCase):
     def source(self, name):
         return (EXAMPLES / f"{name}.py").read_text(encoding="utf-8")
 
+    def hash_of(self, text):
+        program = translate_triton(text)
+        return triton_spec_hash(program.spec, program.signature)
+
     def test_body_does_not_change_hash(self):
-        a = translate_triton(self.source("vector_add")).spec
-        b = translate_triton(self.source("vector_add_bug")).spec
-        self.assertEqual(triton_spec_hash(a), triton_spec_hash(b))
+        self.assertEqual(self.hash_of(self.source("vector_add")),
+                         self.hash_of(self.source("vector_add_bug")))
 
     def test_reformatting_spec_does_not_change_hash(self):
-        a = triton_spec_hash(translate_triton(self.source("vector_add")).spec)
         text = self.source("vector_add").replace("assumes: n_elements >= 0",
                                                  "assumes:   n_elements   >=   0")
-        b = triton_spec_hash(translate_triton(text).spec)
-        self.assertEqual(a, b)
+        self.assertEqual(self.hash_of(self.source("vector_add")), self.hash_of(text))
 
     def test_changing_spec_changes_hash(self):
-        a = triton_spec_hash(translate_triton(self.source("vector_add")).spec)
         text = self.source("vector_add").replace(
             "read(x_ptr, offsets) + read(y_ptr, offsets)",
             "read(x_ptr, offsets) - read(y_ptr, offsets)")
-        b = triton_spec_hash(translate_triton(text).spec)
-        self.assertNotEqual(a, b)
+        self.assertNotEqual(self.hash_of(self.source("vector_add")), self.hash_of(text))
+
+    def test_invariant_does_not_change_hash(self):
+        """循环不变式是证明提示：agent 调整它不算改规约。"""
+        text = self.source("loop_store").replace("invariant: 0 <= i and i <= 4",
+                                                 "invariant: 0 <= i and i <= 5")
+        self.assertNotEqual(text, self.source("loop_store"))
+        self.assertEqual(self.hash_of(self.source("loop_store")), self.hash_of(text))
+
+    def test_signature_changes_hash(self):
+        """参数签名（名字、顺序、种类）进规约 hash。"""
+        text = self.source("vector_add").replace(
+            "def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):",
+            "def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, extra, BLOCK_SIZE: tl.constexpr):")
+        self.assertNotEqual(text, self.source("vector_add"))
+        self.assertNotEqual(self.hash_of(self.source("vector_add")), self.hash_of(text))
+
+    def test_lock_accepts_new_invariant_and_rejects_new_parameter(self):
+        text = self.source("loop_store")
+        spec = self.hash_of(text)
+        tuned = text.replace("invariant: 0 <= i and i <= 4", "invariant: i <= 4 and 0 <= i")
+        report, _ = verify_triton(tuned, lock=spec)
+        self.assertEqual(report.status, "PASS")
+        widened = text.replace("def window_sum_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):",
+                               "def window_sum_kernel(x_ptr, out_ptr, n_elements, extra, BLOCK: tl.constexpr):")
+        with self.assertRaises(SpecLockError):
+            verify_triton(widened, lock=spec)
 
 
 class TestLockWorkflow(unittest.TestCase):
@@ -103,7 +128,8 @@ class TestLockWorkflow(unittest.TestCase):
 
     def test_triton_lock_rejects_weakened_spec(self):
         text = (EXAMPLES / "vector_add.py").read_text(encoding="utf-8")
-        spec = triton_spec_hash(translate_triton(text).spec)
+        program = translate_triton(text)
+        spec = triton_spec_hash(program.spec, program.signature)
         report, _ = verify_triton(text, lock=spec)
         self.assertEqual(report.status, "PASS")
         self.assertTrue(report.spec_locked)

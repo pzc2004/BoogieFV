@@ -64,6 +64,7 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
         overflows={k: v for prog in programs.values() for k, v in prog.overflows.items()},
         grids={k: v for prog in programs.values() for k, v in prog.grids.items()},
         atomic_lines={k: v for prog in programs.values() for k, v in prog.atomic_lines.items()},
+        signature={name: programs[name].signature[name] for name in programs},
     )
 
 
@@ -148,7 +149,10 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                          writes={a.ptr for a in lane.body.accesses if a.kind in ("store", "atomic")},
                          traces={lane_name: lane.body.trace}, store_lines={lane_name: store_line},
                          overflows={lane_name: ctx.overflow}, grids={lane_name: dict(ctx.grid)},
-                         atomic_lines={lane_name: lane.atomic_lines or set()})
+                         atomic_lines={lane_name: lane.atomic_lines or set()},
+                         signature={kernel.name: [[p, "ptr" if p in ctx.pointers else
+                                                  "constexpr" if p in ctx.consts else "scalar"]
+                                                 for p in ctx.params]})
 
 
 def _build_lane(ctx, probe):
@@ -340,7 +344,7 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
     if overflow is True:
         overflow = "int32"
     program = translate_triton(source, overflow=overflow or None)
-    spec_version = triton_spec_hash(program.spec)
+    spec_version = triton_spec_hash(program.spec, program.signature)
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
     results = []

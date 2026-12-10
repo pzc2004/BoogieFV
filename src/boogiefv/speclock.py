@@ -1,10 +1,9 @@
 """规约锁定：只对对外规约算 hash，并把人工确认过的 hash 记到 lock 文件里。
 
 规约 = 前条件 + 后条件 + 参数签名 + 人工确认的假设
-（Boogie++ 里是 `assume` 语句；Triton 里是 docstring 的
-requires / ensures / assumes / size / const / pointers）。
-实现和内部循环不变式不参与 hash，所以 agent 改实现不会触发规约变更，
-改规约或新增 `assume` 一定会触发。
+（Boogie++ 里是 `assume` 语句；Triton / Python 里是 docstring 的规约行）。
+实现和内部循环不变式不参与 hash，所以 agent 改实现或调不变式不会触发规约变更，
+改规约、改签名或新增 `assume` 一定会触发。
 """
 import hashlib
 import json
@@ -66,20 +65,35 @@ def boogie_spec_hash(program: Program) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def triton_spec_hash(spec: dict) -> str:
-    """Triton 规约来自 docstring：压缩空白后序列化，改排版不算改规约。"""
-    def squeeze(value):
-        if isinstance(value, str):
-            return " ".join(value.split())
-        if isinstance(value, (list, tuple)):
-            return [squeeze(v) for v in value]
-        if isinstance(value, dict):
-            return {k: squeeze(v) for k, v in value.items()}
-        return value
+def _squeeze(value):
+    """压缩空白：docstring 规约改排版不算改规约。"""
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, (list, tuple)):
+        return [_squeeze(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _squeeze(v) for k, v in value.items()}
+    return value
 
-    normalized = {key: squeeze(value) for key, value in spec.items()}
-    payload = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+def _without_invariants(value):
+    """去掉 invariant：循环不变式是证明提示，agent 可以调整，不进规约 hash。"""
+    if isinstance(value, dict):
+        return {k: _without_invariants(v) for k, v in value.items() if k != "invariant"}
+    if isinstance(value, (list, tuple)):
+        return [_without_invariants(v) for v in value]
+    return value
+
+
+def triton_spec_hash(spec: dict, signature) -> str:
+    """Triton / Python 前端的规约 hash：docstring 里的对外规约行 + 参数签名。
+
+    spec 是 docstring 解析出来的规约字典，signature 是参数签名（参数名、种类或类型、
+    返回类型）。循环不变式（invariant）不参与：它是证明提示，不是对外契约。
+    """
+    payload = {"spec": _without_invariants(_squeeze(spec)), "signature": _squeeze(signature)}
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def source_hash(text: str) -> str:
