@@ -6,7 +6,7 @@
 
 项目报告见 [REPORT.md](REPORT.md)：问题、方法、实现、评估、信任边界与后续工作。
 
-BoogieFV 使用自研的 **Boogie++** 语言描述带规约的通用程序。Boogie++ 继承 Boogie 的核心语法，并提供可插拔的领域扩展机制；首个扩展方向是 Ascend/TileLang 风格的 kernel 与 tile 编程。Boogie++ 以形成 Boogie 兼容超集为长期目标；实现将先覆盖核心子集，再逐步补全兼容性。项目自行实现解析、程序分析、最弱前置条件（wp）计算、验证条件生成、SMT 求解与反例回译，并将验证器接入代码智能体的修复循环。
+BoogieFV 使用自研的 **Boogie++** 语言描述带规约的通用程序。Boogie++ 继承 Boogie 的核心语法，并提供可插拔的领域扩展机制；首个扩展是 Triton 子集前端（内核按逐 lane 降级，并自动生成不重叠、覆盖性、读写独立、frame 四类旁条件），第二个是普通 Python 子集前端。Boogie++ 以形成 Boogie 兼容超集为长期目标；实现先覆盖核心子集，再逐步补全兼容性。项目自行实现解析、程序分析、最弱前置条件（wp）计算、验证条件生成、SMT 求解与反例回译，并将验证器接入代码智能体的修复循环。
 
 ## 项目目标
 
@@ -20,30 +20,41 @@ BoogieFV 使用自研的 **Boogie++** 语言描述带规约的通用程序。Boo
 
 人主要审查规约是否正确，而不是逐行审 agent 生成的实现。
 
-## 目标架构
+## 验证流程
 
 ```text
 人的需求
    ↓
-agent：生成 Boogie++ 源码与规约
-   ↓
-自研解析器、类型和作用域检查
-   ↓
-领域扩展降级为 Boogie 核心语句
-   ↓
-CFG、数据流分析、候选不变式等预分析
-   ↓
+agent 起草规约（写进 Triton 内核 / Python 函数的 docstring）
+   ↓                                                  ← 尚无实现
+人确认，lock 规约 hash
+   ↓                                                  ← speclock.py
+agent 写或改实现（Triton 内核 / Python 函数）
+   ↓                                                  ← agent 在外部；闭环由 agent_loop.py 驱动
+前端把源码和规约翻译成 Boogie++ 过程
+   （Triton：逐 lane 过程 + 不重叠、覆盖性、读写独立、frame 旁条件；
+     Python：每个函数一条过程）
+   ↓                                                  ← triton/ pyfront/
+Boogie++ 解析器、声明与类型检查
+   ↓                                                  ← parser.py boogie_parser.py semantic.py
 自研 wp / VC 生成器
-   ↓
+   ↓                                                  ← vcgen.py
 SMT-LIB → Z3
    ├─ unsat：通过
    ├─ sat：返回反例与源码位置
-   └─ unknown/超时：拒收
-   ↓
-结构化反馈给 agent；agent 修实现或内部不变式
+   └─ unknown / 超时：拒收
+   ↓                                                  ← solver.py
+结构化反馈给 agent；agent 修实现或内部不变式（规约 hash 对不上则直接拒收）
+                                                      ← verify.py agent_loop.py
 ```
 
-上图是目标架构，并非全部已经实现；具体完成范围见下文“当前状态”。官方 Boogie 只用于语义参考和可选的差分对照，不代替主验证流程。
+每一格右边的 `←` 后面是实现它的模块（`src/boogiefv/` 下），`tests/test_docs.py` 会检查这些模块存在。
+
+规约不是单独的 Boogie++ 文件：Triton 和 Python 的规约都写在源码的 docstring 里（`requires` / `ensures` / `assumes` / `size` / `disjoint` 等行），由前端和实现一起翻译成 Boogie++；直接写 Boogie++ 程序时，规约就是 `requires` / `ensures` 子句。
+
+Boogie++ 程序也可以直接作为输入（`boogiefv foo.bpl`），这时 Boogie++ 文本是手写的，没有翻译这一步，`examples/boogie/` 下的例子都是这样写的。修复闭环 `boogiefv.agent_loop` 目前接的是 Triton 内核和 Boogie++ 程序两种输入，Python 前端还没接进去。
+
+还没实现的两步："agent 从自然语言起草规约"（现在的闭环里规约由人写，agent 只改实现），以及 CFG、数据流分析、候选不变式等预分析（见 docs/design.md 第 8 节）。官方 Boogie 只用于语义参考和可选的差分对照，不代替主验证流程。
 
 ## Boogie++ 语言
 
@@ -53,7 +64,7 @@ SMT-LIB → Z3
 - 赋值（int 与 bool）、if、while、`invariant`；
 - `div` / `mod`（除数必须是正整数常量）；
 - `bv8` / `bv16` / `bv32` / `bv64`：补码整数，算术回绕、比较按有符号数；
-- `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较遇 NaN 为假；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
+- `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较按 IEEE 语义（`< <= > >= ==` 遇 NaN 为假，`!=` 为真）；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
 - `assert`、`assume`、`havoc`；
 - `function` / `axiom`：未解释函数与公理（`function sum(m: [int]int, lo: int, hi: int): int;`、`axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;`），公理是每条 VC 的前提；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；
 - `ite(c, a, b)`：算术表达式里的条件选择；
@@ -87,13 +98,13 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     tl.store(out_ptr + offsets, out, mask=mask)
 ```
 
-前端用 Python 标准库 `ast` 解析内核，不依赖 Triton 本身。它引入符号 pid 与符号 lane，把每个 tile 值取成"第 lane 个元素"，于是内核体变成一段标量 Boogie++ 程序；再自动生成三条旁条件——写入地址互不重叠、输出区间被覆盖、同一指针上其他 lane 的写入不影响本 lane 的读取——以及掩码为假时不改写的 frame 条件。逐 lane 过程和旁条件都由同一个 wp/VC/Z3 内核验证。
+前端用 Python 标准库 `ast` 解析内核，不依赖 Triton 本身。它引入符号 pid 与符号 lane，把每个 tile 值取成"第 lane 个元素"，于是内核体变成一段标量 Boogie++ 程序；再自动生成三条旁条件——不同 (pid, lane) 的写入地址互不重叠、输出区间被覆盖、别的 lane 的写入不影响本 lane 的读取——以及掩码为假时不改写的 frame 条件。逐 lane 过程和旁条件都由同一个 wp/VC/Z3 内核验证。
 
-所有指针共用一张内存图，地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
+同一元素类型的指针共用一张内存图（int 用 `mem`，f32 用 `memf`），地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
 
 一个文件里可以有多个内核。文件开头的 docstring 用 `launch:` 声明启动顺序：分号分隔阶段，阶段之间顺序执行，同一阶段里的内核并发执行。并发阶段里的内核，一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明它们不重叠；否则直接拒收并列出所有冲突的缓冲区。顺序启动的内核之间没有竞争。
 
-`tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子操作的返回值取决于调度顺序，不能出现在 `ensures` 里。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum(a, k)`，每一步把 `__asum` 展开一次；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
+`tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子操作的返回值取决于调度顺序，不能出现在 `ensures` 里。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum1(a, k)`，每一步用 `assume` 的公理把 `__asum1` 展开一次（递归出现的位置换成 `__asum1`，避免求解器无限展开）；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
 
 二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
 
@@ -193,6 +204,44 @@ TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kern
 
 这些是最小复现，不是那些生产内核本身：它们用 CUDA C++ / CuTe DSL、TMA、warp 特化、`tl.dot`、exp 等，超出本项目的 Triton 子集。
 
+## bug 分类体系与触发数据重放
+
+`bugs/` 是一套自顶向下的缺陷分类（`bugs/taxonomy.json`）：症状 → 细分 → 最细的 bug 类型（叶子），叶子下面挂具体样例。节点可以有多个父节点，同一个 bug 类型可以从不同角度归类（比如"原地 stencil"既是读-写冲突，也是缓冲区重叠）。每个样例（`bugs/cases/<id>/`）包含带 bug 的代码、修好的代码、会出错的数据（`case.json` 里的 `trigger`）和预期结论。
+
+对每个样例问两个问题：
+
+- **静态**：验证器对带 bug 的代码怎么判？
+- **重放**：在会出错的数据上真正执行一遍，会发生什么？并发内核的顺序是固定下来的：逐 lane 过程是协程，调度器（`boogiefv/schedule.py`）按 `sequential`（逐个执行到底）、`reverse`（逆序）、`interleaved`（所有 lane 轮流各走一步，每步是一次读或写内存；`tl.atomic_add` 的读-改-写算一步）三种调度各跑一遍，也可以在 `trigger` 里用 `order` 指定哪几个 lane、按什么顺序执行。同一份数据换一种调度，最终内存不同就是数据竞争。
+
+```bash
+uv run python tools/bug_taxonomy.py                # 分类树 + 每个样例的结论
+uv run python tools/bug_taxonomy.py --no-replay    # 只跑验证器
+uv run python tools/bug_taxonomy.py --only race    # 只看某一类
+uv run python tools/bug_taxonomy.py --show ww_scatter   # 打印一个样例的代码和触发数据
+```
+
+当前 42 个分类节点、26 个叶子、21 个样例：带 bug 的代码 17 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），3 个漏检。漏检的三类都登记在案，重放时 bug 确实发生：
+
+| 漏检的样例 | 为什么查不出 | 重放时 |
+|---|---|---|
+| 原子操作的返回值依赖调度（`atomic_return`） | `tl.atomic_add` 只验证内存安全，返回值不在验证范围内 | 正序输出 [0, 1, 3]，逆序 [5, 3, 0] |
+| 循环变量不收敛（`infinite_loop`） | 只验证部分正确性 | 超过步数上限，不终止 |
+| 规约太弱（`weak_spec`） | 规约只说了下界，实现把上界写错了 | 输出与修好的版本不同；同一份实现补全规约后（`strict.py`）验证器就能拒收 |
+
+### 可视化前端
+
+`bugs/viewer/` 是一个不依赖任何框架的静态页面，代码里不写死任何数据：分类树、样例、代码、触发数据都在运行时读上面那些 JSON（和 Python 侧读的是同一份文件），结论的显示文字和验证结果来自本地服务。
+
+```bash
+uv run python tools/bug_taxonomy_viewer.py     # http://127.0.0.1:8765/bugs/viewer/
+```
+
+- **分类树**：自顶向下展开，叶子右边是它的样例；可拖动、缩放、搜索，点大类标签只放大那一棵子树。
+- **检出矩阵**：每个样例一行的表（所属分类、验证器结论、重放结论、是否符合预期）。
+- **样例详情**：三份代码（带 bug / 修好 / 只补全规约）与逐行差异、触发数据、"不同调度下的最终状态"——只列随调度而变或与修好的版本不同的地址。
+- 打开页面后逐个样例跑验证器与重放，结果陆续显示；`?case=<id>`、`?node=<id>`、`?view=matrix` 可以直接链接到某个样例、分类或矩阵。
+- 服务只监听 127.0.0.1。前端脚本的纯逻辑（建模、布局、差异、状态对比）用 `node --test bugs/viewer/model.test.mjs` 测。
+
 ## GPU 对照测试
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 里的内核，与纯 Python 参考实现比对，用来确认"验证结论与实际执行一致"。显存用 ctypes 调 libcudart 申请，不依赖 torch；脚本只在带 GPU 的环境里运行，验证器本身不依赖它。
@@ -203,7 +252,7 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，二维 9 种 M×N，共 131 组）见 `docs/gpu-diff-output.txt`：18 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
+最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，tile_max / row_sum 用 M ∈ {16, 32}，blocksum 用 n ∈ {0, 128, 256, 1024}，二维 9 种 M×N，共 131 组）见 `docs/gpu-diff-output.txt`：18 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
 
 ## 变异测试
 
@@ -224,7 +273,7 @@ uv run python tools/mutate.py --gpu      # 漏过的变异体再上 GPU 比对
 
 循环不变式允许调整，因为它不改变对外正确性要求，且仍须通过入口、保持、退出三类验证条件。
 
-规约锁定的实现：规约 hash 只覆盖对外规约（Boogie++ 的 `requires`/`ensures`、参数签名和 `assume`；Triton 的 docstring 规约行），实现和内部循环不变式不参与，改排版也不算改规约。人工确认后用 `lock` 子命令把 hash 写进 `<文件>.lock.json`，之后每次验证都先核对；不一致就直接拒收（退出码 3），不做验证。
+规约锁定的实现：规约 hash 只覆盖对外规约（Boogie++ 的全局变量、未解释函数与公理、每个过程的签名、`requires` / `ensures` 和过程体里的 `assume`；Triton 与 Python 的 docstring 规约行（不含 `invariant:`）加参数签名），实现和内部循环不变式不参与，改排版也不算改规约。人工确认后用 `lock` 子命令把 hash 写进 `<文件>.lock.json`，之后每次验证都先核对；不一致就直接拒收（退出码 3），不做验证。
 
 ```bash
 uv run boogiefv lock --triton examples/triton/vector_add.py
@@ -234,13 +283,14 @@ uv run boogiefv --triton examples/triton/vector_add.py
 agent 修复闭环由 `boogiefv.agent_loop` 实现：先 lock，再循环"验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证"。改动规约的补丁直接退回，源文件不动；只有全部通过才写回。agent 可插拔：`manual`（默认，人改文件后回车）、`scripted`（预设补丁，测试和演示用）。三个演示见 [docs/agent-loop-demo.md](docs/agent-loop-demo.md)。
 
 ```bash
+uv run boogiefv lock --triton examples/triton/vector_add_bug.py      # 闭环要求目标文件已有 lock
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 ```
 
 ## 验证语义与边界
 
 - 首先支持**部分正确性**：若程序终止，则满足后条件；终止性需要额外的 variant 机制。
-- 初始整数采用数学整数；Boogie++ 另有 `bv32` 类型按 32 位补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
+- 初始整数采用数学整数；Boogie++ 另有 `bv8` / `bv16` / `bv32` / `bv64` 类型按补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
@@ -255,24 +305,30 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 4. **agent 闭环**：规约锁定、失败反馈、实现修复与不变式调整。
 5. **评估**：通用程序与 kernel 的 benchmark、修复轮数、有无反例反馈对比、unknown 比例。
 6. **可选扩展**：简单浮点案例、官方 Boogie 差分对照。
+7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性与死锁、多 GPU 集合通信。
 
 ## 当前状态
 
-核心层只保留一条输入链路：**Boogie 核心语法**（早期 IMP 原型已删除）：
+核心层是 **Boogie 核心语法**的一个子集（早期 IMP 原型已删除）：
 
-- 单个 procedure、requires/ensures、var、if/else、while/invariant、assert/assume/havoc、`==>` 蕴含；
-- map/数组读写和 `forall`/`exists` 量词。
+- 多个 `procedure`（最后一个是入口）、`requires` / `ensures` / `modifies`、过程调用、全局变量、`old(e)`；
+- 赋值（int 与 bool）、if、while + `invariant`、`assert` / `assume` / `havoc`、`div` / `mod`；
+- map/数组读写、`forall` / `exists` 量词、`ite`；
+- `bv8` / `bv16` / `bv32` / `bv64`、`f32`、未解释函数与公理（`function` / `axiom`）。
 
 自研 wp 与 Z3 求解之上已加入：
 
-- 变量声明、作用域与类型检查；
-- map/数组读写与量词，替换避免变量捕获；
-- JSON 验证报告、源码行号与规约 hash；
-- 反例是否满足前条件的标注，以及“实现错误/不变式不足”的失败提示；
-- Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile。
-- 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递。
+- 变量声明、作用域与类型检查；替换避免变量捕获；
+- JSON 验证报告、源码行号与规约 hash、规约锁定（`lock`）；
+- 反例是否满足前条件的标注，失败时定位到源码行；
+- Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile；
+- 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递；
+- agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
+- Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
+- bug 分类体系（`bugs/`）：42 个分类节点、26 个叶子、21 个样例，每个样例给出验证器的静态结论和重放结论；
+- 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **229 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **289 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
@@ -288,6 +344,7 @@ uv run boogiefv examples/boogie/offbyone.bpl  # FAIL，并给出反例
 uv run boogiefv --triton examples/triton/vector_add.py
 uv run boogiefv --triton examples/triton/transpose.py   # 二维 tile
 uv run boogiefv --python examples/python/sum_to.py
+uv run python tools/bug_taxonomy.py
 uv run python -m unittest discover -s tests -v
 ```
 
