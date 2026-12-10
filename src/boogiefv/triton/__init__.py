@@ -39,10 +39,10 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   SMT 求解器判不了。二维的覆盖性还要用 covers: 声明输出地址空间、用 tiles: 说明每个
   坐标由哪条轴的 tile 铺满（覆盖性里的存在量词由它给出显式见证）。
 """
-from .frontend import translate_triton, verify_triton
+from .frontend import translate_kernels, translate_triton, verify_triton
 from .model import Access, TritonError, TritonProgram
 from .spec import parse_module_spec, parse_spec
 from .syntax import find_kernel, find_kernels
 from .translator import Translator
 
-__all__ = ["Access", "Translator", "TritonError", "TritonProgram", "find_kernel", "find_kernels", "parse_module_spec", "parse_spec", "translate_triton", "verify_triton"]
+__all__ = ["Access", "Translator", "TritonError", "TritonProgram", "find_kernel", "find_kernels", "parse_module_spec", "parse_spec", "translate_kernels", "translate_triton", "verify_triton"]

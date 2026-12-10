@@ -36,6 +36,8 @@ class TritonProgram:
     traces: dict = field(default_factory=dict)       # 逐 lane 过程名 -> 执行轨迹
     store_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 第一条 tl.store 的行号
     overflows: dict = field(default_factory=dict)    # 逐 lane 过程名 -> 溢出检查宽度
+    grids: dict = field(default_factory=dict)         # 逐 lane 过程名 -> {网格变量名: 上界文本}
+    atomic_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 原子加读-改-写语句的行号
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",

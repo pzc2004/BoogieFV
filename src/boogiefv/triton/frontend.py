@@ -32,6 +32,7 @@ class LaneProcedure:
     body: Translator
     functional: bool           # ensures 里用了 atomic_sum：功能规约放到顺序化的整核过程里
     ensures: list
+    atomic_lines: set = None     # 原子加的读-改-写语句在生成代码里的行号
 
 
 def translate_triton(source: str, overflow: str = None) -> TritonProgram:
@@ -61,7 +62,26 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
         traces={k: v for prog in programs.values() for k, v in prog.traces.items()},
         store_lines={k: v for prog in programs.values() for k, v in prog.store_lines.items()},
         overflows={k: v for prog in programs.values() for k, v in prog.overflows.items()},
+        grids={k: v for prog in programs.values() for k, v in prog.grids.items()},
+        atomic_lines={k: v for prog in programs.values() for k, v in prog.atomic_lines.items()},
     )
+
+
+def translate_kernels(source: str, overflow: str = None):
+    """逐个翻译文件里的每个内核，不检查 launch: 声明。返回 ({内核名: TritonProgram}, 模块规约)。
+
+    具体执行（schedule.py）用它拿到每个内核的逐 lane 过程：并发启动的内核之间即使有
+    缓冲区冲突（translate_triton 会拒绝），也照样可以按调度顺序重放。
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        raise TritonError(f"内核源码语法错误：第 {e.lineno} 行 {e.msg}")
+    kernels = find_kernels(tree)
+    module_spec = parse_module_spec(ast.get_docstring(tree))
+    programs = {k.name: _translate_kernel(k, parse_spec(ast.get_docstring(k)), overflow)
+                for k in kernels}
+    return programs, module_spec
 
 
 def _check_schedule(programs: dict, module_spec: dict) -> list:
@@ -127,7 +147,8 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                          reads={a.ptr for a in lane.body.accesses if a.kind in ("load", "atomic")},
                          writes={a.ptr for a in lane.body.accesses if a.kind in ("store", "atomic")},
                          traces={lane_name: lane.body.trace}, store_lines={lane_name: store_line},
-                         overflows={lane_name: ctx.overflow})
+                         overflows={lane_name: ctx.overflow}, grids={lane_name: dict(ctx.grid)},
+                         atomic_lines={lane_name: lane.atomic_lines or set()})
 
 
 def _build_lane(ctx, probe):
@@ -193,7 +214,14 @@ def _build_lane(ctx, probe):
     sum_decls = "".join(SUM_DECLS[ty] for ty in sorted(body.used_sums))
     shift = sum_decls.count("\n") + 1 if sum_decls else 0
     line_map = {n + len(main) - 2 + shift: src for n, src in body_lines.items()}
-    lane = LaneProcedure(sum_decls + "\n".join(main), line_map, body, functional, ensures)
+    # 原子加的读-改-写在生成代码里的行号：具体执行时这些访存不能被别的 lane 插进来
+    offset = len(main) - 2 + shift
+    atomic_lines = set()
+    for k in body.atomic_stmts:
+        relative = sum(text.count("\n") + 1 for text, _ in body.stmts[:k]) + 1
+        atomic_lines.add(relative + offset)
+    lane = LaneProcedure(sum_decls + "\n".join(main), line_map, body, functional, ensures,
+                         atomic_lines)
     return lane, stores
 
 

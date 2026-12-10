@@ -67,7 +67,8 @@ class Builtins:
             parts.append(text)
             shape = _broadcast(shape, term_shape)
         offset = " + ".join(parts)
-        return ptr, f"({ptr} + {offset})", shape, offset
+        # 偏移可以为空：tl.load(p) / tl.atomic_add(p, x) 这样直接写指针参数（所有 lane 同一个地址）
+        return ptr, (f"({ptr} + {offset})" if parts else ptr), shape, offset
 
     def eval_mask(self, mask_node, index_shape):
         """掩码：形状要与地址一致；内联重放时不允许依赖循环变量或循环里赋值的变量。"""
@@ -254,6 +255,9 @@ class Builtins:
             self.emit(f"if ({mask}) {{ {tmp} := {read}; {write} }} else {{ {tmp} := {zero}; }}")
             self.trace.append(("if", mask, [("assign", tmp, read, ty)],
                                [("assign", tmp, zero, ty)]))
+        # 读和写要么是相邻的两条语句，要么在同一条 if 语句里
+        self.atomic_stmts.update(range(len(self.stmts) - (2 if mask is None else 1),
+                                        len(self.stmts)))
         self.tainted.add(tmp)
         return tmp, shape
 

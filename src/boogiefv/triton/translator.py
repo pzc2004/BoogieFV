@@ -65,6 +65,7 @@ class Translator(Expressions, Builtins, Statements):
         self.loop_loads = set()   # 循环体里读取过的指针
         self.grid = {}        # 网格变量名 -> 上界文本（__pid{k} / __lane{k}）
         self.accesses = []    # 访存记录
+        self.atomic_stmts = set()   # tl.atomic_add 的读-改-写语句在 stmts 里的下标（重放时不可被打断）
         # ---- 内联重放的状态 ----
         self.decisions = list(decisions or [])   # 依次遇到 if 取哪个分支（True / False）
         self.path_conds = []                     # 到达当前语句要经过的分支条件
