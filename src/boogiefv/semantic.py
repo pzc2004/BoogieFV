@@ -165,6 +165,8 @@ def _check_stmt(stmt, declared: dict, procs: dict):
     elif isinstance(stmt, While):
         _check_bexpr(stmt.cond, declared)
         _check_bexpr(stmt.inv, declared)
+        if stmt.variant is not None and _type_of(stmt.variant, declared) != "int":
+            raise ParseError("decreases 的表达式必须是 int（终止度量按整数比较大小）")
         for child in stmt.body:
             _check_stmt(child, declared, procs)
     elif isinstance(stmt, Call):

@@ -1,10 +1,13 @@
 """最弱前置条件（wp）与验证条件（VC）生成。
 
-只处理部分正确性：证明"若程序终止，则后条件成立"，不证明终止性。
+默认只处理部分正确性：证明"若程序终止，则后条件成立"，不证明终止性。
 while 必须带不变式 inv，生成两条附加 VC：
-  - 保持：inv ∧ 循环条件 ⇒ wp(循环体, inv)
-  - 退出：inv ∧ ¬循环条件 ⇒ 后条件
+  - 保持：上下文 ∧ inv ∧ 循环条件 ⇒ wp(循环体, inv)
+  - 退出：上下文 ∧ inv ∧ ¬循环条件 ⇒ 后条件
 整条 while 语句本身的 wp 结果就是 inv，由外层继续向前传播。
+"上下文"是到达这个循环时已经成立的式子：外层循环的不变式与循环条件、外层 if 的分支条件。
+最外层（且不在分支里）的循环没有上下文，两条 VC 就是 inv ∧ 条件 ⇒ …。
+while 后面写了 decreases e，就再加两条 VC 证明终止（见 _variant_vcs）；不写就只证部分正确性。
 
 过程调用按契约验证，不展开被调用过程的实现：
   wp(call r := f(a), Q) = Pre_f[a]
@@ -24,12 +27,12 @@ from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, B
                         Program,
                         Quantifier,
                         Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
-                        subst, subst_bool)
+                        names_expr, subst, subst_bool)
 
 
 @dataclass
 class VC:
-    kind: str        # entry / preserve / exit
+    kind: str        # entry / preserve / exit / variant
     description: str
     formula: BExpr
     line: int = 0
@@ -44,15 +47,29 @@ class Context:
     procs: dict
 
 
-def wp_stmts(stmts: list, post: BExpr, vcs: list, ctx: Context) -> BExpr:
-    """从后往前计算语句序列的 wp，途中收集循环的附加 VC。"""
+def _and(*parts):
+    """把非 None 的部分按顺序合取起来；只有一个时就是它本身。"""
+    out = None
+    for part in parts:
+        if part is None:
+            continue
+        out = part if out is None else And(out, part)
+    return out
+
+
+def wp_stmts(stmts: list, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
+    """从后往前计算语句序列的 wp，途中收集循环的附加 VC。
+
+    path 是这一段语句所处的上下文（外层循环的不变式与条件、外层分支的条件），只用作
+    循环 VC 的前提，见 wp 里 While 的说明。
+    """
     result = post
     for stmt in reversed(stmts):
-        result = wp(stmt, result, vcs, ctx)
+        result = wp(stmt, result, vcs, ctx, path)
     return result
 
 
-def wp(stmt, post: BExpr, vcs: list, ctx: Context) -> BExpr:
+def wp(stmt, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
     if isinstance(stmt, (Skip, VarDecl)):
         return post
     if isinstance(stmt, Assign):
@@ -70,19 +87,51 @@ def wp(stmt, post: BExpr, vcs: list, ctx: Context) -> BExpr:
     if isinstance(stmt, Assume):
         return Imp(stmt.cond, post)
     if isinstance(stmt, If):
-        then_wp = wp_stmts(stmt.then_body, post, vcs, ctx)
-        else_wp = wp_stmts(stmt.else_body, post, vcs, ctx)
+        then_wp = wp_stmts(stmt.then_body, post, vcs, ctx, _and(path, stmt.cond))
+        else_wp = wp_stmts(stmt.else_body, post, vcs, ctx, _and(path, Not(stmt.cond)))
         return And(Imp(stmt.cond, then_wp), Imp(Not(stmt.cond), else_wp))
     if isinstance(stmt, While):
-        body_wp = wp_stmts(stmt.body, stmt.inv, vcs, ctx)
+        # 循环的 VC 必须对"能到达这个循环的状态"成立：除了自己的不变式与循环条件，
+        # 还带着外层的上下文 path；循环体里的循环再把 inv ∧ 条件接到 path 上。
+        start = _and(path, And(stmt.inv, stmt.cond))          # 进入循环体时的上下文
+        body_wp = wp_stmts(stmt.body, stmt.inv, vcs, ctx, start)
         vcs.append(VC("preserve", "循环不变式在循环体执行后保持",
-                      Imp(And(stmt.inv, stmt.cond), body_wp), stmt.line))
+                      Imp(start, body_wp), stmt.line))
         vcs.append(VC("exit", "退出循环后由不变式推出后续后条件",
-                      Imp(And(stmt.inv, Not(stmt.cond)), post), stmt.line))
+                      Imp(_and(path, And(stmt.inv, Not(stmt.cond))), post), stmt.line))
+        if stmt.variant is not None:
+            _variant_vcs(stmt, vcs, ctx, start)
         return stmt.inv
     if isinstance(stmt, Call):
         return wp_call(stmt, post, ctx)
     raise TypeError(f"未知语句节点: {stmt!r}")
+
+
+def _variant_vcs(stmt: While, vcs: list, ctx: Context, start: BExpr) -> None:
+    """decreases e 的两条 VC：每轮开始时 e >= 0；一轮结束后 e 比这一轮开始时小。
+
+    start 是进入循环体时的上下文（外层上下文 ∧ inv ∧ 循环条件）。
+    下降条件按"这一轮开始时的 e"来写：引入新变量 v0，assume v0 == e，再对循环体算
+    wp(e < v0)。循环体里嵌着的循环在"下降"这个后条件下的附加 VC 也要收进来：后条件里
+    出现 v0 的（内层循环的退出 VC）前提要带上 v0 == e；与已有 VC 相同的（内层循环的
+    保持 VC、它自己的 decreases）不重复收。其中没写 decreases 的内层循环只按部分正确性处理。
+    """
+    avoid = set(ctx.decls) | names_bexpr(start) | names_expr(stmt.variant)
+    before = fresh_name("__variant", avoid)
+    ctx.decls[before] = "int"
+    vcs.append(VC("variant", "循环度量非负（decreases）",
+                  Imp(start, Cmp(">=", stmt.variant, Num(0))), stmt.line))
+    extra = []
+    body = [Assume(Cmp("==", Var(before), stmt.variant))] + stmt.body
+    decreased = wp_stmts(body, Cmp("<", stmt.variant, Var(before)), extra, ctx, start)
+    vcs.append(VC("variant", "循环度量在循环体执行后严格下降（decreases）",
+                  Imp(start, decreased), stmt.line))
+    for vc in extra:
+        if before in names_bexpr(vc.formula):
+            vc = VC(vc.kind, vc.description,
+                    Imp(Cmp("==", Var(before), stmt.variant), vc.formula), vc.line)
+        if vc not in vcs:
+            vcs.append(vc)
 
 
 def wp_call(stmt: Call, post: BExpr, ctx: Context) -> BExpr:

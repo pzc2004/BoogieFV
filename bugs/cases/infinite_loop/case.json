@@ -1,9 +1,9 @@
 {
   "title": "循环变量不收敛",
   "frontend": "python",
-  "buggy": "examples/python/grow_forever.py",
+  "buggy": "buggy.py",
   "fixed": "fixed.py",
-  "note": "x = x + 1 永远大于 0。只验证部分正确性，验证器判 PASS；重放时超过步数上限。",
+  "note": "x = x + 1 永远大于 0。写了 decreases: x 之后验证器能查出来（循环度量不下降）；重放时超过步数上限。",
   "trigger": {
     "args": {
       "x": 3
@@ -11,7 +11,7 @@
   },
   "expect": {
     "buggy": {
-      "static": "pass",
+      "static": "reject",
       "replay": "diverge"
     },
     "fixed": {

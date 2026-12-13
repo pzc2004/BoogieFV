@@ -280,8 +280,12 @@ class BoogieParser(Parser):
                 self.expect(";")
             if not invariants:
                 raise ParseError("while 必须提供 invariant 循环不变式")
+            variant = None
+            if self.accept("decreases"):
+                variant = self.parse_aexpr()
+                self.expect(";")
             body = self.parse_block()
-            return While(cond, _conj(invariants), body)
+            return While(cond, _conj(invariants), body, variant=variant)
         if kind == "id" and val not in KEYWORDS:
             name = self.next()[1]
             indices = []

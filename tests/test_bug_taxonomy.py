@@ -10,8 +10,8 @@ import unittest
 from boogiefv.bugtax import Taxonomy, check_case, summarize
 from boogiefv.schedule import run_triton
 
-# 已知的漏检：验证器判 PASS、重放却出错的三类
-KNOWN_MISSES = {"atomic_return", "infinite_loop", "weak_spec"}
+# 已知的漏检：验证器判 PASS、重放却出错的两类
+KNOWN_MISSES = {"atomic_return", "weak_spec"}
 
 
 class TestTaxonomy(unittest.TestCase):
@@ -48,7 +48,7 @@ class TestTaxonomy(unittest.TestCase):
                 self.assertIn(verdicts["fixed"].replay, ("ok", "precondition"))
 
     def test_known_misses(self):
-        """漏检的样例正好是登记在案的三类。"""
+        """漏检的样例正好是登记在案的两类。"""
         misses = {case_id for case_id, verdicts in self.results.items()
                   if verdicts["buggy"].static == "pass"}
         self.assertEqual(misses, KNOWN_MISSES)

@@ -2,8 +2,9 @@
 
 TensorLean 在 FlashAttention-2/3/4、DeepGEMM、Liger Kernel 的生产内核里报了 66 个此前未知的 bug。
 examples/tensorlean/ 给其中五类各写了一个带 bug 的最小 Triton 内核和一个修好的版本：
-带 bug 的必须被拒收，修好的必须通过。第六类（不终止 / 死锁）我们只验证部分正确性，查不出来，
-用 examples/python/grow_forever.py 作为反例记录在案。
+带 bug 的必须被拒收，修好的必须通过。第六类（不终止 / 死锁）里，循环不收敛在写了 decreases
+之后能查出来（bugs/cases/infinite_loop/）；没写 decreases 时只验证部分正确性，
+examples/python/grow_forever.py 记录的就是这种情况。
 """
 import pathlib
 import unittest
@@ -72,7 +73,7 @@ class TestTensorLeanBugPatterns(unittest.TestCase):
         self.assertEqual(triton("softmax_rescale_fixed.py").status, "PASS")
 
     def test_non_termination_is_not_covered(self):
-        """不终止 / 死锁：只验证部分正确性，这个函数会被判 PASS（已知的不覆盖项）。"""
+        """不终止 / 死锁：没写 decreases 时只验证部分正确性，这个函数会被判 PASS。"""
         report, _ = verify_python((EXAMPLES / "python" / "grow_forever.py").read_text(encoding="utf-8"))
         self.assertEqual(report.status, "PASS")
 

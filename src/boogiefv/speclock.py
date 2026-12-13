@@ -76,12 +76,15 @@ def _squeeze(value):
     return value
 
 
-def _without_invariants(value):
-    """去掉 invariant：循环不变式是证明提示，agent 可以调整，不进规约 hash。"""
+HINT_KEYS = ("invariant", "decreases")
+
+
+def _without_hints(value):
+    """去掉 invariant / decreases：循环不变式和终止度量是证明提示，不是对外契约，不进规约 hash。"""
     if isinstance(value, dict):
-        return {k: _without_invariants(v) for k, v in value.items() if k != "invariant"}
+        return {k: _without_hints(v) for k, v in value.items() if k not in HINT_KEYS}
     if isinstance(value, (list, tuple)):
-        return [_without_invariants(v) for v in value]
+        return [_without_hints(v) for v in value]
     return value
 
 
@@ -89,9 +92,10 @@ def triton_spec_hash(spec: dict, signature) -> str:
     """Triton / Python 前端的规约 hash：docstring 里的对外规约行 + 参数签名。
 
     spec 是 docstring 解析出来的规约字典，signature 是参数签名（参数名、种类或类型、
-    返回类型）。循环不变式（invariant）不参与：它是证明提示，不是对外契约。
+    返回类型）。循环不变式（invariant）和终止度量（decreases）不参与：它们是证明提示，
+    不是对外契约。
     """
-    payload = {"spec": _without_invariants(_squeeze(spec)), "signature": _squeeze(signature)}
+    payload = {"spec": _without_hints(_squeeze(spec)), "signature": _squeeze(signature)}
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 

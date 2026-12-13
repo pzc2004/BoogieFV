@@ -126,7 +126,7 @@ def translate_python(source: str) -> PythonProgram:
         "规约（requires / ensures / invariant）由人确认；old(e) 指函数入口时的值。",
         "列表长度是自然数：每个列表参数自动带上 a__len >= 0，不需要写在 requires 里。",
         "list[int] 按值传递：函数调用不会修改调用方的列表，b = a 这样的别名不支持。",
-        "只验证部分正确性：不证明循环终止。",
+        "不写 decreases 的循环只验证部分正确性：不证明终止。",
         "没有建模：浮点、异常、类、闭包、生成器、推导式。",
     ]
     signature = {"functions": {name: {"params": [[n, ty] for n, ty in info.params],

@@ -770,5 +770,105 @@ class TestFunctions(unittest.TestCase):
                             boogie_spec_hash(parse_boogie(changed)))
 
 
+class TestTermination(unittest.TestCase):
+    """decreases：写了才证明终止，不写只证部分正确性。"""
+
+    COUNT = ("procedure f(n: int) returns (y: int)\n"
+             "  requires n >= 0;\n"
+             "  ensures y == n;\n"
+             "{ var i: int; i := 0; y := 0;\n"
+             "  while (i < n)\n"
+             "    invariant y == i;\n"
+             "    invariant i <= n;\n"
+             "    @D@\n"
+             "  { y := y + 1; i := i + 1; } }")
+
+    def source(self, decreases):
+        return self.COUNT.replace("@D@", decreases)
+
+    def kinds(self, src):
+        return [r.vc.kind for r in verify_source(src).results]
+
+    def invalid(self, src):
+        return [r for r in verify_source(src).results if r.status == "invalid"]
+
+    def test_terminating_loop_passes_with_variant(self):
+        src = self.source("decreases n - i;")
+        self.assertEqual(verify_source(src).status, "PASS")
+        self.assertEqual(self.kinds(src), ["entry", "preserve", "exit", "variant", "variant"])
+
+    def test_loop_without_variant_is_only_partially_correct(self):
+        src = self.source("")
+        self.assertEqual(verify_source(src).status, "PASS")
+        self.assertNotIn("variant", self.kinds(src))
+
+    def test_variant_that_does_not_decrease_is_rejected(self):
+        failed = self.invalid(self.source("decreases 1;"))
+        self.assertEqual([r.vc.kind for r in failed], ["variant"])
+        self.assertIn("严格下降", failed[0].vc.description)
+        self.assertEqual(failed[0].vc.line, 5)     # while 那一行
+
+    def test_variant_that_can_go_negative_is_rejected(self):
+        # i 每次加 2，n 为奇数时越过 n 继续跑：n - i 每轮都减，但会减成负数
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures true;\n"
+               "{ var i: int; i := 0;\n"
+               "  while (i != n)\n"
+               "    invariant i >= 0;\n"
+               "    decreases n - i;\n"
+               "  { i := i + 2; } }")
+        failed = self.invalid(src)
+        self.assertEqual([r.vc.kind for r in failed], ["variant"])
+        self.assertIn("非负", failed[0].vc.description)
+
+    def test_growing_loop_is_rejected_only_with_variant(self):
+        grow = ("procedure f(n: int) returns (y: int)\n"
+                "  requires n >= 0;\n"
+                "  ensures true;\n"
+                "{ y := n;\n"
+                "  while (y >= 0)\n"
+                "    invariant y >= 0;\n"
+                "    @D@\n"
+                "  { y := y + 1; } }")
+        self.assertEqual(verify_source(grow.replace("@D@", "")).status, "PASS")
+        failed = self.invalid(grow.replace("@D@", "decreases y;"))
+        self.assertEqual([r.vc.kind for r in failed], ["variant"])
+
+    def test_variant_must_be_int(self):
+        src = ("procedure f(b: bool) returns (y: int)\n"
+               "  ensures true;\n"
+               "{ y := 0;\n"
+               "  while (b)\n"
+               "    invariant true;\n"
+               "    decreases b;\n"
+               "  { y := y + 1; } }")
+        with self.assertRaises(ParseError):
+            verify_source(src)
+
+    def test_inner_loop_exit_is_used_for_the_outer_variant(self):
+        """外层循环的下降条件经过内层循环：要靠"内层循环退出时 j == 2"这条 VC 才证得出来。"""
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y == 0;\n"
+               "{ var i: int; var j: int; i := n; y := 0;\n"
+               "  while (i > 0)\n"
+               "    invariant i >= 0;\n"
+               "    invariant y == 0;\n"
+               "    decreases i;\n"
+               "  { j := 0;\n"
+               "    while (j < 2)\n"
+               "      invariant j >= 0;\n"
+               "      invariant j <= 2;\n"
+               "    { j := j + 1; }\n"
+               "    i := i - j + 1; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+        kinds = self.kinds(src)
+        # 内层循环的保持 VC 与后条件无关，只收一条；它的退出 VC 在"保持"和"下降"两个
+        # 后条件下各有一条（都带着外层循环的不变式与条件作前提）
+        self.assertEqual((kinds.count("preserve"), kinds.count("exit"), kinds.count("variant")),
+                         (2, 3, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

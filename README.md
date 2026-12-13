@@ -61,7 +61,7 @@ Boogie++ 程序也可以直接作为输入（`boogiefv foo.bpl`），这时 Boog
 继承的 Boogie 核心设施包括：
 
 - 多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；不支持递归；
-- 赋值（int 与 bool）、if、while、`invariant`；
+- 赋值（int 与 bool）、if、while、`invariant`、可选的 `decreases e`（终止度量：证明 e 每轮非负且严格下降）；
 - `div` / `mod`（除数必须是正整数常量）；
 - `bv8` / `bv16` / `bv32` / `bv64`：补码整数，算术回绕、比较按有符号数；
 - `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较按 IEEE 语义（`< <= > >= ==` 遇 NaN 为假，`!=` 为真）；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
@@ -183,15 +183,17 @@ def sum_to(n: int) -> int:
 - 类型：`int`、`bool`、`list[int]`（参数和返回值要有标注，`-> None` 表示没有返回值）；
 - 语句：赋值、增量赋值、`if` / `elif` / `else`、`while`、`for k in range(...)`（步长是正整数常量）、`return`（只能在函数末尾，或各分支都以 `return` 结尾的 `if` / `else`）、`assert`、`pass`、`a.append(v)`、调用没有返回值的函数；
 - 表达式：整数与布尔字面量、`+ - * // %`（除数是正整数常量）、一元负号、比较、`and` / `or` / `not`、`len(a)`、`a[i]`、函数调用；
-- 规约：`requires:` / `ensures:`（`result` 是返回值，`old(e)` 是入口时的值）、`invariant:`（多个循环时写成 `invariant <循环变量>: …`）、`overflow: int32`；规约里可以用 `all(...)` / `any(...)` 有界量词和 `sum(a, lo, hi)`（`a[lo] + … + a[hi-1]`）。
+- 规约：`requires:` / `ensures:`（`result` 是返回值，`old(e)` 是入口时的值）、`invariant:`（多个循环时写成 `invariant <循环变量>: …`）、`decreases:`（终止度量，多个循环时同样写成 `decreases <循环变量>: …`）、`overflow: int32`；规约里可以用 `all(...)` / `any(...)` 有界量词和 `sum(a, lo, hi)`（`a[lo] + … + a[hi-1]`）。
 
 `list[int]` 的模型是一张整数 map 加一个长度变量 `a__len`：按下标读写，`append` 就是在 `a__len` 处写入再把长度加一，列表参数自动带上 `a__len >= 0`。列表按值传递，没有别名（`b = a`、函数返回列表都不支持）。下标读写带越界断言，失败时定位到那一行；`assert` 不成立和溢出也定位到具体的语句行。被调用的函数要写 `ensures:`，调用按契约验证。
 
-不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 12 个例子：10 个验证通过（其中 `grow_forever.py` 是“不终止查不出”的反例），2 个故意写错的被拒收。
+`while` 循环可以在 docstring 里写 `decreases: <整数表达式>`：验证器额外证明它在每轮开始时非负、循环体执行后严格变小，于是循环一定终止。`for k in range(lo, hi, step)` 不用写：上界不能依赖循环里会变的量，`hi - k` 天然每轮减 `step`。没写 `decreases` 的 `while` 只验证部分正确性（终止的话结果正确）。终止度量和循环不变式一样是证明提示，不进规约 hash。
+
+不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 12 个例子：10 个验证通过（其中 `grow_forever.py` 是不写 `decreases` 时只验证部分正确性的反例），2 个故意写错的被拒收。
 
 ## TensorLean bug 模式的交叉核验
 
-TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kernel 的生产内核里报了 66 个此前未知的 bug，分八类。BoogieFV 能查其中五类。`examples/tensorlean/` 给每类写了一个最小的 Triton 复现内核和一个修好的版本：
+TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kernel 的生产内核里报了 66 个此前未知的 bug，分八类。BoogieFV 能查其中五类；不终止这一类，循环写了 `decreases` 也能查（死锁没有建模）。`examples/tensorlean/` 给前五类各写了一个最小的 Triton 复现内核和一个修好的版本：
 
 | TensorLean 的类别 | 最小复现 | BoogieFV 的结论 | 修好后 |
 |---|---|---|---|
@@ -200,7 +202,7 @@ TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kern
 | 内存访问错误：布局算错 | `layout_oob.py` | FAIL，访存越界或后条件不成立 | PASS |
 | 未初始化 / 输出没写到 | `unwritten_tail.py` | FAIL，覆盖性旁条件 | PASS |
 | 数值：-inf 减 -inf 得 NaN（Liger Kernel） | `softmax_rescale.py` | FAIL，浮点结果不是有限值 | PASS |
-| 不终止 / 死锁 | `examples/python/grow_forever.py` | PASS（只验证部分正确性，查不出） | — |
+| 不终止 / 死锁 | `bugs/cases/infinite_loop/` | FAIL，循环度量不下降 | PASS |
 
 这些是最小复现，不是那些生产内核本身：它们用 CUDA C++ / CuTe DSL、TMA、warp 特化、`tl.dot`、exp 等，超出本项目的 Triton 子集。
 
@@ -222,12 +224,11 @@ uv run python tools/bug_taxonomy.py --show ww_scatter   # 打印一个样例的�
 uv run python tools/bug_taxonomy.py --explore      # 穷举交错，列出每个样例有几种最终状态
 ```
 
-当前 42 个分类节点、26 个叶子、21 个样例：带 bug 的代码 17 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），3 个漏检。漏检的三类都登记在案，重放时 bug 确实发生：
+当前 42 个分类节点、26 个叶子、21 个样例：带 bug 的代码 18 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），2 个漏检。漏检的两类都登记在案，重放时 bug 确实发生：
 
 | 漏检的样例 | 为什么查不出 | 重放时 |
 |---|---|---|
 | 原子操作的返回值依赖调度（`atomic_return`） | `tl.atomic_add` 只验证内存安全，返回值不在验证范围内 | 正序输出 [0, 1, 3]，逆序 [5, 3, 0] |
-| 循环变量不收敛（`infinite_loop`） | 只验证部分正确性 | 超过步数上限，不终止 |
 | 规约太弱（`weak_spec`） | 规约只说了下界，实现把上界写错了 | 输出与修好的版本不同；同一份实现补全规约后（`strict.py`）验证器就能拒收 |
 
 ### 可视化前端
@@ -273,9 +274,9 @@ uv run python tools/mutate.py --gpu      # 漏过的变异体再上 GPU 比对
 - **规约可能有误时**：agent 停止修改并请求人工复核。
 - **最终交付**：实现、锁定规约和与之绑定的验证报告。
 
-循环不变式允许调整，因为它不改变对外正确性要求，且仍须通过入口、保持、退出三类验证条件。
+循环不变式和终止度量允许调整，因为它们不改变对外正确性要求，且仍须通过全部验证条件。
 
-规约锁定的实现：规约 hash 只覆盖对外规约（Boogie++ 的全局变量、未解释函数与公理、每个过程的签名、`requires` / `ensures` 和过程体里的 `assume`；Triton 与 Python 的 docstring 规约行（不含 `invariant:`）加参数签名），实现和内部循环不变式不参与，改排版也不算改规约。人工确认后用 `lock` 子命令把 hash 写进 `<文件>.lock.json`，之后每次验证都先核对；不一致就直接拒收（退出码 3），不做验证。
+规约锁定的实现：规约 hash 只覆盖对外规约（Boogie++ 的全局变量、未解释函数与公理、每个过程的签名、`requires` / `ensures` 和过程体里的 `assume`；Triton 与 Python 的 docstring 规约行（不含 `invariant:` / `decreases:`）加参数签名），实现、内部循环不变式和终止度量不参与，改排版也不算改规约。人工确认后用 `lock` 子命令把 hash 写进 `<文件>.lock.json`，之后每次验证都先核对；不一致就直接拒收（退出码 3），不做验证。
 
 ```bash
 uv run boogiefv lock --triton examples/triton/vector_add.py
@@ -291,12 +292,13 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 
 ## 验证语义与边界
 
-- 首先支持**部分正确性**：若程序终止，则满足后条件；终止性需要额外的 variant 机制。
+- 默认验证**部分正确性**：若程序终止，则满足后条件。循环写了 `decreases e` 就同时证明终止（每轮开始时 e ≥ 0，循环体执行后 e 严格变小）；不写 `decreases` 的循环和递归调用仍只按部分正确性处理。
 - 初始整数采用数学整数；Boogie++ 另有 `bv8` / `bv16` / `bv32` / `bv64` 类型按补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
-- 普通 Python 前端同样只覆盖列出的子集：列表按值传递、没有别名，只验证部分正确性。
+- 循环的验证条件带上下文前提：嵌套在别的循环或 `if` 分支里的循环，除了自己的不变式与循环条件，还假设外层循环的不变式与条件、外层分支的条件成立（最外层的循环没有这类前提）。
+- 普通 Python 前端同样只覆盖列出的子集：列表按值传递、没有别名；`for k in range(...)` 自动带终止度量，`while` 要自己写 `decreases:`。
 - 验证结论针对 Boogie++ 的形式化模型；模型与真实硬件之间仍需要可信的语义提取。
 
 ## 开发路线
@@ -307,14 +309,14 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 4. **agent 闭环**：规约锁定、失败反馈、实现修复与不变式调整。
 5. **评估**：通用程序与 kernel 的 benchmark、修复轮数、有无反例反馈对比、unknown 比例。
 6. **可选扩展**：简单浮点案例、官方 Boogie 差分对照。
-7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性与死锁、多 GPU 集合通信。
+7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性（循环的 `decreases` 已支持）与死锁、多 GPU 集合通信。
 
 ## 当前状态
 
 核心层是 **Boogie 核心语法**的一个子集（早期 IMP 原型已删除）：
 
 - 多个 `procedure`（最后一个是入口）、`requires` / `ensures` / `modifies`、过程调用、全局变量、`old(e)`；
-- 赋值（int 与 bool）、if、while + `invariant`、`assert` / `assume` / `havoc`、`div` / `mod`；
+- 赋值（int 与 bool）、if、while + `invariant`（可选 `decreases`）、`assert` / `assume` / `havoc`、`div` / `mod`；
 - map/数组读写、`forall` / `exists` 量词、`ite`；
 - `bv8` / `bv16` / `bv32` / `bv64`、`f32`、未解释函数与公理（`function` / `axiom`）。
 
@@ -331,7 +333,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **297 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **312 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -38,6 +38,13 @@ class TestBoogieSpecHash(unittest.TestCase):
                          "{ y := n + n; }")
         self.assertEqual(boogie_spec_hash(a), boogie_spec_hash(b))
 
+    def test_decreases_does_not_change_hash(self):
+        body = "{ var i: int; i := 0;\n  while (i < n)\n    invariant i <= n;\n    @D@\n" \
+               "  { i := i + 1; } }"
+        a = program(body.replace("@D@", ""))
+        b = program(body.replace("@D@", "decreases n - i;"))
+        self.assertEqual(boogie_spec_hash(a), boogie_spec_hash(b))
+
     def test_changing_ensures_changes_hash(self):
         a = boogie_spec_hash(program("{ y := n + n; }"))
         b = boogie_spec_hash(parse_boogie(

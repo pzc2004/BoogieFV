@@ -4,7 +4,7 @@ import ast
 
 from .model import PythonError
 
-SPEC_KEYS = {"requires", "ensures", "invariant", "overflow"}
+SPEC_KEYS = {"requires", "ensures", "invariant", "decreases", "overflow"}
 BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.Mod: "mod"}
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
@@ -45,8 +45,9 @@ def annotation_type(node):
 
 
 def parse_spec(doc: str) -> dict:
-    """函数 docstring 里的规约行：requires: / ensures: / invariant [<循环变量>]: / overflow:。"""
-    spec = {"requires": [], "ensures": [], "invariant": [], "overflow": None}
+    """函数 docstring 里的规约行：requires: / ensures: / invariant [<循环变量>]: /
+    decreases [<循环变量>]: / overflow:。"""
+    spec = {"requires": [], "ensures": [], "invariant": [], "decreases": [], "overflow": None}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -54,12 +55,12 @@ def parse_spec(doc: str) -> dict:
         key, rest = line.split(":", 1)
         key, rest = key.strip(), rest.strip()
         head = key.split()[0] if key else ""
-        if head == "invariant":
+        if head in ("invariant", "decreases"):
             name = key[len(head):].strip()
             if not rest:
-                raise PythonError("invariant 行需要写成 invariant: <表达式> 或"
-                                  " invariant <循环变量>: <表达式>")
-            spec["invariant"].append((name or None, rest))
+                raise PythonError(f"{head} 行需要写成 {head}: <表达式> 或"
+                                  f" {head} <循环变量>: <表达式>")
+            spec[head].append((name or None, rest))
             continue
         if key not in SPEC_KEYS:
             continue

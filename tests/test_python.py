@@ -141,6 +141,45 @@ class TestPythonFeatures(unittest.TestCase):
         self.assertEqual({r.vc.kind for r in failed(report)}, {"exit"})
 
 
+class TestPythonTermination(unittest.TestCase):
+    DOC = ["requires: x >= 0", "ensures: result == 0", "invariant: x >= 0", "decreases: x"]
+
+    def test_while_with_decreases_is_proved_to_terminate(self):
+        report = verify(fn("while x > 0:\n    x = x - 1\nreturn x", self.DOC))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([r.vc.kind for r in report.results],
+                         ["entry", "preserve", "exit", "variant", "variant"])
+
+    def test_non_terminating_while_is_rejected(self):
+        report = verify(fn("while x > 0:\n    x = x + 1\nreturn x", self.DOC))
+        self.assertEqual(report.status, "FAIL")
+        self.assertEqual([r.vc.kind for r in failed(report)], ["variant"])
+        self.assertIn("严格下降", failed(report)[0].vc.description)
+        self.assertEqual(failed(report)[0].vc.line, 8)    # while 那一行
+
+    def test_without_decreases_only_partial_correctness(self):
+        report = verify(fn("while x > 0:\n    x = x + 1\nreturn x", self.DOC[:3]))
+        self.assertEqual(report.status, "PASS")
+        self.assertNotIn("variant", [r.vc.kind for r in report.results])
+
+    def test_variant_must_strictly_decrease(self):
+        text = fn("while x > 0:\n    x = x - 1\nreturn x", self.DOC[:3] + ["decreases: 1"])
+        self.assertEqual([r.vc.kind for r in failed(verify(text))], ["variant"])
+
+    def test_for_loops_terminate_automatically(self):
+        text = fn("s = 0\nfor i in range(n):\n    s = s + 1\nreturn s",
+                  ["requires: n >= 0", "ensures: result == n", "invariant: s == i"], params="n: int")
+        report = verify(text)
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([r.vc.kind for r in report.results].count("variant"), 2)
+
+    def test_wrong_variant_on_a_for_loop_is_rejected(self):
+        text = fn("s = 0\nfor i in range(n):\n    s = s + 1\nreturn s",
+                  ["requires: n >= 0", "ensures: result == n", "invariant: s == i",
+                   "decreases i: n"], params="n: int")
+        self.assertEqual([r.vc.kind for r in failed(verify(text))], ["variant"])
+
+
 class TestPythonRejects(unittest.TestCase):
     def test_unsupported_syntax(self):
         cases = {
@@ -206,6 +245,19 @@ class TestPythonRejects(unittest.TestCase):
             "多个循环没写循环变量": fn("for i in range(3):\n    pass\n"
                                      "for j in range(3):\n    pass\nreturn x",
                                      ["invariant: i >= 0"]),
+            "decreases 不是整数": fn("while x > 0:\n    x = x - 1\nreturn x",
+                                  ["invariant: x >= 0", "decreases: x > 0"]),
+            "decreases 变量名不对": fn("for i in range(3):\n    pass\nreturn x",
+                                    ["decreases k: i"]),
+            "多个循环没写循环变量 decreases": fn("for i in range(3):\n    pass\n"
+                                            "for j in range(3):\n    pass\nreturn x",
+                                            ["decreases: i"]),
+            "两条 decreases": fn("while x > 0:\n    x = x - 1\nreturn x",
+                              ["invariant: x >= 0", "decreases: x", "decreases: x - 1"]),
+            "decreases 没有表达式": fn("return x", ["decreases:"]),
+            "decreases 引用未定义变量": fn("while x > 0:\n    x = x - 1\nreturn x",
+                                      ["invariant: x >= 0", "decreases: y"]),
+            "没有循环却写了 decreases": fn("return x", ["decreases: x"]),
             "overflow 类型不对": fn("return x", ["overflow: f16"]),
             "规约表达式语法错": fn("return x", ["ensures: result == "]),
             "while 条件里调用函数": ("def g(y: int) -> int:\n"
@@ -251,6 +303,16 @@ class TestPythonLock(unittest.TestCase):
         self.assertEqual(base.status, "PASS")
         self.assertEqual(tuned.status, "PASS")
         self.assertEqual(base.spec_version, tuned.spec_version)
+
+    def test_decreases_is_not_part_of_the_spec(self):
+        """终止度量也是证明提示：补一条 decreases 不算改规约。"""
+        body = "while x > 0:\n    x = x - 1\nreturn x"
+        doc = ["requires: x >= 0", "ensures: result == 0", "invariant: x >= 0"]
+        base, _ = verify_python(fn(body, doc))
+        hinted, _ = verify_python(fn(body, doc + ["decreases: x"]))
+        self.assertEqual(base.status, "PASS")
+        self.assertEqual(hinted.status, "PASS")
+        self.assertEqual(base.spec_version, hinted.spec_version)
 
     def test_signature_is_part_of_the_spec(self):
         """参数签名（名字、类型、返回类型）进规约 hash：改了直接拒收。"""

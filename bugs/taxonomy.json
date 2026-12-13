@@ -316,7 +316,7 @@
       "parents": [
         "defect"
       ],
-      "description": "循环永远不结束，或者内核互相等待。TensorLean 报告了 22 个。BoogieFV 只验证部分正确性，这一类整体查不出来。"
+      "description": "循环永远不结束，或者内核互相等待。TensorLean 报告了 22 个。循环写了 decreases 就能查出不来收敛的情况；内核互相等待（死锁）还没有建模。"
     },
     {
       "id": "termination.infinite_loop",
@@ -327,7 +327,7 @@
       "cases": [
         "infinite_loop"
       ],
-      "description": "循环体没有让循环变量朝结束条件走。验证器判 PASS（已知的不覆盖项），重放时超过步数上限。"
+      "description": "循环体没有让循环变量朝结束条件走。写了 decreases 之后验证器拒收；重放时超过步数上限。"
     },
     {
       "id": "termination.deadlock",

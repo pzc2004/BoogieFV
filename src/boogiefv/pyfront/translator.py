@@ -48,6 +48,17 @@ class FunctionTranslator:
                 raise PythonError(f"invariant 指定的循环变量 {name} 不是任何 for 循环的变量")
         if len(loops) > 1 and any(name is None for name, _ in info.spec["invariant"]):
             raise PythonError("函数有多个循环时，invariant 要写成 invariant <循环变量>: <表达式>")
+        decreases = info.spec.get("decreases", [])
+        for name, _ in decreases:
+            if name is not None and name not in loop_vars:
+                raise PythonError(f"decreases 指定的循环变量 {name} 不是任何 for 循环的变量")
+        if len(loops) > 1 and any(name is None for name, _ in decreases):
+            raise PythonError("函数有多个循环时，decreases 要写成 decreases <for 循环变量>: <表达式>"
+                              "（while 循环只能在函数只有一个循环时写 decreases）")
+        if len(decreases) > 1:
+            raise PythonError("一个循环只能写一条 decreases")
+        if decreases and not loops:
+            raise PythonError("函数里没有循环，不能写 decreases")
 
     # ---- 基础设施 ----
 
@@ -448,6 +459,16 @@ class FunctionTranslator:
         out += [text for text in self.requires_texts if not mentions(text)]
         return out or ["true"], sums
 
+    def _decreases_hint(self, var):
+        """docstring 里给这个循环写的 decreases（整数表达式）；没写返回 None。"""
+        for name, text in self.info.spec.get("decreases", []):
+            if name == var or (name is None and self.single_loop):
+                node = parse_expr(text)
+                if self.is_bool(node):
+                    raise PythonError(f"decreases 的表达式必须是整数：{text}")
+                return self.spec(text, boolean=False)
+        return None
+
     def sum_bridges(self, sums):
         """不变式里的 sum(a, lo, hi)：循环体开头 assume 桥接等式 __sumi1(a, lo, hi) == __sumi(a, lo, hi)。
 
@@ -465,9 +486,12 @@ class FunctionTranslator:
         finally:
             self.cond_mode = False
         invariants, sums = self._loop_invariants(None, assigned_names(node.body))
+        variant = self._decreases_hint(None)
         self.emit(f"while ({cond})")
         for text in invariants:
             self.emit(f"  invariant {text};")
+        if variant:
+            self.emit(f"  decreases {variant};")
         self.emit("{")
         for bridge in self.sum_bridges(sums):
             self.emit(bridge)
@@ -497,9 +521,13 @@ class FunctionTranslator:
         invariants = [f"({var} == {lo_text} || {inside})"]
         loop_invariants, sums = self._loop_invariants(var, assigned)
         invariants += loop_invariants
+        # range 的上界不依赖循环里会变的量（上面检查过），所以 hi - 循环变量 每轮严格减 step：
+        # for 循环不用写 decreases 就证明终止
+        variant = self._decreases_hint(var) or f"({hi_text} - {var})"
         self.emit(f"while ({var} < {hi_text})")
         for text in invariants:
             self.emit(f"  invariant {text};")
+        self.emit(f"  decreases {variant};")
         self.emit("{")
         for bridge in self.sum_bridges(sums):
             self.emit(bridge)

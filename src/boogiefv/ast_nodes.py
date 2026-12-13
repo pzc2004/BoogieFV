@@ -211,6 +211,7 @@ class While(Stmt):
     inv: BExpr
     body: list
     line: int = 0
+    variant: Expr = None      # decreases e：可选的终止度量（int 表达式），没有就是只证部分正确性
 
 
 @dataclass
