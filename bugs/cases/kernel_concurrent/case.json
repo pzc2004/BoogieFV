@@ -45,7 +45,19 @@
           "base": 300,
           "size": 4
         }
-      }
+      },
+      "explore": [
+        [
+          "add_kernel",
+          0,
+          0
+        ],
+        [
+          "relu_kernel",
+          0,
+          0
+        ]
+      ]
     },
     "fixed": {
       "args": {

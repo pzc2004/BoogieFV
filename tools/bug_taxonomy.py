@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from boogiefv.bugtax import (ARTIFACTS, REPLAY_LABELS, Taxonomy, check_case,  # noqa: E402
-                             static_label, summarize)
+                             explore_case, static_label, summarize)
 
 
 def main():
@@ -31,6 +31,9 @@ def main():
     parser.add_argument("--timeout", type=int, default=10000, help="每条验证条件的求解时限（毫秒）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--show", help="打印一个样例的代码和触发数据")
+    parser.add_argument("--explore", action="store_true",
+                        help="对每个样例穷举交错（DPOR），列出有几种最终状态")
+    parser.add_argument("--max-explored", type=int, default=2000, help="穷举时重放次数的上限")
     args = parser.parse_args()
 
     taxonomy = Taxonomy(ROOT / "bugs")
@@ -79,6 +82,22 @@ def main():
                           f"{replay}")
         for issue in issues:
             print(f"结构问题：{issue}")
+        if args.explore:
+            print("\n穷举交错（DPOR）：")
+            for case_id, case in taxonomy.cases.items():
+                cells = []
+                for artifact in ("buggy", "fixed"):
+                    try:
+                        ex = explore_case(case, artifact, args.max_explored)
+                    except Exception as e:   # 前端拒绝等：如实写出来
+                        cells.append(f"{artifact}: 无法穷举（{type(e).__name__}）")
+                        continue
+                    if ex is None:
+                        cells.append(f"{artifact}: 不支持")
+                        continue
+                    cells.append(f"{artifact}: {ex.executions} 条执行、{len(ex.states)} 种最终状态"
+                                 + ("" if ex.complete else "（未穷尽）"))
+                print(f"  {case_id:24} " + "；".join(cells))
     return 1 if issues or bad else 0
 
 

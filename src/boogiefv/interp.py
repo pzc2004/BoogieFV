@@ -312,11 +312,16 @@ class Interpreter:
 
     # ---- 表达式 ----
 
-    def _access(self, kind: str):
-        """读内存或写内存之前让出。"""
-        if self.quiet or self.line in self.atomic_lines:
+    def _access(self, kind: str, name, addr):
+        """读内存或写内存之前让出。
+
+        事件是 (kind, 图的名字, 地址)：穷举交错（explore.py）靠它判断两次访存是否相关。
+        """
+        atomic = self.line in self.atomic_lines
+        if self.quiet or (atomic and kind == "store"):
             return
-        yield (kind, self.line)
+        # 原子加的读-改-写不可打断：只在读之前让出一次，事件按"写"报（它确实会写），随后的写不再让出
+        yield ("store" if atomic else kind, name, addr)
 
     def _expr(self, e, env, old):
         if isinstance(e, Num):
@@ -333,7 +338,7 @@ class Interpreter:
             return self._binop(e.op, a, b)
         if isinstance(e, Select):
             index = yield from self._expr(e.index, env, old)
-            yield from self._access("load")
+            yield from self._access("load", e.map.name if isinstance(e.map, Var) else None, index)
             # 让出之后再取 map：别的 lane 可能刚写过同一个地址
             m = yield from self._expr(e.map, env, old)
             if not isinstance(m, Map):
@@ -342,7 +347,7 @@ class Interpreter:
         if isinstance(e, Store):
             index = yield from self._expr(e.index, env, old)
             value = yield from self._expr(e.value, env, old)
-            yield from self._access("store")
+            yield from self._access("store", e.map.name if isinstance(e.map, Var) else None, index)
             m = yield from self._expr(e.map, env, old)
             if not isinstance(m, Map):
                 raise Unsupported("对非 map 的值做更新")

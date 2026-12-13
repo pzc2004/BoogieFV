@@ -218,33 +218,33 @@ class _Lane:
         self.gen = interp.run_steps(proc, args, self.requires_env, env=self.env)
         self.done = False
         self.outcome = None
+        self.pending = None    # 停在哪个访存之前：(读 / 写, 图的名字, 地址)；没开始或已结束时为 None
 
     def advance(self, memory: dict):
-        """走一步：到下一次访存之前，或者执行完。共享内存先同步进来，写完再同步出去。"""
+        """走一步：做完当前这次访存，停在下一次访存之前；没有下一次就执行完。
+
+        共享内存先同步进来，写完再同步出去。
+        """
         for name in ("mem", "memf"):
             if name in self.env:
                 self.env[name] = memory[name]
         try:
-            next(self.gen)
+            self.pending = next(self.gen)
         except StopIteration as stop:
             self.done = True
             self.outcome = stop.value
+            self.pending = None
         for name in ("mem", "memf"):
             if name in self.env:
                 memory[name] = self.env[name]
 
 
-def run_triton(source: str, trigger: dict, schedule: str = "sequential",
-               step_limit: int = 200000) -> Run:
-    """在触发数据上按给定调度执行 Triton 内核的全部 lane。"""
+def _prepare(source: str, trigger: dict, step_limit: int):
+    """翻译内核、搭好初始内存。返回 (各内核的逐 lane 过程与解释器, 程序, 内核名, 模块规约, 初始内存)。"""
     from .triton import translate_kernels
-    if schedule not in SCHEDULES:
-        raise ScheduleError(f"未知的调度 {schedule}，可选：{', '.join(SCHEDULES)}")
     programs, module = translate_kernels(source)
     if not programs:
         raise ScheduleError("文件里没有内核")
-    kernels = list(programs)
-    phases = module["launch"] or [kernels]
     lanes = {}
     for kernel, prog in programs.items():
         lane_name = f"{kernel}_lane"
@@ -256,7 +256,16 @@ def run_triton(source: str, trigger: dict, schedule: str = "sequential",
         interp = Interpreter(parsed, step_limit, prog.atomic_lines.get(lane_name, ()))
         lanes[kernel] = (interp, proc, prog)
     memory = _initial_memory(programs, trigger)
-    initial = dict(memory)
+    return lanes, programs, list(programs), module, memory, dict(memory)
+
+
+def run_triton(source: str, trigger: dict, schedule: str = "sequential",
+               step_limit: int = 200000) -> Run:
+    """在触发数据上按给定调度执行 Triton 内核的全部 lane。"""
+    if schedule not in SCHEDULES:
+        raise ScheduleError(f"未知的调度 {schedule}，可选：{', '.join(SCHEDULES)}")
+    lanes, programs, kernels, module, memory, initial = _prepare(source, trigger, step_limit)
+    phases = module["launch"] or [kernels]
     if "order" in trigger:
         order = [_parse_unit(item, kernels) for item in trigger["order"]]
         phases = [[kernel for kernel, _ in order]]

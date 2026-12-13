@@ -229,6 +229,18 @@ def check_case(case: Case, timeout_ms: int = 10000, with_replay: bool = True,
     return verdicts
 
 
+def explore_case(case: Case, artifact: str = "buggy", max_explored: int = 2000):
+    """穷举一个样例某份代码的交错（只支持 Triton）。返回 explore.Exploration；不支持时返回 None。
+
+    参与穷举的 lane 取触发数据里的 explore 或 order，没有就取第一个内核的前几个 lane。
+    """
+    from .explore import explore_triton
+    if case.frontend != "triton":
+        return None
+    return explore_triton(case.source(artifact), case.trigger_for(artifact),
+                          max_explored=max_explored)
+
+
 class Taxonomy:
     """缺陷分类体系：分类节点（DAG）+ 样例。"""
 

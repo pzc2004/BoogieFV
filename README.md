@@ -212,12 +212,14 @@ TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kern
 
 - **静态**：验证器对带 bug 的代码怎么判？
 - **重放**：在会出错的数据上真正执行一遍，会发生什么？并发内核的顺序是固定下来的：逐 lane 过程是协程，调度器（`boogiefv/schedule.py`）按 `sequential`（逐个执行到底）、`reverse`（逆序）、`interleaved`（所有 lane 轮流各走一步，每步是一次读或写内存；`tl.atomic_add` 的读-改-写算一步）三种调度各跑一遍，也可以在 `trigger` 里用 `order` 指定哪几个 lane、按什么顺序执行。同一份数据换一种调度，最终内存不同就是数据竞争。
+- **穷举交错**：三种调度是手挑的；`--explore` 用动态偏序约简（DPOR）穷举参与竞争的 lane 之间的所有相关交错，列出有几种最终状态。`ww_scatter` 穷举出 3 种（1、2、3），换成原子加的版本只有 1 种；`atomic_return` 穷举出 6 种。参与的 lane 写在 `case.json` 的 `trigger.explore` 里，没写就取前几个。
 
 ```bash
 uv run python tools/bug_taxonomy.py                # 分类树 + 每个样例的结论
 uv run python tools/bug_taxonomy.py --no-replay    # 只跑验证器
 uv run python tools/bug_taxonomy.py --only race    # 只看某一类
 uv run python tools/bug_taxonomy.py --show ww_scatter   # 打印一个样例的代码和触发数据
+uv run python tools/bug_taxonomy.py --explore      # 穷举交错，列出每个样例有几种最终状态
 ```
 
 当前 42 个分类节点、26 个叶子、21 个样例：带 bug 的代码 17 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），3 个漏检。漏检的三类都登记在案，重放时 bug 确实发生：
@@ -326,9 +328,10 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
 - bug 分类体系（`bugs/`）：42 个分类节点、26 个叶子、21 个样例，每个样例给出验证器的静态结论和重放结论；
+- 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **289 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **297 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
