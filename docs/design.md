@@ -53,16 +53,17 @@ Boogie++ 分为核心层与领域扩展层。
 支持：
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
-- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）；
+- 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）、`tl.debug_barrier()`（只能在内核体顶层，把内核切成段）；
 - 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`、`tl.max` / `tl.min` / `tl.sum`（沿一条轴归约）；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，用 `sum(p, a, b)` 表示 `p[a] + … + p[b-1]`；
 - 元素类型：指针默认是 int，`dtype: <指针> = f32` 声明为 IEEE 754 单精度（`dtype: <标量> = f32` 声明浮点标量）；f32 支持 `+ - * /`、比较、`tl.where`、`tl.maximum` / `tl.minimum`（maxNum / minNum）、`tl.full`、`tl.atomic_add`；整数字面量可以提升，int 变量不能；浮点 tile 的 `tl.max` / `tl.min` 不支持；`overflow: f32` 为每个浮点运算的结果插入有限性断言；
-- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint` / `dtype`，其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
+- 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint` / `dtype` / `barrier`（每个 barrier 一行，说明这一段结束时内存满足什么），其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
 - 每个指针参数在每条路径上最多写一次（`tl.atomic_add` 不受此限）；旁条件按分支组合逐条路径生成（最多 16 条）；
 - 二维内核的步长必须用 `const:` 固定，覆盖性需要 `covers:` 与 `tiles:`；
 - `requires` 可以引用内核变量，但只能是第一次 `tl.load` 之前定义的那些；
 - 循环里赋值的变量不能用在循环之后的地址或掩码里；循环体内读、循环外写同一个指针会被拒绝；
 - `tl.atomic_add`：内存安全（越界、与非原子读写之间没有冲突）照常验证，原子操作的返回值不能出现在 `ensures` 里；功能规约 `read(p, i) == old_read(p, i) + atomic_sum(p, i)` 按顺序化验证：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，不变式 `mem[a] == mem__old[a] + __asum1(a, k)`，每步用 `assume` 的公理把 `__asum1` 展开一次（`__asum(a, k)` 是前 k 个 lane 的贡献之和，`__asum1` 是“展开一步”的版本）（目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针）；
 - 一个文件可以有多个内核：模块 docstring 的 `launch:` 声明启动顺序（分号分隔阶段，阶段内并发），并发阶段里一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明不重叠。
+- `tl.debug_barrier` 分段：逐 lane 过程里每段各用一张内存图 `mem{k}` 与快照 `mem{k}__old`，`old_read` 读入口内存 `mem__entry`，barrier 处发出 `barrier;` 语句；旁条件只比同一段内的访存。`barrier:` 行先在 barrier 前按逐 lane 结论 `assert`，再由抬升过程（任取地址 c，取写到它的见证 lane，假设它的逐 lane 结论，推出不变式在 c 处成立；前提是这一段的写写不重叠与单独的覆盖性旁条件）变成对所有地址成立的形式，以 `assume` 交给下一段。只支持一维 grid、不带 `tl.atomic_add` 的内核。
 
 第二个领域扩展是 **普通 Python 子集前端**（`pyfront/` 包，命令行 `--python`）：带类型标注的顶层 `def`，规约写在 docstring 里（`requires:` / `ensures:` / `invariant:` / `decreases:` / `overflow: int32` / `int64`）。`int` / `bool` 是标量；`list[int]` 是一张整数 map 加一个长度变量 `a__len`，按下标读写、按值传递、没有别名。函数调用按契约翻译成 `call`；`return` 只能在末尾；不支持浮点、异常、类、闭包、递归、生成器、推导式。失败时把反例代入执行轨迹定位到具体的语句行。
 
@@ -283,7 +284,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 312 个单元测试覆盖：
+现有 328 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -307,6 +308,7 @@ agent 不得修改：
 - 未解释函数与公理：循环累加等于 `sum(a, 0, n)` 验证通过；累加写错在保持 VC 上失败；去掉公理后失败；被调用过程与调用方都能用函数；未声明的函数、参数个数或类型不对、返回 bool、公理里有自由变量、函数声明在使用之后、重名被拒绝；规约 hash 覆盖函数与公理。
 - `tl.sum`：row_sum / blocksum 验证通过；多加了 1、后条件写成另一段的和都不通过；lane 步长不是 1、输入带掩码、`sum` 的参数不对、浮点 tile 被拒绝。
 - 终止度量 `decreases`：带度量的循环验证通过；度量不下降、可能为负、类型不是 int 被拒绝；不写度量时只证部分正确性；外层循环的下降条件经过内层循环时要用内层循环的退出 VC；Python 前端 `while` 的 `decreases:` 与 `for` 的自动度量。
+- barrier 分段：两段内核（two_phase）验证通过，第二段读别的 lane 写的地址不生成读写独立旁条件；缺 barrier 被读写独立旁条件拒收；`barrier:` 不变式写错在 barrier 前被拒收并定位，第二段读错地址被拒收；`barrier:` 进规约 hash；barrier 在分支或循环里、`barrier:` 行数不对、不变式引用读进来的值或读的不是本 lane 写的地址、与 `tl.atomic_add` 混用被拒绝；重放按段推进（三种调度结果一致），不变式写错时重放报断言失败，缺 barrier 时结果依赖调度；穷举交错有 barrier 时 1 种结果、没有时 2 种；`barrier;` 语句在解释器里让出、验证时不起作用，前条件里的量词按假设成立处理。
 - TensorLean bug 模式的最小复现（`examples/tensorlean/`）：尾块写进下一组、缓存槽位写溢出、布局算错越界、输出没写到、-inf 相减得 NaN，带 bug 的全部被拒收、修好的全部通过；不终止的 Python 函数不写 `decreases` 时按部分正确性判 PASS，写了就被拒收（`bugs/cases/infinite_loop/`）。
 - 普通 Python 子集：12 个示例（分支、列表与 `append`、`for` / `while`、函数调用、bool 返回值、`sum` 规约）验证通过或按预期被拒收；`assert` 不成立、溢出、下标越界定位到语句行；缺循环不变式时退出 VC 失败；五十多种不支持的语法被拒绝；规约 hash 只覆盖 docstring（不含 `invariant:` / `decreases:`）。
 - 原子加的功能规约：顺序化的整核过程验证通过；不写 `atomic_sum` 时只验证内存安全；规约形式不对、贡献依赖前一次原子加的返回值、内核里还有 `tl.store`、浮点指针、没声明 `size`、读写指针没声明不重叠都被拒绝。
@@ -315,7 +317,7 @@ agent 不得修改：
 - 多内核：`launch:` 的阶段与并发、`disjoint:` 的文件级声明；并发内核读写同一缓冲区被拒收并列出全部冲突；内核自己的错误照常被检出。
 - 指针重叠：同一元素类型的指针共用一张内存图（int 用 `mem`，f32 用 `memf`）；未声明 `disjoint:` 的指针对按可能重叠处理并生成跨指针旁条件（错位重叠的拷贝被拒收）；声明 `disjoint:`、或用 `assumes` 说明两个指针同基址后通过。
 - 具体解释器与调度器：欧几里得 `div` / `mod`、循环、map 更新、断言失败继续执行、前条件与后条件、bool 与 `ite`、f32 舍入（0.1 * 0.1 ≠ 0.01）、过程调用与 `old`、量词记为未检查、步数上限、每次访存前让出；调度器在触发数据上按 `sequential` / `reverse` / `interleaved` / 自定义 `order` 执行：写-写冲突正序逆序结果不同、非原子 scatter 交错时丢更新、`tl.atomic_add` 任何调度下不丢更新、越界与 NaN 在触发数据上断言失败、Python 入口函数重放、不终止的函数超过步数上限。
-- bug 分类体系（`bugs/`）：42 个节点、26 个叶子、21 个样例；结构检查（id 唯一、父节点存在、无环、样例都被引用、预期结论合法）；每个样例的静态结论与重放结论都符合 `case.json` 的预期；修好的版本全部通过；漏检的样例正好是登记在案的两类。
+- bug 分类体系（`bugs/`）：43 个节点、27 个叶子、22 个样例；结构检查（id 唯一、父节点存在、无环、样例都被引用、预期结论合法）；每个样例的静态结论与重放结论都符合 `case.json` 的预期；修好的版本全部通过；漏检的样例正好是登记在案的两类。
 - 有界模型检测（`explore.py`）：DPOR 穷举交错——非原子 scatter 穷举出 3 种结果、原子加只有 1 种；写不同地址的 lane 只探索一条执行；约简后与不约简的最终状态集合一致（固定样例与 24 个随机小内核）。
 - 可视化前端（`bugs/viewer/`）：前端脚本里不出现任何分类标题、节点 id、样例 id 或样例标题；本地服务的 `/api/meta` 与 `/api/check/<id>`、静态文件、路径穿越被拒；前端数据建模用 `node --test` 测（建模、布局无重叠、代码差异、状态对比、高亮转义、结论文字与色调）。
 - 数据依赖地址：gather 验证通过；非原子 scatter 被三条旁条件拒收；失败 VC 的行号是内核源码行号，越界定位到具体的 `tl.load`；反例里的 map 变量是结构化的 `{else, 下标: 值}`（由核心层的 map 反例测试覆盖）。
@@ -374,9 +376,9 @@ docs/               设计说明与演示输出
 
 推广的方向，按代价从低到高：
 
-1. **barrier 分段**（GPUVerify 式）：`tl.debug_barrier` 把内核切成段，旁条件只比同一段内的访问；barrier 处要有一个不变式，由人给或由前一段的逐 lane 后条件抬升；另需检查所有 lane 走到同一个 barrier。
+1. **barrier 分段**（GPUVerify 式）：第一版已实现（见第 2 节）：`tl.debug_barrier` 把内核切成段（只能在内核体顶层），每段各用一张内存图，旁条件只比同一段内的访问；`barrier:` 行给出这一段结束时的内存事实，先按逐 lane 结论验证，再结合这一段的不重叠与覆盖性抬升成对所有地址成立的形式交给下一段。还差：分支或循环里的 barrier（需要检查所有 lane 走到同一个 barrier）、二维 grid、与 `tl.atomic_add` 混用。
 2. **rely-guarantee**：给逐 lane 过程加 rely / guarantee 两个二元关系，每条断言加"在 R 下稳定"的检查。
 3. **权限加共享区域协议**（并发分离逻辑，Viper 式）：内存模型带每地址权限，共享区域带不变式和协议；锁、原子操作、barrier 都按协议转移权限。
-4. **有界模型检测**：`explore.py` 已实现 lane 级的 DPOR：每个 lane 是协程，每次访存前都可以让给别的 lane，只探索两次访存相关（同一地址且至少一个写）的交错，每条执行从头重放。barrier 与弱内存模型还不在里面。
+4. **有界模型检测**：`explore.py` 已实现 lane 级的 DPOR：每个 lane 是协程，每次访存前都可以让给别的 lane，只探索两次访存相关（同一地址且至少一个写）的交错，每条执行从头重放。带 barrier 的内核按段推进；弱内存模型还不在里面。
 5. **终止性与死锁**：循环的终止性已支持（`decreases`）；死锁（内核互相等待）需要锁序或良基序，还没有建模。
 6. **多 GPU 通信**：把集合通信当契约（每个 rank 一张内存图；all-reduce 的规约要写明归约顺序，浮点加法不满足结合律），或者验证 ring / tree 实现本身（远程内存、系统作用域的 release/acquire、轮次不变式），或者对小规模 rank 数做模型检测。

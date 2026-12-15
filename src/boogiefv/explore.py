@@ -12,7 +12,7 @@ schedule.py 按固定的三种调度各跑一遍；这里反过来：把每个 l
 from dataclasses import dataclass, field
 
 from .interp import Map, StepLimit, Unsupported
-from .schedule import _Lane, _lane_args, _parse_unit, _prepare, _units
+from .schedule import _Lane, _lane_args, _open_barrier, _parse_unit, _prepare, _units
 
 DEFAULT_LANES = 4
 
@@ -68,6 +68,20 @@ def explore_triton(source: str, trigger: dict, lanes=None, max_explored: int = 2
             lane.advance(memory)
         except (StepLimit, Unsupported) as e:
             lane.done, lane.pending, lane.error = True, None, str(e)
+            return
+        if lane.pending is not None and lane.pending[0] == "barrier":
+            lane.blocked = True
+
+    def open_barriers(active, memory):
+        """所有还没结束的 lane 都停在 barrier 上时打开它，并让每个 lane 走到下一段的第一次访存之前
+        （这一步没有任何内存效果）。"""
+        while True:
+            remaining = [lane for lane in active if not lane.done]
+            if not remaining or not all(lane.blocked for lane in remaining):
+                return
+            _open_barrier(remaining, memory)
+            for lane in remaining:
+                advance(lane, memory)
 
     def replay(seq):
         """从头重放一条执行前缀。返回 (各 lane, 内存, 沿途每个前缀之后各 lane 停在哪个访存前)。"""
@@ -81,9 +95,13 @@ def explore_triton(source: str, trigger: dict, lanes=None, max_explored: int = 2
             advance(lane, memory)   # 走到第一次访存之前：到这一步为止还没有任何内存效果
         snaps = []
         for t in seq:
-            snaps.append({i: lane.pending for i, lane in enumerate(active) if not lane.done})
+            open_barriers(active, memory)
+            snaps.append({i: lane.pending for i, lane in enumerate(active)
+                          if not lane.done and not lane.blocked})
             advance(active[t], memory)
-        snaps.append({i: lane.pending for i, lane in enumerate(active) if not lane.done})
+        open_barriers(active, memory)
+        snaps.append({i: lane.pending for i, lane in enumerate(active)
+                      if not lane.done and not lane.blocked})
         return active, memory, snaps
 
     def record(active, memory):

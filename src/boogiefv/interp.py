@@ -17,9 +17,9 @@ import struct
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from .ast_nodes import (And, Assert, Assign, Assume, BinOp, BitsEq, BoolAssign, BoolLit, BoolVar,
-                        Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not, Num,
-                        Old, Or, Quantifier, Select, Skip, Store, Var, VarDecl, While,
+from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BinOp, BitsEq, BoolAssign, BoolLit,
+                        BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
+                        Num, Old, Or, Quantifier, Select, Skip, Store, Var, VarDecl, While,
                         split_map_type)
 from .f32 import _f32, _fadd, _fdiv, _fmul, _is_inf, _is_nan
 
@@ -245,6 +245,10 @@ class Interpreter:
     def _stmt(self, s, env, old, outcome):
         if isinstance(s, Skip):
             return
+        if isinstance(s, Barrier):
+            # 同步点：让出，等所有 lane 都走到这里再继续（调度器负责）
+            yield ("barrier", None, None)
+            return
         if isinstance(s, Assign):
             env[s.var] = yield from self._expr(s.expr, env, old)
             return
@@ -305,7 +309,9 @@ class Interpreter:
         try:
             ok = yield from self._bexpr(cond, env, old)
         except Unsupported as e:
-            outcome.unknown.append(f"{kind}: {e}")
+            # 前条件是假设：具体执行求不了的部分（量词）按成立处理；断言与后条件求不了才记为未检查
+            if kind != "precondition":
+                outcome.unknown.append(f"{kind}: {e}")
             return
         if not ok:
             outcome.failures.append(Failure(kind, line, bexpr_text(cond)))

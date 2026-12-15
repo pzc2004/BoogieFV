@@ -8,7 +8,7 @@ import re
 from .ast_nodes import (And, BExpr, BinOp, BitsEq, BoolLit, BoolVar, Cmp, Expr, FloatLit,
                       FloatPred, FuncApp, Imp, Ite, Not, Num, Old, Or, Var)
 
-KEYWORDS = {"while", "if", "else", "skip", "assert", "true", "false",
+KEYWORDS = {"while", "if", "else", "skip", "barrier", "assert", "true", "false",
             "procedure", "requires", "ensures", "modifies", "returns", "var",
             "assume", "havoc", "invariant", "int", "bool", "forall", "exists",
             "div", "mod", "bv8", "bv16", "bv32", "bv64", "f32", "call", "function", "axiom"}

@@ -14,9 +14,9 @@ def read(directory, name):
     return (directory / name).read_text(encoding="utf-8")
 
 
-def values(exploration, base, n=1):
-    """每个最终状态里 mem[base .. base + n) 的值。"""
-    return sorted({tuple(state["mem"].get(base + i) for i in range(n))
+def values(exploration, base, n=1, name="mem"):
+    """每个最终状态里 name 这张图在 [base, base + n) 上的值。"""
+    return sorted({tuple(state[name].get(base + i) for i in range(n))
                    for state in exploration.states})
 
 
@@ -52,6 +52,21 @@ class TestExplore(unittest.TestCase):
         self.assertEqual(ex.executions, 1)
         self.assertEqual(len(ex.states), 1)
         self.assertEqual(values(ex, 200, 2), [(11, 22)])
+
+    def test_barrier_makes_the_outcome_unique(self):
+        """有 barrier：第二段读到的总是邻居写完的值，只有一种结果；没有 barrier：读到旧值，结果有两种。"""
+        trigger = {"args": {"n_elements": 8}, "grid": {"n_programs0": 2},
+                   "buffers": {"x_ptr": {"base": 0, "size": 8, "init": "iota"},
+                               "s_ptr": {"base": 100, "size": 8},
+                               "out_ptr": {"base": 200, "size": 8}}}
+        lanes = [[0, 0], [0, 1]]
+        ex = explore_triton(read(TRITON, "two_phase.py"), trigger, lanes=lanes)
+        self.assertTrue(ex.complete)
+        self.assertEqual(ex.executions, 1)
+        # lane 0 读到 lane 1 写的 s[1] = 1；lane 1 读 s[2]，参与的 lane 里没有谁写它
+        self.assertEqual(values(ex, 200, 2, "mem1"), [(1, 0)])
+        ex = explore_triton(read(TRITON, "two_phase_bug.py"), trigger, lanes=lanes)
+        self.assertEqual(values(ex, 200, 2, "mem"), [(0, 0), (1, 0)])
 
     def test_order_dependent_writes(self):
         trigger = {"args": {"M": 200}, "grid": {"n_programs0": 4},

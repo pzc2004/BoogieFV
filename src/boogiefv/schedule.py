@@ -15,6 +15,7 @@ Triton 内核的并发单位是 (pid, lane)：每个 lane 把逐 lane 过程执�
 """
 
 import math
+import re
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
@@ -147,9 +148,11 @@ def _lane_args(proc, kernel: str, unit: tuple, trigger: dict, memory: dict, init
         elif name.startswith("n_programs"):
             args[name] = int(trigger.get("grid", {}).get(name, 1))
         elif ty.startswith("["):
-            # mem / memf 是当前内存；mem__old / mem_r 及其 f32 版本是入口时的内存
+            # mem / memf 是当前内存；mem__old / mem_r 及其 f32 版本是入口时的内存。
+            # 带 barrier 的内核每段各有一张图（mem0 / mem1 …，以及各段的快照）：一开始都是
+            # 入口时的内存，到了 barrier 再由调度器换成上一段所有 lane 写完的内存
             base = "memf" if name.startswith("memf") else "mem"
-            args[name] = (memory if name == base else initial)[base]
+            args[name] = initial[base]
         else:
             scalar = _lookup(trigger, "args", kernel, name)
             buffer = _lookup(trigger, "buffers", kernel, name)
@@ -219,24 +222,77 @@ class _Lane:
         self.done = False
         self.outcome = None
         self.pending = None    # 停在哪个访存之前：(读 / 写, 图的名字, 地址)；没开始或已结束时为 None
+        # 各段的内存图 mem0 / mem1 …（没有 barrier 时就是 mem / memf）每一步都与共享内存同步；
+        # 各段的快照（mem{k}__old、视图 mem{k}_r）与入口内存不参与同步
+        self.live = sorted(name for name in self.env if re.fullmatch(r"memf?\d*", name))
+        self.blocked = False   # 停在了 barrier 上，等其他 lane
+        self.seg = 0           # 已经过了几个 barrier
 
     def advance(self, memory: dict):
         """走一步：做完当前这次访存，停在下一次访存之前；没有下一次就执行完。
 
         共享内存先同步进来，写完再同步出去。
         """
-        for name in ("mem", "memf"):
-            if name in self.env:
-                self.env[name] = memory[name]
+        for name in self.live:
+            self.env[name] = memory[name]
         try:
             self.pending = next(self.gen)
         except StopIteration as stop:
             self.done = True
             self.outcome = stop.value
             self.pending = None
-        for name in ("mem", "memf"):
-            if name in self.env:
-                memory[name] = self.env[name]
+        for name in self.live:
+            memory[name] = self.env[name]
+
+
+def _open_barrier(lanes, memory: dict):
+    """所有还没结束的 lane 都停在了同一个 barrier 上：把这一段所有 lane 写完的内存交给下一段。
+
+    带 barrier 的内核里，每个 lane 在第 k 段读写 mem{k}；barrier 之后改用 mem{k+1}，
+    它等于 barrier 之前所有 lane 写完的 mem{k}。各段的快照（mem{k+1}__old）与视图也一并更新。
+    """
+    for lane in lanes:
+        k = lane.seg
+        for base in ("mem", "memf"):
+            nxt = f"{base}{k + 1}"
+            if nxt not in memory:
+                continue
+            memory[nxt] = memory[f"{base}{k}"]
+            for suffix in ("__old", "_r"):
+                if f"{nxt}{suffix}" in memory:
+                    memory[f"{nxt}{suffix}"] = memory[nxt]
+                    for other in lanes:
+                        if f"{nxt}{suffix}" in other.env:
+                            other.env[f"{nxt}{suffix}"] = memory[nxt]
+        lane.seg += 1
+        lane.blocked = False
+
+
+def _run_lanes(active, memory: dict, schedule: str):
+    """按给定的调度把一批 lane 跑完；遇到 barrier 时等所有 lane 都到齐再一起继续。"""
+    def step(lane):
+        lane.advance(memory)
+        if lane.pending is not None and lane.pending[0] == "barrier":
+            lane.blocked = True
+
+    while True:
+        remaining = [lane for lane in active if not lane.done]
+        if not remaining:
+            return
+        if all(lane.blocked for lane in remaining):
+            _open_barrier(remaining, memory)
+            continue
+        stepped = False
+        for lane in remaining:
+            if lane.blocked:
+                continue
+            step(lane)
+            stepped = True
+            if schedule != "interleaved":
+                break   # 逐个执行到底：一次只推进一个 lane
+        if not stepped:
+            raise ScheduleError("有 lane 已经结束，其他 lane 却还停在 barrier 上"
+                                "（barrier 只能在内核体顶层，不应该发生）")
 
 
 def _prepare(source: str, trigger: dict, step_limit: int):
@@ -256,7 +312,13 @@ def _prepare(source: str, trigger: dict, step_limit: int):
         interp = Interpreter(parsed, step_limit, prog.atomic_lines.get(lane_name, ()))
         lanes[kernel] = (interp, proc, prog)
     memory = _initial_memory(programs, trigger)
-    return lanes, programs, list(programs), module, memory, dict(memory)
+    initial = dict(memory)
+    for interp, proc, _prog in lanes.values():
+        for name, ty in proc.params:
+            if ty.startswith("["):
+                base = "memf" if name.startswith("memf") else "mem"
+                memory.setdefault(name, initial[base])
+    return lanes, programs, list(programs), module, memory, initial
 
 
 def run_triton(source: str, trigger: dict, schedule: str = "sequential",
@@ -283,15 +345,7 @@ def run_triton(source: str, trigger: dict, schedule: str = "sequential",
                             _lane_args(lanes[kernel][1], kernel, unit, trigger, memory, initial),
                             initial)
                       for kernel, unit in units]
-            if schedule == "interleaved":
-                while any(not lane.done for lane in active):
-                    for lane in active:
-                        if not lane.done:
-                            lane.advance(memory)
-            else:
-                for lane in active:
-                    while not lane.done:
-                        lane.advance(memory)
+            _run_lanes(active, memory, schedule)
             for lane in active:
                 if lane.outcome is None:
                     continue

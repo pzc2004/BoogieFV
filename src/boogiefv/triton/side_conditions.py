@@ -55,20 +55,36 @@ class SideEnv:
         return " || ".join(f"{v}_1 != {v}_2" for v in grid_names if v in used) or "false"
 
 
-def build_side_conditions(ctx, inl_paths):
-    """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射})。"""
+def build_side_conditions(ctx, inl_paths, lifted=None):
+    """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射})。
+
+    lifted 是 barrier 不变式抬升用到的指针（见 frontend._barrier_lifting）：每个指针在
+    那一段里要单独证一遍覆盖性。
+    """
     inl = inl_paths[0]
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
     # 内存图只在地址依赖读入的数据、或前条件提到内存时才需要声明。
     texts = [text for path in inl_paths for a in path.accesses
              for text in (a.index, a.mask or "") + tuple(a.path)] + ctx.requires
-    needs_mem = any(re.search(r"\bmemf?(__old)?\b", text) for text in texts)
+    needs_mem = any(re.search(r"\bmemf?\d*(__old)?\b", text) for text in texts)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
+    def map_decls(base, value):
+        # 键是地址（int），值是元素类型
+        if not ctx.segmented:
+            return [f"{base}: [int]{value}", f"{base}__old: [int]{value}"]
+        out = []
+        for k in range(ctx.segments):
+            out += [f"{base}{k}: [int]{value}", f"{base}{k}__old: [int]{value}"]
+        return out + [f"{base}__entry: [int]{value}"]
+
+    fresh = ctx.fresh
+    if ctx.segmented:
+        fresh = [f"{base}0 == {base}0__old" for base in ("mem", "memf") if base == "mem" or ctx.floats] \
+            + [f"{base}0__old == {base}__entry" for base in ("mem", "memf") if base == "mem" or ctx.floats]
     side_scalars = ", ".join([ctx.scalar_decl(p) for p in ctx.scalars + bound_params]
-                             + (["mem: [int]int", "mem__old: [int]int"] if needs_mem else [])
-                             + (["memf: [int]f32", "memf__old: [int]f32"]
-                                if needs_mem and ctx.floats else []))
-    side_hyps = (ctx.fresh if needs_mem else []) + ctx.assumes + ctx.disjoint_facts
+                             + (map_decls("mem", "int") if needs_mem else [])
+                             + (map_decls("memf", "f32") if needs_mem and ctx.floats else []))
+    side_hyps = (fresh if needs_mem else []) + ctx.assumes + ctx.disjoint_facts
     grid_names = list(ctx.grid)
     # 原子操作既是写也是读：放进两个列表，冲突检查时两个都是原子就跳过
     env = SideEnv(
@@ -81,8 +97,12 @@ def build_side_conditions(ctx, inl_paths):
         exists=", ".join(f"{v}: int" for v in grid_names))
     procedures, line_maps = [], {}
     _disjoint(env, procedures, line_maps)
-    _coverage(env, procedures, line_maps)
+    _coverage(env, procedures, line_maps, env.inl_stores, "")
     _independence(env, procedures, line_maps)
+    for info in lifted or []:
+        for ptr in info["ptrs"]:
+            stores = [a for a in env.inl_stores if a.seg == info["seg"] and a.ptr == ptr]
+            _coverage(env, procedures, line_maps, stores, f"_seg{info['seg']}")
     return procedures, line_maps
 
 
@@ -93,12 +113,17 @@ def _head(env, name):
 
 
 def _disjoint(env, procedures, line_maps):
-    """不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)。"""
+    """不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)。
+
+    只比较同一段内的写入：barrier 之后的写入看到的是 barrier 之前所有 lane 写完的内存。
+    """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for k, a in enumerate(env.inl_stores, 1):
         for k2, b in enumerate(env.inl_stores, 1):
             if a.kind == "atomic" and b.kind == "atomic":
                 continue   # 原子操作之间允许命中同一个地址
+            if a.seg != b.seg:
+                continue   # 不同段之间隔着 barrier，不存在同时写
             name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
             lines = _head(env, name)
             lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("_1")
@@ -112,16 +137,20 @@ def _disjoint(env, procedures, line_maps):
             line_maps[name] = _all_lines("\n".join(lines), a.line)
 
 
-def _coverage(env, procedures, line_maps):
-    """覆盖性：按指针合并各条路径上的写入——地址空间里的每个地址至少被其中一次写入覆盖。"""
+def _coverage(env, procedures, line_maps, stores, prefix):
+    """覆盖性：按指针合并各条路径上的写入——地址空间里的每个地址至少被其中一次写入覆盖。
+
+    不带 prefix 时是整个内核的覆盖性（各段的写入合在一起）；带 prefix 时只算 stores
+    （某一段的写入），用来支撑 barrier 不变式的抬升。
+    """
     ctx = env.ctx
     kernel, spec, grid, sizes = ctx.kernel, ctx.spec, ctx.grid, ctx.sizes
     groups = {}
-    for k, a in enumerate(env.inl_stores, 1):
+    for k, a in enumerate(stores, 1):
         groups.setdefault(a.ptr, []).append((k, a))
     for ptr, group in groups.items():
         k0, first = group[0]
-        name = f"{kernel.name}_cover_{k0}"
+        name = f"{kernel.name}{prefix}_cover_{k0}"
         if ptr in ctx.covers:
             addr, cond, free = ctx.covers[ptr]
             hints = {coord: ("expr", spec["tiles"][coord]) if coord in spec["tiles"] else None
@@ -213,11 +242,16 @@ def _coverage_with_witness(env, head, req, ptr, addr, free, hints, group):
 
 
 def _independence(env, procedures, line_maps):
-    """读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取。"""
+    """读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取。
+
+    只比较同一段内的读写：隔着 barrier 的写入发生在读取之前，是有意的数据传递。
+    """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for li, l in enumerate(env.inl_loads, 1):
         for k, a in enumerate(env.inl_stores, 1):
             if l.kind == "atomic" and a.kind == "atomic":
+                continue
+            if l.seg != a.seg:
                 continue
             name = f"{kernel.name}_indep_{li}_{k}"
             lines = _head(env, name)

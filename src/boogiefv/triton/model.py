@@ -19,6 +19,7 @@ class Access:
     offset: str = ""     # 相对指针的偏移（Boogie++ 文本，不含指针参数本身）
     support: frozenset = None   # 这次写入依赖哪些 (pid, lane) 变量；None 表示全都依赖
     value: str = ""             # 写入的值（原子加用），内联文本
+    seg: int = 0                # 第几段（barrier 之间的代码是同一段，tl.debug_barrier 之后加一）
 
 
 @dataclass
@@ -42,7 +43,7 @@ class TritonProgram:
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
-             "overflow", "invariant", "disjoint", "dtype"}
+             "overflow", "invariant", "disjoint", "dtype", "barrier"}
 
 
 OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),

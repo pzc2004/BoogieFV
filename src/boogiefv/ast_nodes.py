@@ -149,6 +149,12 @@ class Skip(Stmt):
 
 
 @dataclass
+class Barrier(Stmt):
+    """barrier;：同步点。验证时不起作用（各段的内存图是过程参数），具体执行时让出，等所有 lane 都到齐。"""
+    line: int = 0
+
+
+@dataclass
 class Assign(Stmt):
     var: str
     expr: Expr

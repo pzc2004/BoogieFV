@@ -202,6 +202,17 @@
       "description": "tl.atomic_add 的返回值是“加之前读到的值”，取决于这个 lane 排在第几个。内存访问是安全的，验证器查不出来（已知的不覆盖项）。"
     },
     {
+      "id": "race.sync",
+      "title": "同步缺失",
+      "parents": [
+        "race"
+      ],
+      "cases": [
+        "missing_barrier"
+      ],
+      "description": "本该等所有 lane 写完再读的共享缓冲区，中间缺了 barrier：读到的是邻居还没写的旧值。"
+    },
+    {
       "id": "coverage",
       "title": "输出没写全",
       "parents": [

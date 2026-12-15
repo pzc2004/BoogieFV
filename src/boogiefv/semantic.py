@@ -16,7 +16,7 @@ f32 是 IEEE 754 单精度浮点：+ - * / 按就近舍入（roundTiesToEven）�
 入口过程没有 modifies 子句时视为可以修改任何全局变量。不支持递归。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
+from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
                         BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
                         Num, Old, Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
                         split_map_type)
@@ -191,7 +191,7 @@ def _check_stmt(stmt, declared: dict, procs: dict):
                 raise ParseError(f"使用未声明变量: {var}")
             if declared[var] != rty:
                 raise ParseError(f"过程 {callee.name} 的返回值 {rname} 是 {rty}，接收它的 {var} 是 {declared[var]}")
-    elif isinstance(stmt, Skip):
+    elif isinstance(stmt, (Skip, Barrier)):
         return
     else:
         raise ParseError(f"暂不支持的语句节点: {stmt!r}")

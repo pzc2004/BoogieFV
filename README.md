@@ -65,7 +65,7 @@ Boogie++ 程序也可以直接作为输入（`boogiefv foo.bpl`），这时 Boog
 - `div` / `mod`（除数必须是正整数常量）；
 - `bv8` / `bv16` / `bv32` / `bv64`：补码整数，算术回绕、比较按有符号数；
 - `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较按 IEEE 语义（`< <= > >= ==` 遇 NaN 为假，`!=` 为真）；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
-- `assert`、`assume`、`havoc`；
+- `assert`、`assume`、`havoc`、`barrier`（同步点：验证时不起作用，具体执行时让出）；
 - `function` / `axiom`：未解释函数与公理（`function sum(m: [int]int, lo: int, hi: int): int;`、`axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;`），公理是每条 VC 的前提；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；
 - `ite(c, a, b)`：算术表达式里的条件选择；
 - map、数组读写和 `forall`/`exists` 量词。
@@ -103,6 +103,8 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 同一元素类型的指针共用一张内存图（int 用 `mem`，f32 用 `memf`），地址是绝对地址，所以指针之间是否重叠由地址决定，不再假设“不同指针指向互不重叠的内存”。`disjoint:` 声明的指针对按区间不重叠处理，这是人给的前提；没声明的指针对按可能重叠处理，跨指针的读写独立与写写不重叠也生成旁条件，证不出来就拒收。原地操作可以写 `assumes: out_ptr == x_ptr`。
 
 一个文件里可以有多个内核。文件开头的 docstring 用 `launch:` 声明启动顺序：分号分隔阶段，阶段之间顺序执行，同一阶段里的内核并发执行。并发阶段里的内核，一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明它们不重叠；否则直接拒收并列出所有冲突的缓冲区。顺序启动的内核之间没有竞争。
+
+`tl.debug_barrier()` 把内核切成几段，目前只能出现在内核体顶层（所以所有 lane 走到的 barrier 序列相同）。每段各用一张内存图，旁条件只比较同一段内的访存：barrier 之后读别的 lane 在 barrier 之前写的地址是允许的。docstring 里每个 barrier 写一行 `barrier:`，说明这一段结束时内存满足什么，写法与 `ensures` 相同（`read(p, off)` 是此刻的内存，`old_read(p, off)` 是内核入口时的内存）。验证器先把它当作逐 lane 的结论证一遍（这一段结束时，本 lane 写的那几个地址满足它），再结合这一段的写写不重叠与覆盖性，抬升成“覆盖范围内每个地址都成立”的形式交给下一段。抬升的条件：不变式里 `read(p, e)` 的 `p` 在这一段被写入时，`e` 必须是这一段写入用的 tile 变量（读的是本 lane 自己写的地址），且这一段把 `p` 整片写满（偏移是 `<程序号> * <块长> + <lane 下标>`）；不变式里不能引用读进来的值。只支持一维 grid、不带 `tl.atomic_add` 的内核。`barrier:` 行进规约 hash。`examples/triton/two_phase.py`（正确）和 `two_phase_bug.py`（少了 barrier）是这一对例子。
 
 `tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子操作的返回值取决于调度顺序，不能出现在 `ensures` 里。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum1(a, k)`，每一步用 `assume` 的公理把 `__asum1` 展开一次（递归出现的位置换成 `__asum1`，避免求解器无限展开）；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
 
@@ -214,7 +216,7 @@ TensorLean（arXiv:2612.05654）在 FlashAttention-2/3/4、DeepGEMM、Liger Kern
 
 - **静态**：验证器对带 bug 的代码怎么判？
 - **重放**：在会出错的数据上真正执行一遍，会发生什么？并发内核的顺序是固定下来的：逐 lane 过程是协程，调度器（`boogiefv/schedule.py`）按 `sequential`（逐个执行到底）、`reverse`（逆序）、`interleaved`（所有 lane 轮流各走一步，每步是一次读或写内存；`tl.atomic_add` 的读-改-写算一步）三种调度各跑一遍，也可以在 `trigger` 里用 `order` 指定哪几个 lane、按什么顺序执行。同一份数据换一种调度，最终内存不同就是数据竞争。
-- **穷举交错**：三种调度是手挑的；`--explore` 用动态偏序约简（DPOR）穷举参与竞争的 lane 之间的所有相关交错，列出有几种最终状态。`ww_scatter` 穷举出 3 种（1、2、3），换成原子加的版本只有 1 种；`atomic_return` 穷举出 6 种。参与的 lane 写在 `case.json` 的 `trigger.explore` 里，没写就取前几个。
+- **穷举交错**：三种调度是手挑的；`--explore` 用动态偏序约简（DPOR）穷举参与竞争的 lane 之间的所有相关交错，列出有几种最终状态。`ww_scatter` 穷举出 3 种（1、2、3），换成原子加的版本只有 1 种；`atomic_return` 穷举出 6 种；`missing_barrier` 穷举出 2 种，补上 barrier 后只有 1 种。参与的 lane 写在 `case.json` 的 `trigger.explore` 里，没写就取前几个。
 
 ```bash
 uv run python tools/bug_taxonomy.py                # 分类树 + 每个样例的结论
@@ -224,7 +226,7 @@ uv run python tools/bug_taxonomy.py --show ww_scatter   # 打印一个样例的�
 uv run python tools/bug_taxonomy.py --explore      # 穷举交错，列出每个样例有几种最终状态
 ```
 
-当前 42 个分类节点、26 个叶子、21 个样例：带 bug 的代码 18 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），2 个漏检。漏检的两类都登记在案，重放时 bug 确实发生：
+当前 43 个分类节点、27 个叶子、22 个样例：带 bug 的代码 19 个被验证器拒收，1 个被前端拒绝（并发内核读写同一缓冲区），2 个漏检。漏检的两类都登记在案，重放时 bug 确实发生：
 
 | 漏检的样例 | 为什么查不出 | 重放时 |
 |---|---|---|
@@ -297,6 +299,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
+- `tl.debug_barrier` 目前只能在内核体顶层，且只支持一维 grid、不带 `tl.atomic_add` 的内核；分支或循环里的 barrier 直接拒收。
 - 循环的验证条件带上下文前提：嵌套在别的循环或 `if` 分支里的循环，除了自己的不变式与循环条件，还假设外层循环的不变式与条件、外层分支的条件成立（最外层的循环没有这类前提）。
 - 普通 Python 前端同样只覆盖列出的子集：列表按值传递、没有别名；`for k in range(...)` 自动带终止度量，`while` 要自己写 `decreases:`。
 - 验证结论针对 Boogie++ 的形式化模型；模型与真实硬件之间仍需要可信的语义提取。
@@ -309,7 +312,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 4. **agent 闭环**：规约锁定、失败反馈、实现修复与不变式调整。
 5. **评估**：通用程序与 kernel 的 benchmark、修复轮数、有无反例反馈对比、unknown 比例。
 6. **可选扩展**：简单浮点案例、官方 Boogie 差分对照。
-7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性（循环的 `decreases` 已支持）与死锁、多 GPU 集合通信。
+7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式（第一版已支持）、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性（循环的 `decreases` 已支持）与死锁、多 GPU 集合通信。
 
 ## 当前状态
 
@@ -329,11 +332,12 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递；
 - agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
-- bug 分类体系（`bugs/`）：42 个分类节点、26 个叶子、21 个样例，每个样例给出验证器的静态结论和重放结论；
+- bug 分类体系（`bugs/`）：43 个分类节点、27 个叶子、22 个样例，每个样例给出验证器的静态结论和重放结论；
+- barrier 分段（`tl.debug_barrier`）：各段各用一张内存图，旁条件只比同一段内的访存，`barrier:` 不变式从逐 lane 的结论抬升成对所有地址成立的内存事实；重放与穷举交错也按段推进；
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **312 个单元测试全部通过**。`examples/triton/` 下 23 个内核文件里 18 个验证通过，另外 5 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **328 个单元测试全部通过**。`examples/triton/` 下 25 个内核文件里 19 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

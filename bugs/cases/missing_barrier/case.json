@@ -1,0 +1,50 @@
+{
+  "title": "缺 barrier：跨段读写同一缓冲区",
+  "frontend": "triton",
+  "buggy": "examples/triton/two_phase_bug.py",
+  "fixed": "examples/triton/two_phase.py",
+  "note": "第一段各 lane 往共享缓冲区 s_ptr 写自己那一格，第二段读右边邻居写的那一格。少了 tl.debug_barrier()，读的时候邻居可能还没写：读到旧值 0，结果取决于调度顺序。",
+  "trigger": {
+    "args": {
+      "n_elements": 8
+    },
+    "grid": {
+      "n_programs0": 2
+    },
+    "buffers": {
+      "x_ptr": {
+        "base": 0,
+        "size": 8,
+        "init": "iota"
+      },
+      "s_ptr": {
+        "base": 100,
+        "size": 8
+      },
+      "out_ptr": {
+        "base": 200,
+        "size": 8
+      }
+    },
+    "explore": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ]
+  },
+  "expect": {
+    "buggy": {
+      "static": "reject",
+      "replay": "race"
+    },
+    "fixed": {
+      "static": "pass",
+      "replay": "ok"
+    }
+  }
+}

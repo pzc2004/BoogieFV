@@ -21,7 +21,7 @@ ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在
 """
 from dataclasses import dataclass
 
-from .ast_nodes import (And, Assert, Assign, Assume, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
+from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
                         BitsEq, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
                         Num, Old, Or,
                         Program,
@@ -70,7 +70,7 @@ def wp_stmts(stmts: list, post: BExpr, vcs: list, ctx: Context, path: BExpr = No
 
 
 def wp(stmt, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
-    if isinstance(stmt, (Skip, VarDecl)):
+    if isinstance(stmt, (Skip, VarDecl, Barrier)):
         return post
     if isinstance(stmt, Assign):
         return subst(post, stmt.var, stmt.expr)

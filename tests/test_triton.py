@@ -1,6 +1,7 @@
 import pathlib
 import unittest
 
+from boogiefv.speclock import SpecLockError
 from boogiefv.triton import TritonError, verify_triton
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples" / "triton"
@@ -983,6 +984,98 @@ class TestTritonBranches(unittest.TestCase):
                 "    tl.store(out_ptr + offs, y)\n")
         with self.assertRaises(TritonError):
             verify_triton(kernel(body, "    const: BLOCK = 8\n    requires: y == 1\n"))
+
+
+class TestBarrier(unittest.TestCase):
+    """tl.debug_barrier：分段验证与 barrier: 不变式的抬升。"""
+
+    INV = "    barrier: not mask or read(s_ptr, offsets) == old_read(x_ptr, offsets)\n"
+    NEIGHBOR = "y = tl.load(s_ptr + pid * BLOCK + (lane + 1) % BLOCK, mask=mask)"
+    BARRIER = next(line for line in source("two_phase.py").splitlines(keepends=True)
+                   if "tl.debug_barrier()" in line)
+
+    def invalid(self, text):
+        report, _ = verify_triton(text)
+        return report, [r for r in report.results if r.status == "invalid"]
+
+    def test_two_phase_example_passes(self):
+        report, program = verify_triton(source("two_phase.py"))
+        self.assertEqual(report.status, "PASS")
+        names = [name for name, _ in program.procedures]
+        # 第一段对 s_ptr 的写入与第二段对 s_ptr 的读取隔着 barrier，不生成读写独立旁条件；
+        # 第一段单独证一遍覆盖性（抬升不变式用），并有一个抬升过程
+        self.assertEqual([n for n in names if "_indep_" in n],
+                         ["two_phase_kernel_indep_1_1", "two_phase_kernel_indep_2_2"])
+        self.assertIn("two_phase_kernel_seg0_cover_1", names)
+        self.assertIn("two_phase_kernel_barrier0", names)
+
+    def test_missing_barrier_is_caught_by_independence(self):
+        report, failed = self.invalid(source("two_phase_bug.py"))
+        self.assertEqual(report.status, "FAIL")
+        self.assertIn("two_phase_kernel_indep_2_1", {r.vc.description.split("]")[0][1:] for r in failed})
+
+    def test_wrong_barrier_invariant_is_rejected(self):
+        text = source("two_phase.py").replace(
+            self.INV, "    barrier: not mask or read(s_ptr, offsets) == old_read(x_ptr, offsets) + 1\n")
+        report, failed = self.invalid(text)
+        self.assertEqual(report.status, "FAIL")
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].vc.kind, "assert")
+        self.assertIn("barrier: 不变式不成立", failed[0].vc.description)
+
+    def test_reading_the_wrong_slot_after_the_barrier_fails(self):
+        text = source("two_phase.py").replace(self.NEIGHBOR, "y = tl.load(s_ptr + offsets, mask=mask)")
+        report, failed = self.invalid(text)
+        self.assertEqual(report.status, "FAIL")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("[two_phase_kernel_lane]", failed[0].vc.description)
+
+    def test_barrier_line_is_part_of_the_spec(self):
+        """barrier: 是人给的内存事实，agent 不能改：改了规约 hash 就变，lock 直接拒收。"""
+        text = source("two_phase.py")
+        report, _ = verify_triton(text)
+        weakened = text.replace(self.INV, "    barrier: not mask or read(s_ptr, offsets) == read(x_ptr, offsets)\n")
+        other, _ = verify_triton(weakened)
+        self.assertNotEqual(report.spec_version, other.spec_version)
+        with self.assertRaises(SpecLockError):
+            verify_triton(weakened, lock=report.spec_version)
+
+    def test_barrier_must_be_at_top_level(self):
+        cases = {
+            "分支里": source("two_phase.py").replace(self.BARRIER, "    if mask:\n        tl.debug_barrier()\n"),
+            "循环里": source("two_phase.py").replace(
+                self.BARRIER, "    for k in range(2):\n        tl.debug_barrier()\n").replace(
+                self.INV, self.INV + "    invariant: 0 <= k and k <= 2\n"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
+    def test_one_barrier_line_per_barrier(self):
+        for name, text in {
+            "少一行": source("two_phase.py").replace(self.INV, ""),
+            "多一行": source("two_phase.py").replace(self.INV, self.INV + "    barrier: true\n"),
+            "没有 barrier 却写了": source("two_phase_bug.py").replace(
+                "    ensures:", self.INV + "    ensures:"),
+        }.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
+    def test_invariant_must_read_what_the_lane_wrote(self):
+        cases = {
+            "引用读进来的值": "    barrier: not mask or read(s_ptr, offsets) == x\n",
+            "读邻居的地址": "    barrier: not mask or read(s_ptr, offsets + 1) == old_read(x_ptr, offsets + 1)\n",
+            "不是 tile 变量": "    barrier: not mask or read(s_ptr, 0) == old_read(x_ptr, 0)\n",
+        }
+        for name, inv in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(source("two_phase.py").replace(self.INV, inv))
+
+    def test_atomic_add_with_barrier_is_rejected(self):
+        text = source("two_phase.py").replace("tl.store(s_ptr + offsets, x, mask=mask)",
+                                              "tl.atomic_add(s_ptr + offsets, x, mask=mask)")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
 
 
 class TestTritonRejects(unittest.TestCase):

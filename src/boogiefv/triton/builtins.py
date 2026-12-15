@@ -143,9 +143,9 @@ class Builtins:
         if not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
             raise TritonError(f"{fname} 的第一个参数必须是指针参数")
         index = f"({ptr.id} + {self.arith(node.args[1])})"
-        mem = self.mem(ptr.id) if fname == "read" else self.old_mem(ptr.id)
-        if fname == "read" and ptr.id in self.view_ptrs:
-            mem = f"{mem}_r"   # 只读视图：等于写之前的内存，见 frontend._build_lane
+        mem = self.mem(ptr.id) if fname == "read" else self.entry_mem(ptr.id)
+        if fname == "read" and ptr.id in self.view_ptrs and self.inv_views:
+            mem = f"{mem}_r"   # 只读视图：等于这一段开始时的内存，见 frontend._build_lane
         return f"{mem}[{index}]", ()
 
     def _call_load(self, node):
@@ -180,7 +180,7 @@ class Builtins:
             other, other_shape = self.zero(ty), ()
         shape = _broadcast(index_shape, other_shape)
         self.accesses.append(Access("load", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset))
+                                    tuple(self.path_conds), offset, seg=self.seg))
         if self.inline:
             # 内联重放里读到的值就是 mem[地址]；写过之后再读的值算不出来
             return (self.zero(ty) if self.inline_stores else f"{self.mem(ptr)}[{index}]"), shape
@@ -237,7 +237,7 @@ class Builtins:
         shape = _broadcast(value_shape, index_shape)
         mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
         self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset, None, value))
+                                    tuple(self.path_conds), offset, None, value, self.seg))
         if self.inline or self.inline_view:
             self.inline_stores += 1
             return self.zero(ty), shape
@@ -266,6 +266,8 @@ class Builtins:
 
     def _call_sum(self, node):
         """规约里的 sum(p, a, b)：p[a] + … + p[b-1]，用未解释函数 __sumi 表示。"""
+        if self.inv_mode:
+            raise TritonError("barrier: 里暂不支持 sum(...)（请改写成 read / old_read）")
         if len(node.args) != 3:
             raise TritonError("sum 需要 (指针, 下界, 上界) 三个参数")
         ptr = node.args[0]

@@ -54,6 +54,12 @@ def find_kernels(tree) -> list:
             and any(_is_triton_jit(d) for d in n.decorator_list)]
 
 
+def _barrier_calls(kernel) -> int:
+    """内核里 tl.debug_barrier() 出现了几次。"""
+    return sum(1 for n in ast.walk(kernel)
+               if isinstance(n, ast.Call) and _func_name(n.func) == "tl.debug_barrier")
+
+
 def find_kernel(tree) -> ast.FunctionDef:
     kernels = find_kernels(tree)
     if len(kernels) != 1:

@@ -20,7 +20,8 @@ from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
 from .spec import parse_module_spec, parse_spec
-from .syntax import _all_lines, _func_name, _parse_expr, _path_decisions, _render, find_kernels
+from .syntax import (_all_lines, _func_name, _parse_expr, _path_decisions, _render,
+                     _substitute, _tile_offset, find_kernels)
 from .translator import Translator
 
 
@@ -33,6 +34,8 @@ class LaneProcedure:
     functional: bool           # ensures 里用了 atomic_sum：功能规约放到顺序化的整核过程里
     ensures: list
     atomic_lines: set = None     # 原子加的读-改-写语句在生成代码里的行号
+    lifted: list = None           # 每个 barrier 的不变式抬升信息（没有 barrier 时为 None）
+    lifting: list = None          # 抬升过程：[(过程名, 文本, 对应的内核源码行号)]
 
 
 def translate_triton(source: str, overflow: str = None) -> TritonProgram:
@@ -136,9 +139,12 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         atomic_name, atomic_text, atomic_line = _build_atomic(ctx, lane, inl_paths)
         procedures.append((atomic_name, atomic_text))
         line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
-    side_procedures, side_lines = build_side_conditions(ctx, inl_paths)
+    side_procedures, side_lines = build_side_conditions(ctx, inl_paths, lane.lifted)
     procedures += side_procedures
     line_maps.update(side_lines)
+    for name, text, line in lane.lifting or []:
+        procedures.append((name, text))
+        line_maps[name] = _all_lines(text, line)
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
     inl_loads = [a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")]
     notes = _build_notes(ctx, lane.body, inl_stores, inl_loads, lane.functional)
@@ -163,20 +169,29 @@ def _build_lane(ctx, probe):
     # 也要进循环不变式，所以先用空跑的结果把视图定下来。
     probe_written = {a.ptr for a in probe.accesses if a.kind in ("store", "atomic")}
     probe_views = {p for p in ctx.pointers if ctx.viewable(p, probe_written, probe.sum_ptrs)}
+    segmented = ctx.segmented
     pre_texts = [f"0 <= {v} && {v} < {ctx.grid[v]}" for v in ctx.grid]
-    pre_texts += ctx.fresh + ctx.view_facts(probe_views) + ctx.requires + ctx.assumes
+    if segmented:
+        pre_texts += ctx.requires + ctx.assumes
+    else:
+        pre_texts += ctx.fresh + ctx.view_facts(probe_views) + ctx.requires + ctx.assumes
     loops = [n for n in ast.walk(kernel) if isinstance(n, ast.For)]
     body = Translator(ctx.pointers, ctx.consts, ctx.sizes, two_d=ctx.two_d,
                       overflow=OVERFLOW_RANGES.get(ctx.overflow),
                       float_check=(ctx.overflow == "f32"),
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                      preconditions=pre_texts, disjoint_facts=ctx.disjoint_facts, dtypes=ctx.dtypes)
+                      preconditions=pre_texts, disjoint_facts=ctx.disjoint_facts, dtypes=ctx.dtypes,
+                      segmented=segmented, barrier_specs=spec["barrier"])
     body.setup(ctx.params)
+    if segmented:
+        body.view_ptrs = probe_views      # barrier: 不变式在翻译内核体的过程中就要用到
     for stmt in kernel.body:
         body.stmt(stmt)
     stores = [a for a in body.accesses if a.kind in ("store", "atomic")]
     atomic_ptrs = {a.ptr for a in body.accesses if a.kind == "atomic"}
     written = {a.ptr for a in stores}
+    if segmented and atomic_ptrs:
+        raise TritonError("带 tl.debug_barrier 的内核暂不支持 tl.atomic_add")
     functional = _setup_atomic(ctx, body, atomic_ptrs)
     body.view_ptrs = {p for p in ctx.pointers if ctx.viewable(p, written, body.sum_ptrs)}
     _check_ensures(ctx, body, atomic_ptrs, functional)
@@ -184,28 +199,61 @@ def _build_lane(ctx, probe):
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
 
-    def unchanged(a):
-        """被掩码屏蔽的地址没有被改过：f32 要比逐位相同（NaN 与自身 == 不成立）。"""
-        now, before = f"{body.mem(a.ptr)}[{a.index}]", f"{body.old_mem(a.ptr)}[{a.index}]"
-        if ctx.dtypes.get(a.ptr) == "f32":
-            return f"samebits({now}, {before})"
-        return f"({now} == {before})"
-
-    frames = [f"!({a.mask}) ==> {unchanged(a)}" for a in stores if a.mask is not None]
     grid_names = list(ctx.grid)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
     decl = [ctx.scalar_decl(p) for p in ctx.scalars]
     decl += [f"{p}: int" for p in grid_names + bound_params]
-    decl += ["mem: [int]int", "mem__old: [int]int"]
-    if ctx.floats:
-        decl += ["memf: [int]f32", "memf__old: [int]f32"]
-    if any(ctx.dtypes.get(p) == "f32" for p in body.view_ptrs):
-        decl += ["memf_r: [int]f32"]
-    if any(ctx.dtypes.get(p) != "f32" for p in body.view_ptrs):
-        decl += ["mem_r: [int]int"]
     pre = [f"0 <= {v} && {v} < {ctx.grid[v]}" for v in grid_names]
-    pre += ctx.fresh + ctx.view_facts(body.view_ptrs) + ctx.requires + ctx.assumes
-    pre += ctx.disjoint_facts
+    lifted, lifting = None, []
+    if not segmented:
+        frames = [f"!({a.mask}) ==> {body.unchanged(a)}" for a in stores if a.mask is not None]
+        decl += ["mem: [int]int", "mem__old: [int]int"]
+        if ctx.floats:
+            decl += ["memf: [int]f32", "memf__old: [int]f32"]
+        if any(ctx.dtypes.get(p) == "f32" for p in body.view_ptrs):
+            decl += ["memf_r: [int]f32"]
+        if any(ctx.dtypes.get(p) != "f32" for p in body.view_ptrs):
+            decl += ["mem_r: [int]int"]
+        pre += ctx.fresh + ctx.view_facts(body.view_ptrs) + ctx.requires + ctx.assumes
+        pre += ctx.disjoint_facts
+    else:
+        # 每一段各用两张图：mem{k}（这一段的读写）与 mem{k}__old（这一段开始时的内存，
+        # frame 条件用）；mem__entry 是内核入口时的内存，old_read 读的是它。
+        bases = [("mem", "int")] + ([("memf", "f32")] if ctx.floats else [])
+        for base, value in bases:
+            for k in range(ctx.segments):
+                decl += [f"{base}{k}: [{value}]{value}", f"{base}{k}__old: [{value}]{value}"]
+            decl.append(f"{base}__entry: [{value}]{value}")
+        float_views = any(ctx.dtypes.get(p) == "f32" for p in body.view_ptrs)
+        int_views = any(ctx.dtypes.get(p) != "f32" for p in body.view_ptrs)
+        for k in range(ctx.segments):
+            if float_views:
+                decl.append(f"memf{k}_r: [int]f32")
+            if int_views:
+                decl.append(f"mem{k}_r: [int]int")
+        pre += ctx.requires + ctx.assumes + ctx.disjoint_facts
+        lifted = _barrier_lifting(ctx, body)
+        for k in range(ctx.segments):
+            for base, _ in bases:
+                pre.append(f"{base}{k} == {base}{k}__old")
+            if float_views:
+                pre.append(f"memf{k}_r == memf{k}")
+            if int_views:
+                pre.append(f"mem{k}_r == mem{k}")
+            if k == 0:
+                for base, _ in bases:
+                    pre.append(f"{base}0__old == {base}__entry")
+        # 下一段的前提放在 barrier 之后（assume）：上一段结束时所有 lane 写完的内存满足抬升后的
+        # 不变式，没被任何 lane 写过的指针与入口时相同。放在过程的前条件里也说得通，但那样
+        # 前面的段出反例时求解器还得给这些量词找模型；放在 barrier 之后，前面的段的反例不受影响
+        for k in range(1, ctx.segments):
+            facts = [lifted[k - 1]["global"]] + _entry_frames(ctx, written, k)
+            pos = body.barrier_positions[k - 1]
+            body.stmts[pos:pos] = [(f"assume {text};", body.barrier_lines[k - 1]) for text in facts]
+        frames = [f"!({a.mask}) ==> {body.unchanged(a)}"
+                  for a in stores if a.seg == ctx.segments - 1 and a.mask is not None]
+        lifting = [(_lifting_procedure(ctx, info), info) for info in lifted if info["ptrs"]]
+        lifting = [(name, text, body.barrier_lines[info["seg"]]) for (name, text), info in lifting]
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ([] if functional else ensures) + frames]
@@ -225,8 +273,160 @@ def _build_lane(ctx, probe):
         relative = sum(text.count("\n") + 1 for text, _ in body.stmts[:k]) + 1
         atomic_lines.add(relative + offset)
     lane = LaneProcedure(sum_decls + "\n".join(main), line_map, body, functional, ensures,
-                         atomic_lines)
+                         atomic_lines, lifted, lifting)
     return lane, stores
+
+
+def _same_expr(a: str, b: str) -> bool:
+    """两段 Boogie++ 算术文本是不是同一个表达式（按语法树比较，不看括号怎么加）。"""
+    from ..boogie_parser import BoogieParser
+    from ..parser import ParseError
+    try:
+        return BoogieParser(a).parse_aexpr() == BoogieParser(b).parse_aexpr()
+    except ParseError:
+        return a == b
+
+
+def _entry_frames(ctx, written, k):
+    """从没有被任何 lane 写过的指针：第 k 段开始时它与内核入口时相同。
+
+    前提是它与所有被写指针都用 disjoint: 声明了不重叠（否则别的指针的写入可能落在它上面）。
+    """
+    out = []
+    for p in ctx.pointers:
+        if p in written or p not in ctx.sizes:
+            continue
+        if not all(frozenset((p, q)) in ctx.declared for q in written):
+            continue
+        base, value = ("memf", "f32") if ctx.dtypes.get(p) == "f32" else ("mem", "int")
+        out.append(f"forall i: int :: 0 <= i && i < {ctx.sizes[p]} ==> "
+                   f"{base}{k}__old[{p} + i] == {base}__entry[{p} + i]")
+    return out
+
+
+def _barrier_lifting(ctx, body):
+    """每个 barrier 的不变式抬升：逐 lane 的那一份 -> 对覆盖范围内所有地址成立的形式。
+
+    逐 lane 过程只证"本 lane 写的那几个地址满足不变式"。结合这一段的写写不重叠与覆盖性
+    （旁条件），它对覆盖范围内的每个地址都成立：地址 i 由见证 lane 写到、只有它写，
+    它的逐 lane 结论就是全局结论。这里为每个 barrier 生成一个过程来证这一步（_lifting_procedure），
+    并把得到的全局形式作为下一段的前条件。
+
+    适用条件（不满足就报错，而不是悄悄放过）：不变式里 read(p, e) 的 p 在这一段被写入时，
+    e 必须是这一段写入用的 tile 变量（读的是本 lane 自己写的地址）；这一段把 p 整片写满
+    （地址偏移是 <程序号> * <块长> + <lane 下标>）；涉及的指针用同一个 covers: 范围。
+    """
+    if set(ctx.grid) != {"__pid0", "__lane0"}:
+        raise TritonError("barrier 暂只支持一维 grid 的内核")
+    out = []
+    for k, text in enumerate(ctx.spec["barrier"]):
+        state = body.barrier_states[k]
+        node = _parse_expr(text)
+        stores = [a for a in body.accesses if a.seg == k and a.kind == "store"]
+        written = {a.ptr for a in stores}
+        lifted = {}     # 指针 -> (tile 变量, 覆盖坐标的地址表达式, 覆盖范围, 坐标名)
+        for call in ast.walk(node):
+            if not (isinstance(call, ast.Call) and _func_name(call.func) == "read"):
+                continue
+            ptr, offset = call.args[0], call.args[1]
+            if not (isinstance(ptr, ast.Name) and ptr.id in written):
+                continue   # 这一段没被写：读到的值与本段开始时相同，逐 lane 结论对全局也成立
+            # 逐 lane 过程里的写入地址用的是局部变量名（offs），不变式里换成了定义式：两者都认
+            defs = body.pure_defs(state)
+
+            def offset_text(a):
+                entry = defs.get(a.offset)
+                return entry[0] if entry is not None else a.offset
+
+            e_text = body.inv_arith(offset, state)
+            own = [a for a in stores if a.ptr == ptr.id
+                   and (_same_expr(offset_text(a), e_text)
+                        or (isinstance(offset, ast.Name) and a.offset == offset.id))]
+            if not own:
+                raise TritonError(f"barrier: 里的 read({ptr.id}, …) 不是这一段里本 lane 写的地址；"
+                                  f"本 lane 在这一段写 {ptr.id} 的偏移是 "
+                                  f"{'、'.join(sorted({a.offset for a in stores if a.ptr == ptr.id}))}")
+            if not (isinstance(offset, ast.Name) and offset.id in defs):
+                raise TritonError(f"barrier: 里 read({ptr.id}, …) 的偏移必须是这一段写入用的 tile 变量")
+            tiles = {_tile_offset(offset_text(a)) for a in stores if a.ptr == ptr.id}
+            tile = next(iter(tiles))
+            if len(tiles) != 1 or tile is None or tile[0] != 0 or tile[1] != 0:
+                raise TritonError(f"barrier: 涉及的 {ptr.id} 在这一段的写入必须整片铺满"
+                                  f"（偏移是 <程序号> * <块长> + <lane 下标> 的形式）")
+            if ptr.id in ctx.covers:
+                addr, cond, free = ctx.covers[ptr.id]
+                if len(free) != 1:
+                    raise TritonError(f"barrier: 涉及的 {ptr.id} 的 covers: 只能有一个坐标")
+            elif ptr.id in ctx.sizes:
+                addr, cond, free = "i", f"0 <= i && i < {ctx.sizes[ptr.id]}", ["i"]
+            else:
+                raise TritonError(f"barrier: 涉及的 {ptr.id} 需要先声明 size: 或 covers:")
+            lifted[ptr.id] = (offset.id, addr, cond, free[0])
+        info = {"seg": k, "ptrs": sorted(lifted), "global": "true"}
+        if lifted:
+            first = next(iter(lifted.values()))
+            if any(rest[1:] != first[1:] for rest in lifted.values()):
+                raise TritonError("barrier: 里涉及的几个指针要用同一个 covers: 范围")
+            addr, cond, coord = first[1], first[2], first[3]
+            bound = {gen.generators[0].target.id for gen in ast.walk(node)
+                     if isinstance(gen, ast.GeneratorExp) and isinstance(gen.generators[0].target, ast.Name)}
+            if coord in bound:
+                raise TritonError(f"covers: 的坐标 {coord} 与 barrier: 里的量词变量重名，请换一个坐标名")
+            # 见证 lane：地址 addr 落在 (pid, lane) = (addr div 块长, addr mod 块长) 上（尾块归最后一个程序）
+            block = ctx.grid["__lane0"]
+            pid_expr = f"ite(({addr} < (n_programs0 * {block})), ({addr} div {block}), (n_programs0 - 1))"
+            lane_expr = f"({addr} - ({pid_expr}) * {block})"
+            grid_map = {"__pid0": "__wp0", "__lane0": "__wl0"}
+            binding = {var: (addr, "int", ()) for var, _, _, _ in lifted.values()}
+            saved_seg = body.seg
+            try:
+                # 不变式里的局部变量（mask 之类）都按见证 lane 的网格变量求值；tile 变量直接换成 addr
+                body.seg = k
+                goal = _substitute(body.invariant(text, state, binding, views=False), grid_map)
+                info["goal"] = goal
+                info["lane"] = _substitute(body.invariant(text, state, views=False), grid_map)
+                # 全局形式：只有一个约束变量 addr，读的是下一段开始时的内存
+                closed = _substitute(goal, {"__wp0": pid_expr, "__wl0": lane_expr})
+                closed = _substitute(closed, {f"mem{k}": f"mem{k + 1}__old", f"memf{k}": f"memf{k + 1}__old"})
+                info["global"] = f"(forall {coord}: int :: {cond} ==> {closed})"
+            finally:
+                body.seg = saved_seg
+            info.update(addr=addr, cond=cond, coord=coord)
+        out.append(info)
+    return out
+
+
+def _lifting_procedure(ctx, info):
+    """抬升过程：任取覆盖范围内的一个地址 c，取写到它的见证 lane，假设该 lane 的逐 lane
+    结论成立，推出不变式在 c 处成立。返回 (过程名, 文本)。"""
+    kernel, k, coord = ctx.kernel, info["seg"], info["coord"]
+    block = ctx.grid["__lane0"]
+    decl = [ctx.scalar_decl(p) for p in ctx.scalars]
+    decl += ["n_programs0: int", "n_programs1: int", f"mem{k}: [int]int", "mem__entry: [int]int"]
+    if ctx.floats:
+        decl += [f"memf{k}: [int]f32", "memf__entry: [int]f32"]
+    decl.append(f"{coord}: int")
+    grid_map = {"__pid0": "__wp0", "__lane0": "__wl0"}
+    # 见证 lane 的前条件：对范围内每个 (pid, lane) 都成立；内存相关的前条件说的是入口时的内存
+    # （逐 lane 过程里它们以第 0 段的图 mem0 出现，入口时 mem0 == mem__entry）
+    entry = {name: f"{base}__entry" for base in ("mem", "memf")
+             for name in (base + "0", base + "0__old", base + "0_r")}
+    facts = " && ".join(f"({_substitute(r, {**grid_map, **entry})})" for r in ctx.requires)
+    ranges = f"0 <= __wp0 && __wp0 < n_programs0 && 0 <= __wl0 && __wl0 < {block}"
+    lines = [f"procedure {kernel.name}_barrier{k}({', '.join(decl)})",
+             f"  requires {info['cond']};"]
+    lines += [f"  requires {c};" for c in ctx.assumes + ctx.disjoint_facts]
+    lines += ["{", "  var __wp0: int;", "  var __wl0: int;",
+              f"  if ({coord} < n_programs0 * {block}) {{ __wp0 := {coord} div {block}; }}"
+              f" else {{ __wp0 := n_programs0 - 1; }}",
+              f"  __wl0 := {coord} - __wp0 * {block};"]
+    # 见证 lane 的逐 lane 结论：逐 lane 过程对每个 lane 都验证过，它写的是自己的地址、
+    # 这一段里没有别的 lane 写同一个地址，所以它的结论在全局内存上成立（引理）
+    if facts:
+        lines.append(f"  assume ({ranges}) ==> ({facts});")
+    lines.append(f"  assume {_substitute(info['lane'], grid_map)};")
+    lines += [f"  assert {info['goal']};", "}"]
+    return f"{kernel.name}_barrier{k}", "\n".join(lines)
 
 
 def _setup_atomic(ctx, body, atomic_ptrs) -> bool:
@@ -262,13 +462,14 @@ def _replay_paths(ctx) -> list:
     paths = []
     for decisions in _path_decisions(ctx.kernel.body):
         path = Translator(ctx.pointers, ctx.consts, ctx.sizes, inline=True, two_d=ctx.two_d,
-                          decisions=decisions, dtypes=ctx.dtypes)
+                          decisions=decisions, dtypes=ctx.dtypes, segmented=ctx.segmented)
         path.setup(ctx.params)
         for stmt in ctx.kernel.body:
             path.stmt(stmt)
         path_stores = [a for a in path.accesses if a.kind == "store"]
-        if len({a.ptr for a in path_stores}) != len(path_stores):
-            raise TritonError("要求每条路径上每个指针参数最多写一次（tl.atomic_add 不受限）")
+        if len({(a.seg, a.ptr) for a in path_stores}) != len(path_stores):
+            raise TritonError("要求每条路径上每个指针参数最多写一次（有 barrier 时是每一段最多写一次，"
+                              "tl.atomic_add 不受限）")
         paths.append(path)
     return paths
 
@@ -326,6 +527,12 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
     if body.used_sums:
         notes.append("sum(p, a, b) 表示 p[a] + … + p[b-1]，按 lane 从小到大依次相加；"
                      "tl.sum 的输入 tile 在地址里必须步长为 1，只支持 int 指针。")
+    if ctx.segmented:
+        notes.append("tl.debug_barrier 把内核切成几段：每段各用一张内存图，旁条件只比较同一段内的访存；"
+                     "barrier: 行是这一段结束时逐 lane 的结论，验证器把它抬升成对覆盖范围内所有地址"
+                     "成立的内存事实交给下一段（要求这一段把涉及的指针整片写满，且不变式里读的是"
+                     "本 lane 自己写的地址）。barrier 只能在内核体顶层，所以所有 lane 走到的 barrier"
+                     "序列相同；分支或循环里的 barrier、循环里带 barrier 的内核暂不支持。")
     notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in ctx.pointers:
         if ptr not in sizes:
@@ -367,6 +574,9 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
                         kind = "overflow"
                         desc = (f"[{name}] {program.overflows.get(name)} 溢出："
                                 f"算术结果可能超出机器整数范围")
+                    elif label == "barrier":
+                        kind = "assert"
+                        desc = f"[{name}] barrier: 不变式不成立：这一段结束时本 lane 写的地址不满足它"
                     else:
                         kind = "assert"
                         desc = f"[{name}] 访存越界：{label} 的下标不在 size 声明的范围内"

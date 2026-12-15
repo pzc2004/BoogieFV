@@ -34,7 +34,7 @@ def parse_module_spec(doc: str) -> dict:
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
             "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": [],
-            "disjoint": [], "dtype": {}}
+            "disjoint": [], "dtype": {}, "barrier": []}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -50,7 +50,7 @@ def parse_spec(doc: str) -> dict:
             continue
         if key not in SPEC_KEYS:
             continue
-        if key in ("requires", "ensures", "assumes"):
+        if key in ("requires", "ensures", "assumes", "barrier"):
             spec[key].append(rest)
         elif key in ("size", "const"):
             if "=" not in rest:

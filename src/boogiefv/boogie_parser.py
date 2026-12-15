@@ -20,9 +20,9 @@ procedure f(x: int, y: int) returns (r: int)
 表达式支持 map 读取 a[i] 与更新 a[i := v]；布尔表达式支持 forall/exists。
 单过程模型没有全局变量，modifies 子句没有意义，直接报错而不是悄悄忽略。
 """
-from .ast_nodes import (And, Assert, Assign, Assume, Axiom, BExpr, BoolAssign, BoolLit, Call,
-                        FuncDecl, Havoc, If, Imp, Procedure, Program, Quantifier, Select, Skip,
-                        Store, Var, VarDecl, While, free_vars)
+from .ast_nodes import (And, Assert, Assign, Assume, Axiom, Barrier, BExpr, BoolAssign, BoolLit,
+                        Call, FuncDecl, Havoc, If, Imp, Procedure, Program, Quantifier, Select,
+                        Skip, Store, Var, VarDecl, While, free_vars)
 from .parser import KEYWORDS, ParseError, Parser
 from .semantic import check_boogie_program
 
@@ -259,6 +259,10 @@ class BoogieParser(Parser):
             self.next()
             self.expect(";")
             return Skip()
+        if val == "barrier":
+            self.next()
+            self.expect(";")
+            return Barrier()
         if val == "if":
             self.next()
             self.expect("(")

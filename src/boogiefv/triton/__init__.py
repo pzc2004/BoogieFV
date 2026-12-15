@@ -18,7 +18,9 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   tl.constexpr 常量（必须用 const: 给出具体值，覆盖性证明需要）。
 - 语句：赋值、if/else、tl.load、tl.store、tl.atomic_add、tl.where、pass、
   for k in range(...)（必须给出 invariant: 提示；循环体里可以 tl.store，但地址和掩码不能
-  依赖循环变量或循环里赋值的变量；循环体里读取的指针不能再被写入）。
+  依赖循环变量或循环里赋值的变量；循环体里读取的指针不能再被写入）、
+  tl.debug_barrier()（只能在内核体顶层，把内核切成段；每段各用一张内存图，旁条件只比
+  同一段内的访存，barrier: 行给出这一段结束时的内存事实并抬升成对所有地址成立的形式）。
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标
   （二维内核里裸的 tl.arange 只能单独用于一维的地址、掩码或值）、
@@ -32,7 +34,7 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 - tl.atomic_add 只验证内存安全：越界，以及它与非原子读写之间没有冲突。两个原子操作之间
   允许冲突。原子写入的指针的最终内容、原子操作的返回值都取决于调度顺序，不能出现在规约里。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
-  covers / tiles / overflow / invariant / disjoint / dtype，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
+  covers / tiles / overflow / invariant / disjoint / dtype / barrier，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
 - 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，

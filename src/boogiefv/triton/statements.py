@@ -37,6 +37,7 @@ class Statements:
         if self.inline:
             self.env[name] = (text, "formula", shape)
             return
+        self.track_pure(name, text, "flag", shape)
         self.declare(name)
         self.emit(f"if ({text}) {{ {name} := 1; }} else {{ {name} := 0; }}")
         self.env[name] = (name, "flag", shape)
@@ -65,6 +66,7 @@ class Statements:
         if self.inline:
             self.env[name] = (text, ty, shape)
             return
+        self.track_pure(name, text, ty, shape)
         self.declare(name, ty)
         self.emit(f"{name} := {text};")
         self.env[name] = (name, ty, shape)
@@ -95,7 +97,7 @@ class Statements:
         else:
             support = self.expr_support(value, value_node)
         acc = Access("store", ptr, index, mask, self.src_line,
-                     tuple(self.path_conds), offset, frozenset(support))
+                     tuple(self.path_conds), offset, frozenset(support), seg=self.seg)
         support |= self.access_support(acc)
         acc.support = frozenset(support)
         self.accesses.append(acc)
@@ -111,11 +113,54 @@ class Statements:
     def block_stmts(self, stmts):
         saved, saved_trace = self.stmts, self.trace
         self.stmts, self.trace = [], []
-        for stmt in stmts:
-            self.stmt(stmt)
+        self.nested += 1
+        try:
+            for stmt in stmts:
+                self.stmt(stmt)
+        finally:
+            self.nested -= 1
         block, block_trace = self.stmts, self.trace
         self.stmts, self.trace = saved, saved_trace
         return block, block_trace
+
+    def unchanged(self, a):
+        """被掩码屏蔽的地址在这一段里没有被改过：f32 要比逐位相同（NaN 与自身 == 不成立）。"""
+        now, before = f"{self.mem(a.ptr)}[{a.index}]", f"{self.old_mem(a.ptr)}[{a.index}]"
+        if self.dtypes.get(a.ptr) == "f32":
+            return f"samebits({now}, {before})"
+        return f"({now} == {before})"
+
+    def barrier(self, call):
+        """tl.debug_barrier()：同步点，把内核切成两段。
+
+        逐 lane 过程里：先 assert 这一段结束时的 barrier: 不变式（逐 lane 的那一份）和
+        frame 条件，再发出 barrier; 语句，下一段换用下一张内存图。旁条件重放里只记下
+        段号加一。barrier 只能出现在内核体顶层：这样所有 lane 走到的 barrier 序列相同。
+        """
+        if call.args or call.keywords:
+            raise TritonError("tl.debug_barrier 不带参数")
+        if self.frozen:
+            return
+        if self.nested:
+            raise TritonError("tl.debug_barrier 只能出现在内核体顶层（不支持分支或循环里的 barrier）")
+        k = len(self.barrier_lines)
+        self.barrier_lines.append(self.src_line)
+        self.barrier_states.append((dict(self.inv_defs), set(self.inv_bad), set(self.locals)))
+        if self.inline:
+            self.seg += 1
+            return
+        if self.barrier_specs is not None:
+            if k >= len(self.barrier_specs):
+                raise TritonError(f"第 {k + 1} 个 barrier 没有对应的 barrier: 行")
+            text = self.invariant(self.barrier_specs[k])
+            self.trace.append(("assert", "barrier", text, self.src_line))
+            self.emit(f"assert {text};")
+            for a in self.accesses:
+                if a.seg == self.seg and a.kind == "store" and a.mask is not None:
+                    self.emit(f"assert !({a.mask}) ==> {self.unchanged(a)};")
+        self.emit("barrier;")
+        self.barrier_positions.append(len(self.stmts))
+        self.seg += 1
 
     def loop_type(self, name, body) -> str:
         """循环里赋值的变量类型：循环体里有一次赋的是 f32 就按 f32 声明。"""
@@ -149,7 +194,7 @@ class Statements:
                 out.append(f"samebits({name}, {text})")   # NaN 与自身 == 不成立，要比逐位相同
             else:
                 out.append(f"({name} == {text})")
-        out += [text for text in self.preconditions
+        out += [text for text in self.loop_preconditions()
                 if not mentions(text)
                 and not (writes_mem and re.search(r"\bmemf?(__old)?\b", text))]
         if writes_mem:
@@ -207,9 +252,13 @@ class Statements:
             self.poisoned |= set(assigned) | {var}
             self.env[var] = (var, "int", ())   # 循环变量在内联重放里只是一个符号名
             self.loop_names.append(set(assigned) | {var})
-            for inner_stmt in node.body:
-                self.stmt(inner_stmt)
-            self.loop_names.pop()
+            self.nested += 1
+            try:
+                for inner_stmt in node.body:
+                    self.stmt(inner_stmt)
+            finally:
+                self.nested -= 1
+                self.loop_names.pop()
             return
         hints = [text for name, text in self.invariants
                  if name == var or (name is None and self.single_loop)]
@@ -268,8 +317,12 @@ class Statements:
             finally:
                 self.check_poison = False
             self.path_conds.append(cond if decision else f"!({cond})")
-            for stmt in (node.body if decision else node.orelse):
-                self.stmt(stmt)
+            self.nested += 1
+            try:
+                for stmt in (node.body if decision else node.orelse):
+                    self.stmt(stmt)
+            finally:
+                self.nested -= 1
             return
         cond = self.boolean(node.test)
         then_stmts, then_trace = self.block_stmts(node.body)
@@ -289,5 +342,8 @@ class Statements:
             return
         if fname == "tl.atomic_add":
             self.eval_call(call)   # 返回值丢弃
+            return
+        if fname == "tl.debug_barrier":
+            self.barrier(call)
             return
         raise TritonError(f"不支持的语句调用 {fname}")

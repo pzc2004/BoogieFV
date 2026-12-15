@@ -72,6 +72,8 @@ class Expressions:
                 raise TritonError(f"算术表达式中不支持常量 {node.value!r}")
             return str(node.value), ()
         if isinstance(node, ast.Name):
+            if self.inv_mode:
+                return self._inv_name(node.id, False)
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
             if self.check_poison and node.id in self.poisoned:
@@ -183,6 +185,8 @@ class Expressions:
                 and node.func.id in self.BOOL_CALLS:
             return getattr(self, self.BOOL_CALLS[node.func.id])(node)
         if isinstance(node, ast.Name):
+            if self.inv_mode:
+                return self._inv_name(node.id, True)
             if node.id not in self.env:
                 raise TritonError(f"未定义的变量 {node.id}")
             if self.check_poison and node.id in self.poisoned:
@@ -283,6 +287,29 @@ class Expressions:
             return f"(forall {var}: int :: {lo} <= {var} && {var} < {hi} ==> {body})", shape
         return f"(exists {var}: int :: {lo} <= {var} && {var} < {hi} && {body})", shape
 
+    def _inv_name(self, name, boolean):
+        """barrier: 不变式里的名字：能换成定义式的局部变量换成定义式，其余局部变量拒绝。"""
+        if name in self._inv_defs:
+            text, kind, shape = self._inv_defs[name]
+            if boolean and kind == "flag":
+                return text, shape
+            if not boolean and kind in ("int", "f32"):
+                return text, shape
+            raise TritonError(f"barrier: 里 {name} 的类型不对")
+        if name in self.locals:
+            raise TritonError(f"barrier: 里不能引用内核里的局部变量 {name}"
+                              f"（它的值依赖内存或分支，请改写成 read / old_read）")
+        if name not in self.env:
+            raise TritonError(f"未定义的变量 {name}")
+        text, kind, shape = self.env[name]
+        if boolean:
+            if kind in ("flag", "formula"):
+                return text, shape
+            raise TritonError(f"变量 {name} 不是布尔值，不能当条件")
+        if kind not in ("int", "f32"):
+            raise TritonError(f"布尔变量 {name} 不能用在算术表达式里")
+        return text, shape
+
     def eval_int_view(self, node):
         """比较运算的两侧：布尔量按 0/1 整数看待。"""
         if not self.is_bool(node):
@@ -290,6 +317,8 @@ class Expressions:
         if isinstance(node, ast.Constant):
             return ("1" if node.value else "0"), ()
         if isinstance(node, ast.Name):
+            if self.inv_mode:
+                return self._inv_name(node.id, False)
             text, kind, shape = self.env[node.id]
             if kind == "flag":
                 return text, shape

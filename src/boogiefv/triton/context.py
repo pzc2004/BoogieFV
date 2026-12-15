@@ -3,7 +3,7 @@
 import ast
 from dataclasses import dataclass, field
 from .model import OVERFLOW_RANGES, TritonError
-from .syntax import _free_names, _is_constexpr, _parse_expr, _uses_two_d
+from .syntax import _barrier_calls, _free_names, _is_constexpr, _parse_expr, _uses_two_d
 from .translator import Translator
 
 
@@ -28,6 +28,8 @@ class KernelContext:
     grid: dict = field(default_factory=dict)       # 网格变量名 -> 上界文本
     overflow: str = None                           # int32 / int64 / f32
     fresh: list = field(default_factory=list)      # 内存图与入口时相同：mem == mem__old …
+    segmented: bool = False                        # 内核里有 tl.debug_barrier：按段验证
+    segments: int = 1                              # 段数 = barrier 数 + 1
 
     def scalar_decl(self, name):
         """过程参数里的声明：指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量。"""
@@ -50,6 +52,11 @@ class KernelContext:
 def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     """读参数与规约行，翻译 size / assumes / requires / covers，检查各行引用的名字。"""
     two_d = _uses_two_d(kernel)
+    barriers = _barrier_calls(kernel)
+    if len(spec["barrier"]) != barriers:
+        raise TritonError(f"内核里有 {barriers} 个 tl.debug_barrier，需要写 {barriers} 行 barrier:"
+                          f"（每个 barrier 一行，现在 {len(spec['barrier'])} 行）")
+    segmented = barriers > 0
     params = [a.arg for a in kernel.args.args]
     constexprs = [a.arg for a in kernel.args.args if _is_constexpr(a.annotation)]
     consts = dict(spec["const"])
@@ -71,7 +78,7 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     floats = sorted(ptr for ptr in pointers if dtypes.get(ptr) == "f32")
 
     # 初始环境：只有参数和常量，用来翻译 requires / assumes / size / covers
-    init = Translator(pointers, consts, {}, two_d=two_d, dtypes=dtypes)
+    init = Translator(pointers, consts, {}, two_d=two_d, dtypes=dtypes, segmented=segmented)
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
@@ -88,7 +95,7 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
     # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
     pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
-                     dtypes=dtypes)
+                     dtypes=dtypes, segmented=segmented)
     pre.setup(params)
     for stmt in kernel.body:
         pre.stmt(stmt)
@@ -123,7 +130,7 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
         scalars=scalars, dtypes=dtypes, floats=floats, sizes=sizes, disjoint_facts=disjoint_facts,
         assumes=assumes, requires=requires, covers=covers,
         declared={frozenset(pair) for pair in spec["disjoint"]},
-        overflow=overflow, fresh=fresh)
+        overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1)
 
 
 def probe_grid(ctx: KernelContext) -> Translator:
@@ -135,7 +142,8 @@ def probe_grid(ctx: KernelContext) -> Translator:
     kernel, spec = ctx.kernel, ctx.spec
     loops = [n for n in ast.walk(kernel) if isinstance(n, ast.For)]
     probe = Translator(ctx.pointers, ctx.consts, ctx.sizes, two_d=ctx.two_d, dtypes=ctx.dtypes,
-                       invariants=spec["invariant"], single_loop=len(loops) <= 1)
+                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
+                       segmented=ctx.segmented)
     probe.setup(ctx.params)
     for stmt in kernel.body:
         probe.stmt(stmt)

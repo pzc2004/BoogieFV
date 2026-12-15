@@ -6,6 +6,7 @@ from fractions import Fraction
 
 from boogiefv.boogie_parser import parse_boogie
 from boogiefv.f32 import _f32
+from boogiefv import verify_source
 from boogiefv.interp import Interpreter, Map, StepLimit, default_value, run_text
 from boogiefv.schedule import (SCHEDULES, ScheduleError, replay, run_python, run_triton,
                                same_state)
@@ -205,6 +206,44 @@ class TestInterpreter(unittest.TestCase):
             run_text("procedure f(x: int) returns (r: int) { r := x; }", {})
 
 
+BARRIER_INV = "    barrier: not mask or read(s_ptr, offsets) == old_read(x_ptr, offsets)\n"
+TWO_PHASE = {"args": {"n_elements": 8}, "grid": {"n_programs0": 2},
+             "buffers": {"x_ptr": {"base": 0, "size": 8, "init": "iota"},
+                         "s_ptr": {"base": 100, "size": 8},
+                         "out_ptr": {"base": 200, "size": 8}}}
+
+
+class TestBarrierStatement(unittest.TestCase):
+    """Boogie++ 的 barrier; 语句：验证时不起作用，具体执行时让出。"""
+
+    TEXT = ("procedure f(n: int) returns (y: int)\n"
+            "  requires n >= 0;\n"
+            "  ensures y == n;\n"
+            "{ y := 0; barrier; y := n; }")
+
+    def test_interpreter_yields_at_the_barrier(self):
+        program = parse_boogie(self.TEXT)
+        gen = Interpreter(program).run_steps(program.procedures[-1], {"n": 3})
+        self.assertEqual(next(gen), ("barrier", None, None))
+        with self.assertRaises(StopIteration) as stop:
+            next(gen)
+        self.assertEqual(stop.exception.value.env["y"], 3)
+        self.assertEqual(stop.exception.value.failures, [])
+
+    def test_verification_ignores_the_barrier(self):
+        self.assertEqual(verify_source(self.TEXT).status, "PASS")
+
+    def test_unevaluable_precondition_is_assumed(self):
+        """前条件是假设：具体执行求不了的部分（量词）按成立处理，不记为未检查。"""
+        text = ("procedure f(n: int) returns (y: int)\n"
+                "  requires forall i: int :: 0 <= i && i < n ==> i >= 0;\n"
+                "  ensures y == n;\n"
+                "{ y := n; }")
+        outcome = run_text(text, {"n": 3})
+        self.assertEqual(outcome.failures, [])
+        self.assertEqual(outcome.unknown, [])
+
+
 class TestSchedule(unittest.TestCase):
     """在触发数据上按固定调度执行 Triton 内核与 Python 函数。"""
 
@@ -275,6 +314,28 @@ class TestSchedule(unittest.TestCase):
         run = run_triton(read(TENSORLEAN, "softmax_rescale.py"), trigger)
         self.assertEqual({f.kind for f in run.failures}, {"assert"})
         self.assertTrue(math.isnan(run.state["memf"].get(200)))
+
+    def test_barrier_segments_run_in_phases(self):
+        """带 barrier 的内核：每个 lane 先跑完第一段，所有 lane 都到齐后才开始第二段。"""
+        runs = replay("triton", read(TRITON, "two_phase.py"), TWO_PHASE)
+        for run in runs.values():
+            self.assertEqual(run.failures, [])
+            self.assertEqual([run.state["mem0"].get(100 + i) for i in range(8)], list(range(8)))
+            # 第二段读的是右边邻居写的那一格：每个 tile 循环左移一位
+            self.assertEqual([run.state["mem1"].get(200 + i) for i in range(8)],
+                             [1, 2, 3, 0, 5, 6, 7, 4])
+        self.assertTrue(all(same_state(run.state, runs["sequential"].state) for run in runs.values()))
+
+    def test_wrong_barrier_invariant_fails_on_replay(self):
+        source = read(TRITON, "two_phase.py").replace(
+            BARRIER_INV, "    barrier: not mask or read(s_ptr, offsets) == old_read(x_ptr, offsets) + 1\n")
+        run = run_triton(source, TWO_PHASE)
+        self.assertEqual({f.kind for f in run.failures}, {"assert"})
+
+    def test_missing_barrier_depends_on_order(self):
+        forward = run_triton(read(TRITON, "two_phase_bug.py"), TWO_PHASE, "sequential")
+        backward = run_triton(read(TRITON, "two_phase_bug.py"), TWO_PHASE, "reverse")
+        self.assertFalse(same_state(forward.state, backward.state))
 
     def test_missing_trigger_data(self):
         with self.assertRaises(ScheduleError):
