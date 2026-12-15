@@ -90,7 +90,7 @@
       "parents": [
         "defect"
       ],
-      "description": "多个 (pid, lane) 或多个内核并发执行时，结果取决于谁先谁后。TensorLean 报告了 10 个。"
+      "description": "多个 (pid, lane) 或多个内核并发执行时，结果取决于谁先谁后。TensorLean 报告了 8 个。"
     },
     {
       "id": "race.ww",
@@ -207,7 +207,7 @@
       "parents": [
         "defect"
       ],
-      "description": "输出地址空间里有地址没有任何 lane 写，读到的是未初始化的值。TensorLean 报告了 8 个。"
+      "description": "输出地址空间里有地址没有任何 lane 写，读到的是未初始化的值。TensorLean 报告了 10 个。"
     },
     {
       "id": "coverage.unwritten",
@@ -234,7 +234,7 @@
       "parents": [
         "defect"
       ],
-      "description": "内存访问都对，但算出来的不是规约要的东西。TensorLean 报告了 13 个。"
+      "description": "内存访问都对，但算出来的不是规约要的东西。TensorLean 报告了 8 个。"
     },
     {
       "id": "functional.operator",
@@ -286,7 +286,7 @@
       "parents": [
         "defect"
       ],
-      "description": "机器数值的有限精度带来的问题：整数回绕、NaN、无穷。TensorLean 报告了 4 个。"
+      "description": "机器数值的有限精度带来的问题：整数回绕、NaN、无穷。TensorLean 报告了 22 个。"
     },
     {
       "id": "numerical.int_overflow",
@@ -316,7 +316,7 @@
       "parents": [
         "defect"
       ],
-      "description": "循环永远不结束，或者内核互相等待。TensorLean 报告了 22 个。循环写了 decreases 就能查出不来收敛的情况；内核互相等待（死锁）还没有建模。"
+      "description": "循环永远不结束，或者内核互相等待。TensorLean 报告了 4 个。循环写了 decreases 就能查出不来收敛的情况；内核互相等待（死锁）还没有建模。"
     },
     {
       "id": "termination.infinite_loop",
@@ -392,7 +392,7 @@
       "parents": [
         "unmodeled"
       ],
-      "description": "移位位数越界、未对齐访问等指令级 UB。整数按数学整数建模（打开 overflow 检查时只保证不回绕），暂无样例。TensorLean 报告了 8 个。"
+      "description": "移位位数越界、未对齐访问等指令级 UB。整数按数学整数建模（打开 overflow 检查时只保证不回绕），暂无样例。TensorLean 报告了 13 个。"
     },
     {
       "id": "unmodeled.miscompile",
