@@ -63,7 +63,7 @@ Boogie++ 分为核心层与领域扩展层。
 - 循环里赋值的变量不能用在循环之后的地址或掩码里；循环体内读、循环外写同一个指针会被拒绝；
 - `tl.atomic_add`：内存安全（越界、与非原子读写之间没有冲突）照常验证，原子操作的返回值不能出现在 `ensures` 里；功能规约 `read(p, i) == old_read(p, i) + atomic_sum(p, i)` 按顺序化验证：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，不变式 `mem[a] == mem__old[a] + __asum1(a, k)`，每步用 `assume` 的公理把 `__asum1` 展开一次（`__asum(a, k)` 是前 k 个 lane 的贡献之和，`__asum1` 是“展开一步”的版本）（目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针）；
 - 一个文件可以有多个内核：模块 docstring 的 `launch:` 声明启动顺序（分号分隔阶段，阶段内并发），并发阶段里一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明不重叠。
-- `tl.debug_barrier` 分段：逐 lane 过程里每段各用一张内存图 `mem{k}` 与快照 `mem{k}__old`，`old_read` 读入口内存 `mem__entry`，barrier 处发出 `barrier;` 语句；旁条件只比同一段内的访存。`barrier:` 行先在 barrier 前按逐 lane 结论 `assert`，再由抬升过程（任取地址 c，取写到它的见证 lane，假设它的逐 lane 结论，推出不变式在 c 处成立；前提是这一段的写写不重叠与单独的覆盖性旁条件）变成对所有地址成立的形式，以 `assume` 交给下一段。只支持一维 grid、不带 `tl.atomic_add` 的内核。
+- `tl.debug_barrier` 分段：逐 lane 过程里每段各用一张内存图 `mem{k}` 与快照 `mem{k}__old`，`old_read` 读入口内存 `mem__entry`，barrier 处发出 `barrier;` 语句；旁条件只比同一段内的访存。`barrier:` 行先在 barrier 前按逐 lane 结论 `assert`，再由抬升过程（任取地址 c，取写到它的见证 lane，假设它的逐 lane 结论，推出不变式在 c 处成立；前提是这一段的写写不重叠与单独的覆盖性旁条件）变成对所有地址成立的形式，以 `assume` 交给下一段。只支持一维 grid、不带 `tl.atomic_add` 的内核。并发结构在 `concurrency.py` 里显式化成先后顺序图（节点是访存与 barrier，边是程序顺序与同步），旁条件只为图上无序的冲突访问对生成。
 
 第二个领域扩展是 **普通 Python 子集前端**（`pyfront/` 包，命令行 `--python`）：带类型标注的顶层 `def`，规约写在 docstring 里（`requires:` / `ensures:` / `invariant:` / `decreases:` / `overflow: int32` / `int64`）。`int` / `bool` 是标量；`list[int]` 是一张整数 map 加一个长度变量 `a__len`，按下标读写、按值传递、没有别名。函数调用按契约翻译成 `call`；`return` 只能在末尾；不支持浮点、异常、类、闭包、递归、生成器、推导式。失败时把反例代入执行轨迹定位到具体的语句行。
 
@@ -284,7 +284,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 328 个单元测试覆盖：
+现有 336 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -309,6 +309,7 @@ agent 不得修改：
 - `tl.sum`：row_sum / blocksum 验证通过；多加了 1、后条件写成另一段的和都不通过；lane 步长不是 1、输入带掩码、`sum` 的参数不对、浮点 tile 被拒绝。
 - 终止度量 `decreases`：带度量的循环验证通过；度量不下降、可能为负、类型不是 int 被拒绝；不写度量时只证部分正确性；外层循环的下降条件经过内层循环时要用内层循环的退出 VC；Python 前端 `while` 的 `decreases:` 与 `for` 的自动度量。
 - barrier 分段：两段内核（two_phase）验证通过，第二段读别的 lane 写的地址不生成读写独立旁条件；缺 barrier 被读写独立旁条件拒收；`barrier:` 不变式写错在 barrier 前被拒收并定位，第二段读错地址被拒收；`barrier:` 进规约 hash；barrier 在分支或循环里、`barrier:` 行数不对、不变式引用读进来的值或读的不是本 lane 写的地址、与 `tl.atomic_add` 混用被拒绝；重放按段推进（三种调度结果一致），不变式写错时重放报断言失败，缺 barrier 时结果依赖调度；穷举交错有 barrier 时 1 种结果、没有时 2 种；`barrier;` 语句在解释器里让出、验证时不起作用，前条件里的量词按假设成立处理。
+- 并发层：先后顺序图的节点与边；程序顺序只在同一个 lane 上成立，barrier 隔开的阶段对任意两个 lane 都有序，同一阶段的访存互相无序；竞态义务的组成；所有示例上“不同 lane 之间无序 ⇔ 同一阶段”；旁条件过程里注明无序的访问对。
 - TensorLean bug 模式的最小复现（`examples/tensorlean/`）：尾块写进下一组、缓存槽位写溢出、布局算错越界、输出没写到、-inf 相减得 NaN，带 bug 的全部被拒收、修好的全部通过；不终止的 Python 函数不写 `decreases` 时按部分正确性判 PASS，写了就被拒收（`bugs/cases/infinite_loop/`）。
 - 普通 Python 子集：12 个示例（分支、列表与 `append`、`for` / `while`、函数调用、bool 返回值、`sum` 规约）验证通过或按预期被拒收；`assert` 不成立、溢出、下标越界定位到语句行；缺循环不变式时退出 VC 失败；五十多种不支持的语法被拒绝；规约 hash 只覆盖 docstring（不含 `invariant:` / `decreases:`）。
 - 原子加的功能规约：顺序化的整核过程验证通过；不写 `atomic_sum` 时只验证内存安全；规约形式不对、贡献依赖前一次原子加的返回值、内核里还有 `tl.store`、浮点指针、没声明 `size`、读写指针没声明不重叠都被拒绝。

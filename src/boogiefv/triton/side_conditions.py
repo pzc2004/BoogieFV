@@ -14,6 +14,7 @@ from .syntax import _all_lines, _parse_expr, _rename, _substitute, _tile_offset
 class SideEnv:
     """生成旁条件时共用的文本。"""
     ctx: object                 # KernelContext
+    graph: object               # 先后顺序图（concurrency.Graph）：只对图上无序的访问对生成旁条件
     inl: object                 # 第一条路径的 Translator：算 tiles: 提示里的表达式
     inl_stores: list            # 各条路径上的写入（含原子操作）
     inl_loads: list             # 各条路径上的读取（含原子操作）
@@ -55,11 +56,12 @@ class SideEnv:
         return " || ".join(f"{v}_1 != {v}_2" for v in grid_names if v in used) or "false"
 
 
-def build_side_conditions(ctx, inl_paths, lifted=None):
+def build_side_conditions(ctx, inl_paths, graph, lifted=None):
     """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射})。
 
-    lifted 是 barrier 不变式抬升用到的指针（见 frontend._barrier_lifting）：每个指针在
-    那一段里要单独证一遍覆盖性。
+    graph 是并发层建的先后顺序图：不重叠与读写独立只为图上无序的访问对生成（图上有先后的
+    两个访问，比如隔着 barrier，不会同时发生）。lifted 是 barrier 不变式抬升用到的指针
+    （见 concurrency.lift_barrier_invariants）：每个指针在那一段里要单独证一遍覆盖性。
     """
     inl = inl_paths[0]
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
@@ -88,7 +90,7 @@ def build_side_conditions(ctx, inl_paths, lifted=None):
     grid_names = list(ctx.grid)
     # 原子操作既是写也是读：放进两个列表，冲突检查时两个都是原子就跳过
     env = SideEnv(
-        ctx=ctx, inl=inl,
+        ctx=ctx, graph=graph, inl=inl,
         inl_stores=[a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")],
         inl_loads=[a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")],
         side_scalars=side_scalars, side_hyps=side_hyps,
@@ -101,7 +103,8 @@ def build_side_conditions(ctx, inl_paths, lifted=None):
     _independence(env, procedures, line_maps)
     for info in lifted or []:
         for ptr in info["ptrs"]:
-            stores = [a for a in env.inl_stores if a.seg == info["seg"] and a.ptr == ptr]
+            stores = [a for a in env.inl_stores
+                      if env.graph.phase_of(a) == info["seg"] and a.ptr == ptr]
             _coverage(env, procedures, line_maps, stores, f"_seg{info['seg']}")
     return procedures, line_maps
 
@@ -115,17 +118,19 @@ def _head(env, name):
 def _disjoint(env, procedures, line_maps):
     """不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)。
 
-    只比较同一段内的写入：barrier 之后的写入看到的是 barrier 之前所有 lane 写完的内存。
+    只比较图上无序的写入：barrier 之后的写入看到的是 barrier 之前所有 lane 写完的内存。
     """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for k, a in enumerate(env.inl_stores, 1):
         for k2, b in enumerate(env.inl_stores, 1):
             if a.kind == "atomic" and b.kind == "atomic":
                 continue   # 原子操作之间允许命中同一个地址
-            if a.seg != b.seg:
-                continue   # 不同段之间隔着 barrier，不存在同时写
+            ea, eb = env.graph.event_of(a), env.graph.event_of(b)
+            if not env.graph.unordered(ea, eb):
+                continue   # 图上这两个访问之间有先后（隔着 barrier），不存在同时写
             name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
             lines = _head(env, name)
+            lines.append(f"  // 图上无序：{ea} 与 {eb}")
             lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("_1")
                       + env.lane_facts("_2")]
             lines.append(f"  ensures (({env.differ_for(a, b)}) && ({env.guard(a, '_1')})"
@@ -244,17 +249,19 @@ def _coverage_with_witness(env, head, req, ptr, addr, free, hints, group):
 def _independence(env, procedures, line_maps):
     """读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取。
 
-    只比较同一段内的读写：隔着 barrier 的写入发生在读取之前，是有意的数据传递。
+    只比较图上无序的读写：隔着 barrier 的写入发生在读取之前，是有意的数据传递。
     """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for li, l in enumerate(env.inl_loads, 1):
         for k, a in enumerate(env.inl_stores, 1):
             if l.kind == "atomic" and a.kind == "atomic":
                 continue
-            if l.seg != a.seg:
+            el, ea = env.graph.event_of(l), env.graph.event_of(a)
+            if not env.graph.unordered(el, ea):
                 continue
             name = f"{kernel.name}_indep_{li}_{k}"
             lines = _head(env, name)
+            lines.append(f"  // 图上无序：{el} 与 {ea}")
             lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("_1")
                       + env.lane_facts("_2")]
             lines.append(f"  ensures (({env.differ}) && ({env.guard(l, '_1')})"

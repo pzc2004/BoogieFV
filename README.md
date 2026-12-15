@@ -33,6 +33,7 @@ agent 写或改实现（Triton 内核 / Python 函数）
    ↓                                                  ← agent 在外部；闭环由 agent_loop.py 驱动
 前端把源码和规约翻译成 Boogie++ 过程
    （Triton：逐 lane 过程 + 不重叠、覆盖性、读写独立、frame 旁条件；
+     并发结构先在 triton/concurrency.py 里画成先后顺序图，旁条件只为图上无序的访问对生成；
      Python：每个函数一条过程）
    ↓                                                  ← triton/ pyfront/
 Boogie++ 解析器、声明与类型检查
@@ -334,10 +335,11 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
 - bug 分类体系（`bugs/`）：43 个分类节点、27 个叶子、22 个样例，每个样例给出验证器的静态结论和重放结论；
 - barrier 分段（`tl.debug_barrier`）：各段各用一张内存图，旁条件只比同一段内的访存，`barrier:` 不变式从逐 lane 的结论抬升成对所有地址成立的内存事实；重放与穷举交错也按段推进；
+- 并发层（`triton/concurrency.py`）：把内核的并发结构显式化成先后顺序图，节点是访存与 barrier，边是程序顺序（只在同一个 lane 上成立）与同步（顶层 barrier 的段序）；旁条件只为图上无序的冲突访问对生成，各阶段的内存图和阶段间事实的抬升也在这一层；
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **328 个单元测试全部通过**。`examples/triton/` 下 25 个内核文件里 19 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **336 个单元测试全部通过**。`examples/triton/` 下 25 个内核文件里 19 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -40,6 +40,7 @@ class TritonProgram:
     grids: dict = field(default_factory=dict)         # 逐 lane 过程名 -> {网格变量名: 上界文本}
     atomic_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 原子加读-改-写语句的行号
     signature: dict = field(default_factory=dict)      # 内核名 -> [[参数名, ptr | constexpr | scalar], ...]
+    graphs: dict = field(default_factory=dict)         # 内核名 -> 先后顺序图（concurrency.Graph）
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
