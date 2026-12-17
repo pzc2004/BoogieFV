@@ -170,6 +170,21 @@ def run_inplace_add(kernel, n, rng):
     return bad
 
 
+def run_divmod(kernel, n, rng):
+    """divmod.py：q = x // 4（向零截断），r = x - 4 * q（与 x 同号的余数）。"""
+    x = random_values(n, rng)
+    dx, dq, dr = to_device(x), to_device(padded(n, rng)), to_device(padded(n, rng))
+    launch(kernel, (dx, dq, dr), n)
+    q, r = from_device(dq), from_device(dr)
+    bad = 0
+    for i in range(n):
+        expected = -((-x[i]) // 4) if x[i] < 0 else x[i] // 4
+        bad += (q[i] != expected) + (r[i] != x[i] - 4 * expected)
+    bad += sum(1 for i in range(n, n + PAD) if q[i] != SENTINEL or r[i] != SENTINEL)
+    dx.free(); dq.free(); dr.free()
+    return bad
+
+
 def run_oob(kernel, n, rng):
     """没有掩码的内核：返回被改写的哨兵元素个数（期望大于 0）。"""
     x = random_values(n, rng)
@@ -398,6 +413,7 @@ CASES = [
     ("scale", "scale_kernel", run_scale, "一致", VECTOR),
     ("relu", "relu_kernel", run_relu, "一致", VECTOR),
     ("inplace_add", "inplace_add_kernel", run_inplace_add, "一致", VECTOR),
+    ("divmod", "divmod_kernel", run_divmod, "一致", VECTOR),
     ("oob", "oob_kernel", run_oob, "越界", VECTOR),
     ("add2d", "add2d_kernel", run_add2d, "一致", MATRIX),
     ("transpose", "transpose_kernel", run_transpose, "一致", MATRIX),

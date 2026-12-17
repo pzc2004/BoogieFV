@@ -22,9 +22,16 @@ class Report:
             return "UNKNOWN"
         return "PASS"
 
+    @property
+    def unreachable(self) -> list:
+        """失败的反例不满足过程前条件的那些 VC：这些状态从前条件出发到不了。"""
+        return [r for r in self.results
+                if r.status == "invalid" and r.precondition_satisfied is False]
+
     def to_dict(self) -> dict:
         return {
             "status": self.status,
+            "unreachable": len(self.unreachable),
             "spec_version": self.spec_version,
             "source_version": self.source_version,
             "spec_locked": self.spec_locked,
@@ -100,4 +107,7 @@ def format_report(report: Report) -> str:
         "UNKNOWN": "结论: UNKNOWN —— 求解器无法判定全部验证条件，按门禁策略拒收。",
     }[report.status]
     lines.append(verdict)
+    if report.unreachable:
+        lines.append(f"其中 {len(report.unreachable)} 条失败的反例不满足过程的前条件"
+                     "（从入口到不了这个状态）：应加强循环不变式或前条件，而不是改规约。")
     return "\n".join(lines)

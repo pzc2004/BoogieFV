@@ -1,4 +1,4 @@
-GPU: cuda 86，triton 3.0.0，BLOCK_SIZE=128
+GPU: cuda 86，triton 3.9.0，BLOCK_SIZE=128
 内核                     n      结果  期望
 vector_add             0                 0 处不符  一致 OK
 vector_add             1                 0 处不符  一致 OK
@@ -36,6 +36,12 @@ inplace_add          127                 0 处不符  一致 OK
 inplace_add          128                 0 处不符  一致 OK
 inplace_add          129                 0 处不符  一致 OK
 inplace_add         1000                 0 处不符  一致 OK
+divmod                 0                 0 处不符  一致 OK
+divmod                 1                 0 处不符  一致 OK
+divmod               127                 0 处不符  一致 OK
+divmod               128                 0 处不符  一致 OK
+divmod               129                 0 处不符  一致 OK
+divmod              1000                 0 处不符  一致 OK
 oob                    0              改写 0 个哨兵  越界 OK
 oob                    1            改写 127 个哨兵  越界 OK
 oob                  127              改写 1 个哨兵  越界 OK
@@ -77,9 +83,9 @@ gather               129                 0 处不符  一致 OK
 gather              1000                 0 处不符  一致 OK
 scatter_add            0                 0 处不符  丢更新 OK
 scatter_add            1                 0 处不符  丢更新 OK
-scatter_add          127                38 处不符  丢更新 OK
-scatter_add          128                41 处不符  丢更新 OK
-scatter_add          129                42 处不符  丢更新 OK
+scatter_add          127                40 处不符  丢更新 OK
+scatter_add          128                38 处不符  丢更新 OK
+scatter_add          129                38 处不符  丢更新 OK
 scatter_add         1000                64 处不符  丢更新 OK
 maxpool1d              0                 0 处不符  一致 OK
 maxpool1d              1                 0 处不符  一致 OK
@@ -132,4 +138,4 @@ multi_kernel         128                 0 处不符  一致 OK
 multi_kernel         129                 0 处不符  一致 OK
 multi_kernel        1000                 0 处不符  一致 OK
 
-共 131 组，0 组不符期望
+共 137 组，0 组不符期望

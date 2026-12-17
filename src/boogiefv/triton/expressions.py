@@ -134,11 +134,39 @@ class Expressions:
             return result, _broadcast(left_shape, right_shape)
         if op == "/":
             raise TritonError("整数不支持 /，请用 //")
-        if op in ("div", "mod") and not re.fullmatch(r"[1-9]\d*", right):
-            raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
-        result = f"({left} {op} {right})"
+        if op in ("div", "mod"):
+            if not re.fullmatch(r"[1-9]\d*", right):
+                raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
+            result = self._int_divmod(node.left, left, right, op)
+        else:
+            result = f"({left} {op} {right})"
         self.check_range(result)
         return result, _broadcast(left_shape, right_shape)
+
+    def _const_int(self, node) -> bool:
+        """编译期就能算出值的整数表达式（字面量、constexpr 参数）。"""
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, int) and not isinstance(node.value, bool)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return self._const_int(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in (ast.Add, ast.Sub, ast.Mult,
+                                                            ast.FloorDiv, ast.Mod):
+            return self._const_int(node.left) and self._const_int(node.right)
+        return isinstance(node, ast.Name) and node.id in self.consts
+
+    def _int_divmod(self, left_node, left: str, right: str, op: str) -> str:
+        """Triton 的 // 与 % 按 C 的语义：商向零截断，余数与被除数同号（a % b = a - b * (a // b)）。
+
+        Boogie++ 的 div / mod 是欧几里得语义（余数非负）。被除数非负时两者相同；被除数为负时，
+        C 的商是欧几里得商加一（余数不为零时），余数是欧几里得余数减去除数。两边都是编译期
+        常量时按 Python 的语义（constexpr 的 // 和 % 走 Python），与欧几里得语义一致。
+        """
+        if self._const_int(left_node):
+            return f"({left} {op} {right})"
+        floor, rem = f"({left} div {right})", f"({left} mod {right})"
+        if op == "div":
+            return f"ite(({left} < 0), ite(({rem} != 0), {floor} + 1, {floor}), {floor})"
+        return f"ite(({left} < 0), ite(({rem} != 0), {rem} - {right}, {rem}), {rem})"
 
     def arith(self, node) -> str:
         return self.eval_arith(node)[0]

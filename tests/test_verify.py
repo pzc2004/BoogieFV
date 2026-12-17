@@ -1,7 +1,7 @@
 import pathlib
 import unittest
 
-from boogiefv import verify_source
+from boogiefv import format_report, verify_source
 from boogiefv.interp import run_text
 from boogiefv.ast_nodes import BinOp, Cmp, Num, Quantifier, Var, subst
 from boogiefv.parser import ParseError
@@ -438,6 +438,25 @@ class TestRobustness(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0].vc.kind, "preserve")
         self.assertFalse(failed[0].precondition_satisfied)
+
+    def test_unreachable_counterexamples_are_summarized(self):
+        """顶层结论里点明有失败落在不可达的状态上，并给出"加强不变式或前条件"的提示。"""
+        src = ("procedure f(n: int)\n"
+               "  requires n == 0;\n"
+               "  ensures true;\n"
+               "{ var i: int; i := 0;\n"
+               "  while (i < n)\n"
+               "    invariant i >= 0;\n"
+               "  { i := i - 100; } }")
+        report = verify_source(src)
+        self.assertEqual(len(report.unreachable), 1)
+        self.assertEqual(report.to_dict()["unreachable"], 1)
+        text = format_report(report)
+        self.assertIn("1 条失败的反例不满足过程的前条件", text)
+        self.assertIn("加强循环不变式或前条件", text)
+        good = verify_source(src.replace("invariant i >= 0;", "invariant i >= 0 && n == 0;"))
+        self.assertEqual(good.status, "PASS")
+        self.assertEqual(good.unreachable, [])
 
     def test_valid_invariant_for_same_program(self):
         src = ("procedure f(n: int)\n"
@@ -966,6 +985,35 @@ class TestRecursion(unittest.TestCase):
         outcome = run_text(self.COUNT.replace("@D@", "decreases n;"), {"n": 5})
         self.assertEqual(outcome.failures, [])
         self.assertEqual(outcome.env["r"], 0)
+
+
+class TestHavoc(unittest.TestCase):
+    """havoc x：x 之后取任意值。引入的新名字不能和程序里已声明的变量撞名。"""
+
+    CAPTURE = ("procedure h() returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures y == 5;\n"
+               "{ var x: int;\n"
+               "  var x__havoc: int;\n"
+               "  x__havoc := 5;\n"
+               "  havoc x;\n"
+               "  y := x; }")
+
+    def test_fresh_name_does_not_collide_with_a_declared_variable(self):
+        """程序里有个变量恰好叫 x__havoc：它不是 havoc 出来的值，后条件 y == 5 不成立。"""
+        self.assertEqual(verify_source(self.CAPTURE).status, "FAIL")
+        self.assertEqual(verify_source(self.CAPTURE.replace("x__havoc", "x_h")).status, "FAIL")
+
+    def test_havoc_is_unconstrained(self):
+        """没有撞名时：havoc 之后 x 可以是任何值，只有对所有值都成立的后条件才通过。"""
+        text = ("procedure h() returns (y: int)\n"
+                "  requires true;\n"
+                "  ensures y == y;\n"
+                "{ var x: int;\n"
+                "  havoc x;\n"
+                "  y := x; }")
+        self.assertEqual(verify_source(text).status, "PASS")
+        self.assertEqual(verify_source(text.replace("y == y", "y >= 0")).status, "FAIL")
 
 
 class TestSolverIsolation(unittest.TestCase):

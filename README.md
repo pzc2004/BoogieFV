@@ -260,7 +260,7 @@ Triton 3.0 首次运行时会用 setuptools 编译一个小扩展，而 setuptoo
 cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 ```
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，tile_max / row_sum 用 M ∈ {16, 32}，blocksum 用 n ∈ {0, 128, 256, 1024}，二维 9 种 M×N，共 131 组）见 `docs/gpu-diff-output.txt`：18 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
+最近一次结果（triton 3.9.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，tile_max / row_sum 用 M ∈ {16, 32}，blocksum 用 n ∈ {0, 128, 256, 1024}，二维 9 种 M×N，共 137 组）见 `docs/gpu-diff-output.txt`：19 个验证通过的内核全部一致；`vector_add_bug` 在 n ≥ 1 时与参考不符；`oob` 在 n 不是 128 的整数倍时改写了边界外的哨兵元素；`add2d_bug` 漏写的元素个数与预期逐项吻合；`scatter_add` 在两个 lane 命中同一个下标时丢更新；`atomic_scatter_add` 用原子加，不丢更新。
 
 ## 变异测试
 
@@ -301,6 +301,8 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 
 - 默认验证**部分正确性**：若程序终止，则满足后条件。循环写了 `decreases e` 就同时证明终止（每轮开始时 e ≥ 0，循环体执行后 e 严格变小）；递归过程必须写 `decreases e`（只引用它的参数），每个递归调用处要求被调用过程的度量（按实参）严格小于本过程的度量，直接或间接递归都算；不写 `decreases` 的循环仍只按部分正确性处理。
 - 初始整数采用数学整数；Boogie++ 另有 `bv8` / `bv16` / `bv32` / `bv64` 类型按补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
+- Triton 的 `//` 和 `%` 按 C 的语义：商向零截断，余数与被除数同号（被除数为负时与 Python 的 `//` 和 `%` 不同）；两边都是编译期常量时按 Python。Boogie++ 核心的 `div` / `mod` 是欧几里得语义，Python 前端的 `//` 和 `%` 是 Python 语义。
+- 失败的反例不满足过程的前条件时，报告里点明这是从入口到不了的状态，应加强循环不变式或前条件，而不是改规约。
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
@@ -343,7 +345,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **394 个单元测试全部通过**。`examples/triton/` 下 31 个内核文件里 25 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **402 个单元测试全部通过**。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

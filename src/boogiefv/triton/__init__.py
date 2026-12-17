@@ -23,7 +23,8 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
   tl.debug_barrier()（把内核切成段，可以出现在内核体顶层、与 lane 无关的 if 分支里、循环
   次数与 lane 无关的循环里；每段各用一张内存图，旁条件只比同一段内的访存，barrier: 行
   给出这一段结束时的内存事实并抬升成本程序写过的每个地址都成立的形式）。
-- 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
+- 表达式：+ - *、// 和 %（除数必须是正整数常量；按 Triton 的语义向零截断、余数与被除数同号，
+  两边都是编译期常量时按 Python）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标
   （二维内核里裸的 tl.arange 只能单独用于一维的地址、掩码或值）、
   tl.full、tl.maximum / tl.minimum、tl.cumsum / tl.sort / tl.flip（整块 tile 上的操作，结果按未解释

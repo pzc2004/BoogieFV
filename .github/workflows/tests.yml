@@ -17,3 +17,7 @@ jobs:
         run: uv sync --frozen
       - name: Run unit tests
         run: uv run python -m unittest discover -s tests -v
+      - name: Bug taxonomy (verify and replay every case)
+        run: uv run python tools/bug_taxonomy.py
+      - name: Mutation tests
+        run: uv run python tools/mutate.py --max-survivors 8

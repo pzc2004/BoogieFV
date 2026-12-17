@@ -92,6 +92,54 @@ ADD2D_BODY = """    pid_m = tl.program_id(axis=0)
 """
 
 
+class TestTritonDivMod(unittest.TestCase):
+    """Triton 的 // 与 % 按 C 的语义：商向零截断，余数与被除数同号。"""
+
+    BODY = ("    pid = tl.program_id(axis=0)\n"
+            "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offs < n\n"
+            "    x = tl.load(x_ptr + offs, mask=mask)\n"
+            "    tl.store(out_ptr + offs, @EXPR@, mask=mask)\n")
+    DOC = ("    const: BLOCK = 4\n"
+           "    size: x_ptr = n\n"
+           "    size: out_ptr = n\n"
+           "    disjoint: x_ptr out_ptr\n"
+           "    assumes: n >= 0\n"
+           "    assumes: n <= n_programs0 * 4\n")
+
+    def verify(self, expr, ensures, extra=""):
+        body = self.BODY.replace("@EXPR@", expr)
+        return verify_triton(kernel(body, self.DOC + extra + f"    ensures: {ensures}\n"))[0]
+
+    def test_modulo_of_a_negative_dividend_can_be_negative(self):
+        """x % 4 的余数与 x 同号：没有 x >= 0 的前提时，x % 4 >= 0 不成立。"""
+        self.assertEqual(self.verify("x % 4", "not mask or read(out_ptr, offs) >= 0").status, "FAIL")
+        self.assertEqual(self.verify("x % 4", "not mask or read(out_ptr, offs) >= 0",
+                                     "    requires: not mask or read(x_ptr, offs) >= 0\n").status, "PASS")
+
+    def test_floor_division_truncates_towards_zero(self):
+        """x // 4 向零截断：4 * (x // 4) <= x 对负数不成立（x = -7 时是 -4 > -7）。"""
+        self.assertEqual(self.verify("4 * (x // 4)", "not mask or read(out_ptr, offs) <= x").status, "FAIL")
+        self.assertEqual(self.verify("4 * (x // 4)", "not mask or read(out_ptr, offs) <= x",
+                                     "    requires: not mask or read(x_ptr, offs) >= 0\n").status, "PASS")
+
+    def test_definition_of_modulo(self):
+        """a % b = a - b * (a // b) 对所有整数成立。"""
+        self.assertEqual(self.verify("x % 4",
+                                     "not mask or read(out_ptr, offs) == x - 4 * (x // 4)").status, "PASS")
+        self.assertEqual(self.verify("x % 4",
+                                     "not mask or read(out_ptr, offs) == 4 * (x // 4) - x").status, "FAIL")
+
+    def test_constexpr_division_follows_python(self):
+        """两边都是编译期常量时走 Python 的语义：(-7) // 4 == -2。"""
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    tl.store(out_ptr + offs, (0 - 7) // 4, mask=mask)\n")
+        doc = self.DOC + "    ensures: not mask or read(out_ptr, offs) == -2\n"
+        self.assertEqual(verify_triton(kernel(body, doc))[0].status, "PASS")
+
+
 class TestTriton2D(unittest.TestCase):
     def test_add2d(self):
         report, program = verify_triton(source("add2d.py"))

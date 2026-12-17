@@ -108,7 +108,9 @@ def wp(stmt, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
     if isinstance(stmt, BoolAssign):
         return subst_bool(post, stmt.var, stmt.cond)
     if isinstance(stmt, Havoc):
-        fresh = fresh_name(f"{stmt.var}__havoc", names_bexpr(post))
+        # 新名字既要避开后继公式里的名字，也要避开已经声明的变量：否则程序里一个恰好叫
+        # x__havoc 的变量会被当成 havoc 出来的值，规约就可能被"证明"
+        fresh = fresh_name(f"{stmt.var}__havoc", names_bexpr(post) | set(ctx.decls))
         ctx.decls[fresh] = ctx.decls[stmt.var]
         if ctx.decls[stmt.var] == "bool":
             return subst_bool(post, stmt.var, BoolVar(fresh))

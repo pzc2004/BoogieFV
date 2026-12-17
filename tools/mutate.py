@@ -14,6 +14,7 @@ tools/mutate_gpu.py 用带 Triton 的解释器执行（验证器所在的虚拟�
 用法：
     uv run python tools/mutate.py            # 只跑验证器
     uv run python tools/mutate.py --gpu      # 漏过的变异体再上 GPU
+    uv run python tools/mutate.py --max-survivors 8   # 漏过的变异体超过 8 个时以非零退出（CI 用）
 """
 import ast
 import copy
@@ -197,6 +198,7 @@ def classify(text):
 def main(argv):
     use_gpu = "--gpu" in argv
     verbose = "--verbose" in argv
+    max_survivors = int(argv[argv.index("--max-survivors") + 1]) if "--max-survivors" in argv else None
     total = {"拒收": 0, "前端": 0, "超时": 0, "漏过": 0}
     rows, survivors = [], []
     print(f"{'内核':<18}{'变异体':>6}{'拒收':>6}{'前端':>6}{'超时':>6}{'漏过':>6}")
@@ -221,6 +223,9 @@ def main(argv):
     print(f"\n漏过的变异体（{len(survivors)} 个）：")
     for name, line, description, verdict, detail, text in survivors:
         print(f"  {name:<16}第 {line:>2} 行  {description}  [{verdict}]")
+    if max_survivors is not None and len(survivors) > max_survivors:
+        print(f"\n漏过的变异体超过上限 {max_survivors} 个")
+        return 1
     if use_gpu:
         # 验证器所在的虚拟环境里没有 Triton，GPU 比对交给带 Triton 的解释器跑
         import json

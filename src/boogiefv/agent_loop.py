@@ -43,8 +43,14 @@ def build_feedback(report, program=None) -> dict:
     """给 agent 的反馈：验证结论 + 失败项（VC 种类、源码行、反例、前条件是否满足）。"""
     data = report.to_dict()
     failed = [r for r in data["results"] if r["status"] != "valid"]
+    hint = None
+    if data["unreachable"]:
+        hint = (f"有 {data['unreachable']} 条失败的反例不满足过程的前条件（从入口到不了这个状态）："
+                "加强循环不变式或前条件，不要改规约。")
     return {
         "status": data["status"],
+        "unreachable": data["unreachable"],
+        "hint": hint,
         "spec_version": data["spec_version"],
         "spec_locked": data["spec_locked"],
         "failed": failed,

@@ -54,7 +54,7 @@ Boogie++ 分为核心层与领域扩展层。
 
 - 参数：指针（默认按 `_ptr` 后缀识别，或用 `pointers:` 列出）、int 标量、`tl.constexpr` 常量（必须用 `const:` 给出具体值）；
 - 语句：赋值、`if/else`、`tl.load`、`tl.store`、`tl.atomic_add`、`tl.where`、`pass`、`for k in range(...)`（必须给出 `invariant:` 提示；循环体内可以 `tl.store`，但地址和掩码不能依赖循环变量或循环里赋值的变量）、`tl.debug_barrier()`（把内核切成段；可以出现在内核体顶层、与 lane 无关的 `if` 分支里、循环次数与 lane 无关的循环里）；
-- 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`、`tl.max` / `tl.min` / `tl.sum`（沿一条轴归约）；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，用 `sum(p, a, b)` 表示 `p[a] + … + p[b-1]`；
+- 表达式：`+ - *`、`//` 和 `%`（除数必须是正整数常量；按 Triton 的语义向零截断、余数与被除数同号，两边都是编译期常量时按 Python）、一元负号、比较、`and/or/not`、`tl.program_id(axis=0/1)`、`tl.arange(0, BLOCK)` 及其 `[:, None]` / `[None, :]` 下标（二维 tile）、`tl.full`、`tl.maximum` / `tl.minimum`、`tl.max` / `tl.min` / `tl.sum`（沿一条轴归约）；规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，用 `sum(p, a, b)` 表示 `p[a] + … + p[b-1]`；
 - 其它内建：`tl.abs`、`tl.zeros` / `tl.zeros_like`、`tl.trans`（参数直接来自不带掩码的 `tl.load`）、`tl.dot`、`tl.cumsum` / `tl.sort` / `tl.flip`（结果按未解释函数建模）、`tl.exp` / `tl.log` / `tl.sqrt` / `tl.rsqrt` / `tl.sigmoid` / `tl.tanh` / `tl.erf` / `tl.sin` / `tl.cos` / `tl.floor` / `tl.ceil`（按未解释函数建模，只验证访存、竞争与覆盖性）；`tl.reshape` / `tl.view` 只支持形状不变；补维下标 `[:, None]` / `[None, :]` 也可以用在 `(k + tl.arange(0, BK))` 这样的一维表达式上；`range` 的步长可以是 `tl.constexpr` 参数；
 - 元素类型：指针默认是 int，`dtype: <指针> = f32` 声明为 IEEE 754 单精度（`dtype: <标量> = f32` 声明浮点标量）；f32 支持 `+ - * /`、比较、`tl.where`、`tl.maximum` / `tl.minimum`（maxNum / minNum）、`tl.full`、`tl.atomic_add`；整数字面量可以提升，int 变量不能；浮点 tile 的 `tl.max` / `tl.min` 不支持；`overflow: f32` 为每个浮点运算的结果插入有限性断言；
 - 规约写在内核 docstring 里：`requires` / `ensures` / `assumes` / `size` / `const` / `pointers` / `covers` / `tiles` / `overflow` / `invariant` / `disjoint` / `dtype` / `barrier`（每个 barrier 一行，说明这一段结束时内存满足什么），其中 `read(p, off)` 与 `old_read(p, off)` 表示读 `p + off` 处的元素；
@@ -286,7 +286,7 @@ agent 不得修改：
 
 ### 当前原型测试
 
-现有 394 个单元测试覆盖：
+现有 402 个单元测试覆盖：
 
 - 绝对值、线性循环、非线性平方等正确程序；
 - bool 变量的赋值、条件、循环条件、相等与 havoc；bool 参与算术、与整数比较、int 当布尔值用被拒绝；括号里算术与布尔混用的各种组合；
@@ -331,9 +331,10 @@ agent 不得修改：
 
 `tools/gpu_diff.py` 在真实 GPU 上运行 `examples/triton/` 的内核，与纯 Python 参考实现比对，验证"验证结论与实际执行一致"：验证通过的内核应当与参考一致，被拒收的内核应当真的出错。它只在带 GPU 的环境里运行，验证器本身不依赖它。
 
-最近一次结果（triton 3.0.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，tile_max / row_sum 用 M ∈ {16, 32}，blocksum 用 n ∈ {0, 128, 256, 1024}，二维 9 种 M×N，共 131 组，输出见 `docs/gpu-diff-output.txt`）：
+最近一次结果（triton 3.9.0，一维 n ∈ {0, 1, 127, 128, 129, 1000}，tile_max / row_sum 用 M ∈ {16, 32}，blocksum 用 n ∈ {0, 128, 256, 1024}，二维 9 种 M×N，共 137 组，输出见 `docs/gpu-diff-output.txt`）：
 
 - `vector_add`、`scale`、`relu`、`inplace_add`：全部一致，掩码外的哨兵元素未被改写；
+- `divmod`：负数的 `//` 与 `%` 按 C 的语义（向零截断、余数与被除数同号），与参考一致；
 - `vector_add_bug`：n ≥ 1 时与参考不符；
 - `oob`：n 不是 128 的整数倍时改写了边界外的哨兵元素（测试时多分配了 256 个元素，避免真的踩到未分配显存）；
 - `scatter_add`：两个 lane 命中同一个下标时丢更新，与顺序参考不符；

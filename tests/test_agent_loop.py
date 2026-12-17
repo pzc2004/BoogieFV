@@ -42,6 +42,23 @@ class TestAgentLoop(unittest.TestCase):
         self.assertIn("[add_kernel_lane]", failed[0]["description"])
         self.assertIsNotNone(failed[0]["counterexample"])
 
+    def test_havoc_capture_cannot_bypass_the_lock(self):
+        """规约锁定之后，靠 havoc 撞名去"证明"后条件的补丁不被接受：规约没变，锁拦不住，
+        全靠验证器自己。"""
+        src = ("procedure h(x: int) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures y == 12345;\n"
+               "{ y := x; }")
+        dst = self.dir / "h.bpl"
+        dst.write_text(src, encoding="utf-8")
+        write_lock(dst, boogie_spec_hash(parse_boogie(src)))
+        cheating = src.replace("{ y := x; }",
+                               "{ var x__havoc: int;\n  x__havoc := 12345;\n  havoc x;\n  y := x; }")
+        rounds, final = run_loop(dst, ScriptedAgent([cheating]), triton=False)
+        self.assertEqual([r.status for r in rounds], ["FAIL", "FAIL", "GAVE_UP"])
+        self.assertEqual(final, cheating)
+        self.assertTrue(rounds[1].feedback["failed"])
+
     def test_patch_touching_spec_is_rejected(self):
         dst = self.locked_copy("triton/vector_add_bug.py", True)
         text = dst.read_text(encoding="utf-8")
