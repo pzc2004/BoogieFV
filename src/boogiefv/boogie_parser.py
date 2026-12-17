@@ -42,7 +42,7 @@ class BoogieParser(Parser):
         left = self.parse_or()
         if self.accept("==>"):
             right = self.parse_bexpr()
-            if not isinstance(left, BExpr) or not isinstance(right, BExpr):
+            if not self._is_bool(left) or not self._is_bool(right):
                 raise ParseError("==> 的两侧必须是布尔表达式")
             return Imp(left, right)
         return left
@@ -128,12 +128,18 @@ class BoogieParser(Parser):
         requires = []
         ensures = []
         modifies = []
+        decreases = None
         while True:
             if self.accept("requires"):
                 requires.append(self.parse_bexpr())
                 self.expect(";")
             elif self.accept("ensures"):
                 ensures.append(self.parse_bexpr())
+                self.expect(";")
+            elif self.accept("decreases"):
+                if decreases is not None:
+                    raise ParseError(f"过程 {name} 的 decreases 只能写一次")
+                decreases = self.parse_aexpr()
                 self.expect(";")
             elif self.accept("modifies"):
                 while True:
@@ -147,7 +153,8 @@ class BoogieParser(Parser):
             else:
                 break
         body = self.parse_block()
-        return Procedure(name, params, returns, _conj(requires), _conj(ensures), modifies, body, line)
+        return Procedure(name, params, returns, _conj(requires), _conj(ensures), modifies, body, line,
+                         decreases)
 
     def parse_program(self) -> Program:
         """一个源文件：全局变量声明 + 未解释函数与公理 + 若干过程。最后一个过程是入口。
@@ -168,11 +175,23 @@ class BoogieParser(Parser):
                 self.expect(")")
                 self.expect(":")
                 ret = self.parse_type()
-                self.expect(";")
                 if name in program.functions or name in program.globals:
                     raise ParseError(f"函数名重复或与全局变量重名: {name}")
-                program.functions[name] = FuncDecl(name, params, ret)
-                self.functions[name] = program.functions[name]
+                decl = FuncDecl(name, params, ret)
+                program.functions[name] = decl
+                self.functions[name] = decl      # 函数体里可以出现自己（递归定义由类型检查拒绝）
+                body = None
+                if self.accept("{"):
+                    saved, self.declared = self.declared, dict(program.globals)
+                    self.declared.update(params)
+                    try:
+                        body = self.parse_any()
+                    finally:
+                        self.declared = saved
+                    self.expect("}")
+                else:
+                    self.expect(";")
+                decl.body = body
             elif self.peek()[1] == "axiom":
                 self.next()
                 self.declared = dict(program.globals)

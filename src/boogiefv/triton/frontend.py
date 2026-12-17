@@ -10,6 +10,7 @@
 """
 
 import ast
+import re
 from dataclasses import dataclass
 from ..speclock import SpecLockError, source_hash, triton_spec_hash
 from ..vcgen import VC
@@ -142,15 +143,20 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         atomic_name, atomic_text, atomic_line = _build_atomic(ctx, lane, inl_paths)
         procedures.append((atomic_name, atomic_text))
         line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
-    side_procedures, side_lines = build_side_conditions(ctx, inl_paths, graph, lane.lifted)
+    side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted)
     procedures += side_procedures
     line_maps.update(side_lines)
     for name, text, line in lane.lifting or []:
         procedures.append((name, text))
         line_maps[name] = _all_lines(text, line)
+        labels[name] = "barrier 不变式的抬升：见证 lane 的逐 lane 结论推出本程序 tile 里每个地址都成立"
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
     inl_loads = [a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")]
     notes = _build_notes(ctx, lane.body, inl_stores, inl_loads, lane.functional)
+    pairs = graph.race_obligations()
+    notes.insert(0, f"数据竞争分析：先后顺序图有 {len(graph.events)} 个访存节点、{len(graph.edges)} 条边"
+                    f"（程序顺序与 block 级同步）；图上无序的冲突访问对 {len(pairs)} 对，逐对生成"
+                    f"地址互不相同的证明义务；同种原子操作之间的命中不算冲突。")
     store_line = stores[0].line if stores else 0
     return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=lane.body.trace,
                          store_line=store_line, overflow=ctx.overflow,
@@ -159,6 +165,7 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                          traces={lane_name: lane.body.trace}, store_lines={lane_name: store_line},
                          overflows={lane_name: ctx.overflow}, grids={lane_name: dict(ctx.grid)},
                          atomic_lines={lane_name: lane.atomic_lines or set()},
+                         labels=labels, atomic_reads={lane_name: list(lane.body.atomic_reads)},
                          graphs={kernel.name: graph},
                          signature={kernel.name: [[p, "ptr" if p in ctx.pointers else
                                                   "constexpr" if p in ctx.consts else "scalar"]
@@ -185,17 +192,17 @@ def _build_lane(ctx, probe):
                       float_check=(ctx.overflow == "f32"),
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
                       preconditions=pre_texts, disjoint_facts=ctx.disjoint_facts, dtypes=ctx.dtypes,
-                      segmented=segmented, barrier_specs=spec["barrier"])
+                      segmented=segmented, barrier_specs=spec["barrier"],
+                      barrier_ids=ctx.barrier_ids)
     body.setup(ctx.params)
     if segmented:
         body.view_ptrs = probe_views      # barrier: 不变式在翻译内核体的过程中就要用到
     for stmt in kernel.body:
         body.stmt(stmt)
+    ctx.segments = body.max_seg + 1       # 内存图的张数：分支、循环里临时用的图也算
     stores = [a for a in body.accesses if a.kind in ("store", "atomic")]
     atomic_ptrs = {a.ptr for a in body.accesses if a.kind == "atomic"}
     written = {a.ptr for a in stores}
-    if segmented and atomic_ptrs:
-        raise TritonError("带 tl.debug_barrier 的内核暂不支持 tl.atomic_add")
     functional = _setup_atomic(ctx, body, atomic_ptrs)
     body.view_ptrs = {p for p in ctx.pointers if ctx.viewable(p, written, body.sum_ptrs)}
     _check_ensures(ctx, body, atomic_ptrs, functional)
@@ -210,7 +217,7 @@ def _build_lane(ctx, probe):
     pre = [f"0 <= {v} && {v} < {ctx.grid[v]}" for v in grid_names]
     lifted, lifting = None, []
     if not segmented:
-        frames = [f"!({a.mask}) ==> {body.unchanged(a)}" for a in stores if a.mask is not None]
+        frames = [body.frame(a) for a in stores if a.mask is not None]
         decl += ["mem: [int]int", "mem__old: [int]int"]
         if ctx.floats:
             decl += ["memf: [int]f32", "memf__old: [int]f32"]
@@ -226,16 +233,20 @@ def _build_lane(ctx, probe):
         pre += ctx.requires + ctx.assumes + ctx.disjoint_facts
         pre += phase_requires(ctx, body.view_ptrs)
         lifted = lift_barrier_invariants(ctx, body)
-        # 下一段的前提放在 barrier 之后（assume）：上一段结束时所有 lane 写完的内存满足抬升后的
-        # 不变式，没被任何 lane 写过的指针与入口时相同。放在过程的前条件里也说得通，但那样
-        # 前面的段出反例时求解器还得给这些量词找模型；放在 barrier 之后，前面的段的反例不受影响
-        for k in range(1, ctx.segments):
-            facts = phase_premises(ctx, lifted, written, k)
-            pos = body.barrier_positions[k - 1]
-            body.stmts[pos:pos] = [(f"assume {text};", body.barrier_lines[k - 1]) for text in facts]
-        frames = [f"!({a.mask}) ==> {body.unchanged(a)}"
-                  for a in stores if a.seg == ctx.segments - 1 and a.mask is not None]
-        lifting = [(name, text, body.barrier_lines[info["seg"]])
+        # 下一段的前提放在 barrier 之后（assume）：上一段结束时，同一个程序的所有 lane 写完的
+        # 内存满足抬升后的不变式，没被任何 lane 写过的指针与入口时相同。放在过程的前条件里也
+        # 说得通，但那样前面的段出反例时求解器还得给这些量词找模型；放在 barrier 之后，前面的
+        # 段的反例不受影响
+        # 每个 barrier 之后放它后面那张图开始时的前提（从后往前插，前面的下标不受影响）
+        for info in sorted(lifted, key=lambda i: body.barrier_positions[i["barrier"]],
+                           reverse=True):
+            j = info["barrier"]
+            facts = phase_premises(ctx, info, written, body.barrier_segs[j] + 1)
+            pos = body.barrier_positions[j]
+            body.stmts[pos:pos] = [(f"assume {text};", body.barrier_lines[j]) for text in facts]
+        frames = [body.frame(a) for a in stores
+                  if a.seg == body.seg and a.mask is not None and id(a) in body.top_stores]
+        lifting = [(name, text, body.barrier_lines[info["barrier"]])
                    for info in lifted if info["ptrs"]
                    for name, text in [lifting_procedure(ctx, info)]]
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
@@ -247,8 +258,12 @@ def _build_lane(ctx, probe):
     main.append("}")
     # main 此时是 [过程头, 规约…, "{", 函数体, "}"]，函数体第一行的行号是 len(main) - 2；
     # 前面还有 tl.sum 用到的未解释函数声明时再往后挪
-    sum_decls = "".join(SUM_DECLS[ty] for ty in sorted(body.used_sums))
-    shift = sum_decls.count("\n") + 1 if sum_decls else 0
+    decls = "".join(SUM_DECLS[ty] for ty in sorted(body.used_sums))
+    decls += "".join(f"function __f_{name}(x: f32): f32;\n" for name in sorted(body.used_math))
+    decls += "".join(f"function {fn}(i: int, j: int): {ty};\n" for fn, ty in sorted(body.used_dots.items()))
+    decls += "".join(f"function {fn}({', '.join(f'i{k}: int' for k in range(arity))}): {ty};\n"
+                     for fn, (ty, arity) in sorted(body.used_tile_fns.items()))
+    shift = decls.count("\n") + 1 if decls else 0
     line_map = {n + len(main) - 2 + shift: src for n, src in body_lines.items()}
     # 原子加的读-改-写在生成代码里的行号：具体执行时这些访存不能被别的 lane 插进来
     offset = len(main) - 2 + shift
@@ -256,7 +271,7 @@ def _build_lane(ctx, probe):
     for k in body.atomic_stmts:
         relative = sum(text.count("\n") + 1 for text, _ in body.stmts[:k]) + 1
         atomic_lines.add(relative + offset)
-    lane = LaneProcedure(sum_decls + "\n".join(main), line_map, body, functional, ensures,
+    lane = LaneProcedure(decls + "\n".join(main), line_map, body, functional, ensures,
                          atomic_lines, lifted, lifting)
     return lane, stores
 
@@ -266,6 +281,9 @@ def _setup_atomic(ctx, body, atomic_ptrs) -> bool:
     functional = any("atomic_sum(" in text for text in ctx.spec["ensures"])
     if not functional:
         return False
+    if ctx.segmented:
+        raise TritonError("带 tl.debug_barrier 的内核暂不支持 atomic_sum 功能规约"
+                          "（原子加只做内存安全与数据竞争检查）")
     _check_atomic_functional(ctx.kernel, body, ctx.dtypes, ctx.sizes, ctx.declared, ctx.grid)
     for text in ctx.spec["ensures"]:
         if "atomic_sum(" in text and not _is_atomic_balance(text, next(iter(atomic_ptrs))):
@@ -283,10 +301,10 @@ def _check_ensures(ctx, body, atomic_ptrs, functional):
             if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read") \
                     and isinstance(node.args[0], ast.Name) and node.args[0].id in atomic_ptrs \
                     and not functional:
-                raise TritonError(f"指针 {node.args[0].id} 被 tl.atomic_add 写入，最终内容取决于"
+                raise TritonError(f"指针 {node.args[0].id} 被原子操作写入，最终内容取决于"
                                   f"调度顺序，不能出现在 ensures 里（用 atomic_sum 给出功能规约）")
             if isinstance(node, ast.Name) and node.id in body.tainted:
-                raise TritonError("tl.atomic_add 的返回值取决于调度顺序，不能出现在 ensures 里")
+                raise TritonError("原子操作的返回值取决于调度顺序，不能出现在 ensures 里")
 
 
 def _replay_paths(ctx) -> list:
@@ -294,14 +312,11 @@ def _replay_paths(ctx) -> list:
     paths = []
     for decisions in _path_decisions(ctx.kernel.body):
         path = Translator(ctx.pointers, ctx.consts, ctx.sizes, inline=True, two_d=ctx.two_d,
-                          decisions=decisions, dtypes=ctx.dtypes, segmented=ctx.segmented)
+                          decisions=decisions, dtypes=ctx.dtypes, segmented=ctx.segmented,
+                          barrier_ids=ctx.barrier_ids)
         path.setup(ctx.params)
         for stmt in ctx.kernel.body:
             path.stmt(stmt)
-        path_stores = [a for a in path.accesses if a.kind == "store"]
-        if len({(a.seg, a.ptr) for a in path_stores}) != len(path_stores):
-            raise TritonError("要求每条路径上每个指针参数最多写一次（有 barrier 时是每一段最多写一次，"
-                              "tl.atomic_add 不受限）")
         paths.append(path)
     return paths
 
@@ -309,7 +324,11 @@ def _replay_paths(ctx) -> list:
 def _build_atomic(ctx, lane, inl_paths):
     """原子加的顺序化整核过程，返回 (过程名, 文本, 对应的内核源码行号)。"""
     atomics = [a for a in lane.body.accesses if a.kind == "atomic"]
-    body_text, _ = _render(lane.body.stmts)
+    # 顺序化的整核过程里，原子操作返回的旧值就是当时内存里的值（这里按固定顺序逐个 lane 执行）
+    concrete = {tmp: f"{tmp} := {mem}[{index}];" for tmp, mem, index in lane.body.atomic_reads}
+    stmts = [(re.sub(r"\bhavoc (\w+);", lambda m: concrete.get(m.group(1), m.group(0)), text), src)
+             for text, src in lane.body.stmts]
+    body_text, _ = _render(stmts)
     text = _atomic_procedure(ctx.kernel.name, ctx.scalars, ctx.scalar_decl, ctx.dtypes, ctx.sizes,
                              ctx.grid, ctx.assumes, ctx.disjoint_facts, ctx.requires, lane.ensures,
                              body_text, inl_paths, next(iter({a.ptr for a in atomics})))
@@ -343,10 +362,12 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
                      "把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，证明每个地址的最终值等于旧值"
                      "加上这些贡献之和、没有改到别处（int 加法可交换，与实际执行顺序无关）；"
                      "贡献的地址和值取自内核的原子加语句，规约本身不对它们另提要求；"
-                     "原子操作的返回值仍不在验证范围内。")
+                     "原子操作返回的旧值按无约束变量处理，规约必须对所有可能的旧值成立。")
     elif any(a.kind == "atomic" for a in inl_stores):
-        notes.append("tl.atomic_add 只验证内存安全：越界，以及与非原子读写之间没有冲突；"
-                     "原子写入的指针的最终内容与原子操作的返回值不在验证范围内。")
+        ops = "、".join(sorted({f"tl.atomic_{a.op}" for a in inl_stores if a.kind == "atomic"}))
+        notes.append(f"{ops} 只验证内存安全：越界，以及与非原子读写之间没有冲突；同种原子操作之间允许"
+                     f"命中同一个地址（可交换），不同种的原子操作之间要证地址不同；原子写入的指针的"
+                     f"最终内容不在验证范围内，原子操作返回的旧值按无约束变量处理。")
     if overflow == "f32":
         notes.append("溢出检查按 f32 进行：每个浮点运算的结果都必须是有限值"
                      "（不能溢出成无穷，也不能是 NaN）。")
@@ -359,12 +380,21 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
     if body.used_sums:
         notes.append("sum(p, a, b) 表示 p[a] + … + p[b-1]，按 lane 从小到大依次相加；"
                      "tl.sum 的输入 tile 在地址里必须步长为 1，只支持 int 指针。")
+    if body.used_math:
+        notes.append("tl.exp / tl.log / tl.sqrt 等数学函数按未解释函数建模（没有公理）："
+                     "只验证内存安全、竞争与覆盖性，不断言这些函数结果的数值，也不检查它们的结果是否有限。")
+    if body.used_dots:
+        notes.append("tl.dot 的结果按未解释函数建模：张量核的累加顺序与舍入由硬件决定，"
+                     "模型不断言数值，只验证内存安全、竞争与覆盖性。")
+    if body.used_tile_fns:
+        notes.append("tl.cumsum / tl.sort / tl.flip 的结果按未解释函数建模（每个调用点一个）："
+                     "模型不断言数值，只验证内存安全、竞争与覆盖性。")
     if ctx.segmented:
         notes.append("tl.debug_barrier 把内核切成几段：每段各用一张内存图，旁条件只比较同一段内的访存；"
                      "barrier: 行是这一段结束时逐 lane 的结论，验证器把它抬升成对覆盖范围内所有地址"
-                     "成立的内存事实交给下一段（要求这一段把涉及的指针整片写满，且不变式里读的是"
-                     "本 lane 自己写的地址）。barrier 只能在内核体顶层，所以所有 lane 走到的 barrier"
-                     "序列相同；分支或循环里的 barrier、循环里带 barrier 的内核暂不支持。")
+                     "都成立的内存事实交给下一段（不变式里读的是本 lane 自己写的地址）。barrier 可以"
+                     "出现在内核体顶层、与 lane 无关的 if 分支里、循环次数与 lane 无关的循环里："
+                     "同一个程序的所有 lane 走过的 barrier 序列相同。")
     notes.append("Triton 编译器与本前端的语义模型之间是独立信任边界：这里验证的是模型，不是编译后的 PTX。")
     for ptr in ctx.pointers:
         if ptr not in sizes:
@@ -392,7 +422,7 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
         mapping = program.lines.get(name, {})
         for r in report.results:
             # 行号换回内核源码；逐 lane 过程失败时再定位到具体是哪条访存断言不成立
-            kind, desc = r.vc.kind, f"[{name}] {r.vc.description}"
+            kind, desc = r.vc.kind, f"[{name}] {program.labels.get(name, r.vc.description)}"
             line = mapping.get(r.vc.line, 0)
             if name.endswith("_lane") and r.status == "invalid":
                 line = program.store_lines.get(name, 0)

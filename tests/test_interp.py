@@ -166,6 +166,21 @@ class TestInterpreter(unittest.TestCase):
         self.assertEqual(outcome.failures, [])
         self.assertEqual(len(outcome.unknown), 1)
 
+    def test_bounded_quantifier_is_evaluated(self):
+        """有界量词逐个求值：forall i :: 0 <= i && i < n ==> P 与 exists i :: 0 <= i && i < n && P。"""
+        text = ("procedure f(a: [int]int, n: int) returns (r: int)\n"
+                "  ensures forall i: int :: 0 <= i && i < n ==> a[i] >= 0;\n"
+                "  ensures exists i: int :: 0 <= i && i < n && a[i] == 7;\n"
+                "{ r := a[0]; }")
+        outcome = run_text(text, {"a": Map("int", 0, {1: 7}), "n": 3})
+        self.assertEqual(outcome.failures, [])
+        self.assertEqual(outcome.unknown, [])
+        self.assertNotIn("i", outcome.env)   # 绑定变量不留在环境里
+        outcome = run_text(text, {"a": Map("int", -1, {1: 7}), "n": 3})
+        self.assertEqual([f.kind for f in outcome.failures], ["postcondition"])
+        outcome = run_text(text, {"a": Map("int", 0), "n": 3})
+        self.assertEqual([f.kind for f in outcome.failures], ["postcondition"])
+
     def test_step_limit(self):
         with self.assertRaises(StepLimit):
             run_text("""
@@ -282,6 +297,26 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(sequential.state["mem"].get(200), 3)
         self.assertEqual(interleaved.state["mem"].get(200), 2)
 
+    def test_atomic_old_value_is_read_on_replay(self):
+        """验证时原子操作返回的旧值是无约束变量；重放时是当时内存里的值。"""
+        source = ("import triton\nimport triton.language as tl\n\n\n@triton.jit\n"
+                  "def k(x_ptr, out_ptr, n, BLOCK: tl.constexpr):\n"
+                  '    """triton-fv\n    const: BLOCK = 2\n    size: x_ptr = n\n    size: out_ptr = n\n'
+                  "    disjoint: x_ptr out_ptr\n    assumes: n >= 0\n    assumes: n <= n_programs0 * 2\n\"\"\"\n"
+                  "    pid = tl.program_id(axis=0)\n"
+                  "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                  "    mask = offs < n\n"
+                  "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                  "    old = tl.atomic_add(out_ptr + offs, x, mask=mask)\n"
+                  "    tl.store(x_ptr + offs, old, mask=mask)\n")
+        trigger = {"args": {"n": 2}, "grid": {"n_programs0": 1},
+                   "buffers": {"x_ptr": {"base": 0, "size": 2, "init": [10, 20]},
+                               "out_ptr": {"base": 100, "size": 2, "init": [1, 2]}}}
+        run = run_triton(source, trigger, "sequential")
+        self.assertEqual(run.failures, [])
+        self.assertEqual([run.state["mem"].get(i) for i in range(2)], [1, 2])          # 读到的旧值
+        self.assertEqual([run.state["mem"].get(100 + i) for i in range(2)], [11, 22])  # 原子加之后
+
     def test_atomic_add_is_not_interrupted(self):
         """tl.atomic_add 的读-改-写算一步：任何调度下都不丢更新。"""
         runs = replay("triton", read(TRITON, "atomic_scatter_add.py"), self.scatter)
@@ -316,7 +351,7 @@ class TestSchedule(unittest.TestCase):
         self.assertTrue(math.isnan(run.state["memf"].get(200)))
 
     def test_barrier_segments_run_in_phases(self):
-        """带 barrier 的内核：每个 lane 先跑完第一段，所有 lane 都到齐后才开始第二段。"""
+        """带 barrier 的内核：同一个程序的 lane 先跑完第一段，都到齐后才开始第二段。"""
         runs = replay("triton", read(TRITON, "two_phase.py"), TWO_PHASE)
         for run in runs.values():
             self.assertEqual(run.failures, [])
@@ -336,6 +371,42 @@ class TestSchedule(unittest.TestCase):
         forward = run_triton(read(TRITON, "two_phase_bug.py"), TWO_PHASE, "sequential")
         backward = run_triton(read(TRITON, "two_phase_bug.py"), TWO_PHASE, "reverse")
         self.assertFalse(same_state(forward.state, backward.state))
+
+    def test_barrier_does_not_synchronize_programs(self):
+        """barrier 只同步同一个程序里的 lane：第二段读别的程序写的地址时，结果取决于哪个程序先跑。"""
+        source = read(TRITON, "two_phase.py").replace(
+            "y = tl.load(s_ptr + pid * BLOCK + (lane + 1) % BLOCK, mask=mask)",
+            "y = tl.load(s_ptr + (1 - pid) * BLOCK + lane, mask=mask)")
+        forward = run_triton(source, TWO_PHASE, "sequential")
+        backward = run_triton(source, TWO_PHASE, "reverse")
+        # 正序：程序 0 先跑完两段，读 s[4..7] 时程序 1 还没写；逆序反过来
+        self.assertEqual([forward.state["mem1"].get(200 + i) for i in range(8)],
+                         [0, 0, 0, 0, 0, 1, 2, 3])
+        self.assertEqual([backward.state["mem1"].get(200 + i) for i in range(8)],
+                         [4, 5, 6, 7, 0, 0, 0, 0])
+
+    def test_barrier_in_a_branch_replays_per_path(self):
+        """分支里的 barrier：flag > 0 的程序过 barrier、读到邻居写的那一格；flag <= 0 的
+        程序不过 barrier，只读到自己写的那一格。两种调度结果相同。"""
+        source = read(TRITON, "branch_barrier.py")
+        for flag, expected in ((1, [1, 2, 3, 0, 5, 6, 7, 4]), (0, list(range(8)))):
+            trigger = dict(TWO_PHASE, args={"n_elements": 8, "flag": flag})
+            runs = replay("triton", source, trigger)
+            for run in runs.values():
+                self.assertEqual(run.failures, [])
+                self.assertEqual([run.state["mem0"].get(200 + i) for i in range(8)], expected)
+            self.assertTrue(all(same_state(run.state, runs["sequential"].state)
+                                for run in runs.values()))
+
+    def test_barrier_in_a_loop_replays_per_iteration(self):
+        """循环体里的 barrier：每轮过 barrier，值在同一个程序的 lane 之间逐轮轮转。"""
+        trigger = dict(TWO_PHASE, args={"n_elements": 8, "STEPS": 2})
+        runs = replay("triton", read(TRITON, "loop_barrier.py"), trigger)
+        for run in runs.values():
+            self.assertEqual(run.failures, [])
+            self.assertEqual([run.state["mem0"].get(200 + i) for i in range(8)],
+                             [4, 5, 2, 3, 8, 9, 6, 7])
+        self.assertTrue(all(same_state(run.state, runs["sequential"].state) for run in runs.values()))
 
     def test_missing_trigger_data(self):
         with self.assertRaises(ScheduleError):

@@ -12,6 +12,9 @@ Triton 内核的并发单位是 (pid, lane)：每个 lane 把逐 lane 过程执�
 
 同一份触发数据换一种调度再跑一遍，最终内存不同就说明结果依赖调度顺序（数据竞争）。
 多个内核时按 launch: 声明的阶段依次进行，阶段内的内核一起调度。
+
+tl.debug_barrier() 只同步同一个程序（block）里的 lane：同一个程序的 lane 都到齐才一起
+进入下一段，别的程序不受影响。
 """
 
 import math
@@ -19,8 +22,8 @@ import re
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
-from .ast_nodes import And, BitsEq, Cmp, Imp, Not, Select, Var
-from .boogie_parser import parse_boogie
+from .ast_nodes import And, Assign, BitsEq, Cmp, Havoc, If, Imp, Not, Select, Var, While
+from .boogie_parser import BoogieParser, parse_boogie
 from .f32 import _f32
 from .interp import Interpreter, Map, StepLimit, Unsupported, _same
 
@@ -169,9 +172,15 @@ def _conjuncts(b) -> list:
     return _conjuncts(b.left) + _conjuncts(b.right) if isinstance(b, And) else [b]
 
 
+def _has_not(b) -> bool:
+    """前件里有没有"被掩码屏蔽"（!(mask)），可以与"落在声明范围内"合取。"""
+    return isinstance(b, Not) or (isinstance(b, And) and (_has_not(b.left) or _has_not(b.right)))
+
+
 def _is_frame(b) -> bool:
-    """是不是 frame 条件："被掩码屏蔽的地址没被改过"（!(mask) ==> mem[a] == mem__old[a]）。"""
-    if not isinstance(b, Imp) or not isinstance(b.left, Not):
+    """是不是 frame 条件："被掩码屏蔽的地址没被改过"
+    （!(mask) ==> mem[a] == mem__old[a]，或 !(mask) && 范围内 ==> …）。"""
+    if not isinstance(b, Imp) or not _has_not(b.left):
         return False
     if isinstance(b.right, Cmp) and b.right.op == "==":
         now, before = b.right.left, b.right.right
@@ -204,6 +213,11 @@ def _without_frames(ensures):
     return result
 
 
+def _map_index(name: str) -> int:
+    """内存图名字 mem / mem0 / memf1 …（以及它们的快照 mem0__old、视图 mem0_r）里的段号。"""
+    return int(re.fullmatch(r"memf?(\d*)(__old|_r)?", name).group(1) or 0)
+
+
 class _Lane:
     """一个 (pid, lane)：逐 lane 过程的协程，停在每次访存之前。"""
 
@@ -225,14 +239,17 @@ class _Lane:
         # 各段的内存图 mem0 / mem1 …（没有 barrier 时就是 mem / memf）每一步都与共享内存同步；
         # 各段的快照（mem{k}__old、视图 mem{k}_r）与入口内存不参与同步
         self.live = sorted(name for name in self.env if re.fullmatch(r"memf?\d*", name))
-        self.blocked = False   # 停在了 barrier 上，等其他 lane
+        self.blocked = False   # 停在了 barrier 上，等同一个程序的其他 lane
         self.seg = 0           # 已经过了几个 barrier
+        self.seen = {}         # 访存过的 (图, 地址) -> 当时看到的值；barrier 时并入下一段的图
 
     def advance(self, memory: dict):
         """走一步：做完当前这次访存，停在下一次访存之前；没有下一次就执行完。
 
         共享内存先同步进来，写完再同步出去。
         """
+        previous = self.pending
+        kept = dict(memory)
         for name in self.live:
             self.env[name] = memory[name]
         try:
@@ -241,35 +258,61 @@ class _Lane:
             self.done = True
             self.outcome = stop.value
             self.pending = None
+        if previous is not None and previous[0] in ("load", "store") and previous[1] in self.live:
+            # 刚做完的这次访存看到的值：barrier 时本程序在下一段的图里接着用这一份
+            self.seen[(previous[1], previous[2])] = self.env[previous[1]].get(previous[2])
         for name in self.live:
             memory[name] = self.env[name]
+        for dst, src in self.interp.copies:
+            # 逐 lane 过程里的整张图复制都撤掉：调度器按"本程序见过的地址"处理图的切换，
+            # 不整张复制（别的 lane 可能正在往目标图里写）
+            memory[dst] = self.env[dst] = kept[dst]
+            if dst in self.live and _map_index(dst) < _map_index(src):
+                # 分支或循环体结束：并回上一张图，本 lane 接着用这一张
+                self.seg = _map_index(dst)
+        self.interp.copies.clear()
+
+
+def _program(lane):
+    """lane 属于哪个程序（block）：同一个内核、同一个 (pid0, pid1)。"""
+    return lane.kernel, lane.unit[0], lane.unit[2]
 
 
 def _open_barrier(lanes, memory: dict):
-    """所有还没结束的 lane 都停在了同一个 barrier 上：把这一段所有 lane 写完的内存交给下一段。
+    """同一个程序的 lane 都停在了同一个 barrier 上：把本程序在这一段看到的内存交给下一段。
 
-    带 barrier 的内核里，每个 lane 在第 k 段读写 mem{k}；barrier 之后改用 mem{k+1}，
-    它等于 barrier 之前所有 lane 写完的 mem{k}。各段的快照（mem{k+1}__old）与视图也一并更新。
+    带 barrier 的内核里，每个 lane 在第 k 段读写 mem{k}；barrier 之后改用 mem{k+1}。
+    tl.debug_barrier() 只同步同一个程序（block）里的 lane：别的程序可能还在第 k 段，也可能
+    已经进了第 k+1 段。所以这里只把本程序各 lane 在第 k 段访存过的地址（读到的、写下的值）
+    并进 mem{k+1}，别的程序在第 k 段的写入不带过去；各段的快照（mem{k+1}__old）与视图也一并更新。
     """
+    k = lanes[0].seg
+    for base in ("mem", "memf"):
+        cur, nxt = f"{base}{k}", f"{base}{k + 1}"
+        if nxt not in memory:
+            continue
+        # 本程序在第 k 段访存过的地址：第 k 段现在的值并进第 k+1 段。分支、循环里临时用过
+        # 第 k+1 段的图又并回去的那些地址（seen 里记着图名）已经在第 k+1 段里，不用再并
+        for lane in lanes:
+            for name, addr in lane.seen:
+                if name == cur:
+                    memory[nxt] = memory[nxt].put(addr, memory[cur].get(addr))
+        for suffix in ("__old", "_r"):
+            if f"{nxt}{suffix}" in memory:
+                memory[f"{nxt}{suffix}"] = memory[nxt]
+                for lane in lanes:
+                    if f"{nxt}{suffix}" in lane.env:
+                        lane.env[f"{nxt}{suffix}"] = memory[nxt]
     for lane in lanes:
-        k = lane.seg
-        for base in ("mem", "memf"):
-            nxt = f"{base}{k + 1}"
-            if nxt not in memory:
-                continue
-            memory[nxt] = memory[f"{base}{k}"]
-            for suffix in ("__old", "_r"):
-                if f"{nxt}{suffix}" in memory:
-                    memory[f"{nxt}{suffix}"] = memory[nxt]
-                    for other in lanes:
-                        if f"{nxt}{suffix}" in other.env:
-                            other.env[f"{nxt}{suffix}"] = memory[nxt]
+        # 第 k 段的访存已经并入第 k+1 段；第 k+1 段的访存留在 seen 里，留给下一个 barrier
+        lane.seen = {key: value for key, value in lane.seen.items()
+                     if key[0] not in (f"mem{k}", f"memf{k}")}
         lane.seg += 1
         lane.blocked = False
 
 
 def _run_lanes(active, memory: dict, schedule: str):
-    """按给定的调度把一批 lane 跑完；遇到 barrier 时等所有 lane 都到齐再一起继续。"""
+    """按给定的调度把一批 lane 跑完；遇到 barrier 时等同一个程序的所有 lane 都到齐再一起继续。"""
     def step(lane):
         lane.advance(memory)
         if lane.pending is not None and lane.pending[0] == "barrier":
@@ -279,8 +322,13 @@ def _run_lanes(active, memory: dict, schedule: str):
         remaining = [lane for lane in active if not lane.done]
         if not remaining:
             return
-        if all(lane.blocked for lane in remaining):
-            _open_barrier(remaining, memory)
+        groups = {}
+        for lane in remaining:
+            groups.setdefault(_program(lane), []).append(lane)
+        waiting = [group for group in groups.values() if all(lane.blocked for lane in group)]
+        if waiting:
+            for group in waiting:
+                _open_barrier(group, memory)
             continue
         stepped = False
         for lane in remaining:
@@ -291,8 +339,28 @@ def _run_lanes(active, memory: dict, schedule: str):
             if schedule != "interleaved":
                 break   # 逐个执行到底：一次只推进一个 lane
         if not stepped:
-            raise ScheduleError("有 lane 已经结束，其他 lane 却还停在 barrier 上"
+            raise ScheduleError("有 lane 已经结束，同一个程序的其他 lane 却还停在 barrier 上"
                                 "（barrier 只能在内核体顶层，不应该发生）")
+
+
+def _restore_atomic_reads(proc, reads):
+    """逐 lane 过程里原子操作返回的旧值是 havoc（验证时无约束）；重放时换成当时内存里的值。"""
+    if not reads:
+        return
+    table = {tmp: (mem, BoogieParser(index).parse_aexpr()) for tmp, mem, index in reads}
+
+    def walk(stmts):
+        for i, stmt in enumerate(stmts):
+            if isinstance(stmt, Havoc) and stmt.var in table:
+                mem, index = table[stmt.var]
+                stmts[i] = Assign(stmt.var, Select(Var(mem), index), stmt.line)
+            elif isinstance(stmt, If):
+                walk(stmt.then_body)
+                walk(stmt.else_body)
+            elif isinstance(stmt, While):
+                walk(stmt.body)
+
+    walk(proc.body)
 
 
 def _prepare(source: str, trigger: dict, step_limit: int):
@@ -309,6 +377,7 @@ def _prepare(source: str, trigger: dict, step_limit: int):
         parsed = parse_boogie(dict(prog.procedures)[lane_name])
         proc = next(p for p in parsed.procedures if p.name == lane_name)
         proc = replace(proc, ensures=_without_frames(proc.ensures))
+        _restore_atomic_reads(proc, prog.atomic_reads.get(lane_name, ()))
         interp = Interpreter(parsed, step_limit, prog.atomic_lines.get(lane_name, ()))
         lanes[kernel] = (interp, proc, prog)
     memory = _initial_memory(programs, trigger)
@@ -410,6 +479,19 @@ def replay(frontend: str, source: str, trigger: dict, step_limit: int = 200000) 
     return {name: run_triton(source, trigger, name, step_limit) for name in SCHEDULES}
 
 
+SNAPSHOT = re.compile(r"memf?\d*(__old|_r)|mem__entry")
+
+
+def observable(state: dict) -> dict:
+    """最终状态里属于程序本身的部分。
+
+    带 barrier 的内核里，各段的快照（mem{k}__old）、视图（mem{k}_r）和入口内存 mem__entry 记的是
+    "某个时刻看到的内存"，随调度不同而不同，不算最终状态；各段的内存图 mem{k} 才是。
+    """
+    return {name: value for name, value in state.items() if not SNAPSHOT.fullmatch(name)}
+
+
 def same_state(a: dict, b: dict) -> bool:
     """两份最终状态是否相同（f32 按位比较，NaN 与自身相同）。"""
+    a, b = observable(a), observable(b)
     return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)

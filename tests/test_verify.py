@@ -2,6 +2,7 @@ import pathlib
 import unittest
 
 from boogiefv import verify_source
+from boogiefv.interp import run_text
 from boogiefv.ast_nodes import BinOp, Cmp, Num, Quantifier, Var, subst
 from boogiefv.parser import ParseError
 
@@ -747,7 +748,15 @@ class TestFunctions(unittest.TestCase):
             "参数个数不对": self.SUM + "procedure f() returns (r: int) ensures r == sum(0); { r := 0; }",
             "参数类型不对": self.SUM + "procedure f(b: bool) returns (r: int)"
                                   " ensures r == sum(b, 0, 1); { r := 0; }",
-            "返回 bool": "function p(x: int): bool;\nprocedure f() returns () { }",
+            "非 bool 的函数当布尔值用": "function g(x: int): int;\n"
+                                        "procedure f() returns (y: int) requires g(1); { y := 0; }",
+            "函数体引用参数以外的变量": "var g: int;\nfunction f(x: int): int { x + g }\n"
+                                      "procedure p() returns () { }",
+            "递归定义": "function f(x: int): int { f(x) }\nprocedure p() returns () { }",
+            "互递归定义": "function f(x: int): int { g(x) }\nfunction g(x: int): int { f(x) }\n"
+                         "procedure p() returns () { }",
+            "函数体类型不对": "function f(x: int): int { x > 0 }\nprocedure p() returns () { }",
+            "函数体里用 old": "function f(x: int): int { old(x) }\nprocedure p() returns () { }",
             "公理里有自由变量": "function g(x: int): int;\naxiom g(0) == y;\nprocedure f() returns () { }",
             "函数声明在使用之后": "procedure f() returns (r: int) ensures r == g(1); { r := 0; }\n"
                                 "function g(x: int): int;",
@@ -758,6 +767,38 @@ class TestFunctions(unittest.TestCase):
         for name, src in cases.items():
             with self.subTest(name), self.assertRaises(ParseError):
                 verify_source(src)
+
+    def test_function_definition(self):
+        """函数定义 function f(x: int): T { e }：按宏展开，没有量词；bool 定义可以直接当条件。"""
+        src = ("function pos(x: int): bool { x > 0 }\n"
+               "function same(x: int, y: int): bool { x == y }\n"
+               "function double(x: int): int { x + x }\n"
+               "procedure f(n: int) returns (y: int)\n"
+               "  requires n > 0 && pos(n);\n"
+               "  ensures pos(y) && !pos(-y) && same(y, double(n) + 1) && (pos(y) == pos(n));\n"
+               "{ var i: int; i := 0; y := 1;\n"
+               "  while (i < double(n))\n"
+               "    invariant n > 0 && pos(n) && 0 <= i && i <= double(n) && pos(y) && same(y, i + 1);\n"
+               "    decreases double(n) - i;\n"
+               "  { y := y + 1; i := i + 1; } }")
+        self.assertEqual(verify_source(src).status, "PASS")
+        # 具体执行按定义求值
+        outcome = run_text(src, {"n": 2})
+        self.assertEqual(outcome.env["y"], 5)
+        self.assertEqual(outcome.failures, [])
+
+    def test_uninterpreted_bool_function(self):
+        """没有函数体的 bool 函数：含义由公理给出，公理是每条 VC 的前提。"""
+        src = ("function p(x: int): bool;\n"
+               "function q(x: int): bool;\n"
+               "axiom p(0);\n"
+               "axiom !q(1);\n"
+               "procedure f(n: int) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures p(0) && !q(1) && p(n) == p(n) && !(q(1) && p(0));\n"
+               "{ y := 0; }")
+        self.assertEqual(verify_source(src).status, "PASS")
+        self.assertEqual(verify_source(src.replace("axiom !q(1);\n", "")).status, "FAIL")
 
     def test_spec_hash_covers_functions_and_axioms(self):
         from boogiefv.boogie_parser import parse_boogie
@@ -868,6 +909,84 @@ class TestTermination(unittest.TestCase):
         # 后条件下各有一条（都带着外层循环的不变式与条件作前提）
         self.assertEqual((kinds.count("preserve"), kinds.count("exit"), kinds.count("variant")),
                          (2, 3, 2))
+
+
+class TestRecursion(unittest.TestCase):
+    """递归过程：必须写 decreases，递归调用处度量严格下降。"""
+
+    COUNT = ("procedure count(n: int) returns (r: int)\n"
+             "  requires 0 <= n;\n"
+             "  ensures r == 0;\n"
+             "  @D@\n"
+             "{ var t: int;\n"
+             "  if (n == 0) { r := 0; } else { call t := count(n - 1); r := t; } }")
+
+    EVEN_ODD = ("procedure is_even(n: int) returns (r: int)\n"
+                "  requires 0 <= n;\n"
+                "  ensures r == 1 || r == 0;\n"
+                "  decreases n;\n"
+                "{ var t: int;\n"
+                "  if (n == 0) { r := 1; } else { call t := is_odd(n - 1); r := t; } }\n"
+                "procedure is_odd(n: int) returns (r: int)\n"
+                "  requires 0 <= n;\n"
+                "  ensures r == 1 || r == 0;\n"
+                "  decreases n;\n"
+                "{ var t: int;\n"
+                "  if (n == 0) { r := 0; } else { call t := is_even(n - 1); r := t; } }")
+
+    def test_recursive_procedure_with_decreases_passes(self):
+        report = verify_source(self.COUNT.replace("@D@", "decreases n;"))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual([r.vc.kind for r in report.results], ["entry", "decreases"])
+        self.assertIn("严格下降", report.results[1].vc.description)
+
+    def test_measure_that_does_not_decrease_is_rejected(self):
+        report = verify_source(self.COUNT.replace("@D@", "decreases 1;"))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertEqual([r.vc.kind for r in failed], ["decreases"])
+
+    def test_recursion_without_decreases_is_rejected(self):
+        with self.assertRaises(ParseError) as caught:
+            verify_source(self.COUNT.replace("@D@", ""))
+        self.assertIn("必须写 decreases", str(caught.exception))
+
+    def test_decreases_must_be_an_int_expression_over_the_parameters(self):
+        for bad in ("decreases n + 1.0;", "decreases r;"):
+            with self.subTest(bad), self.assertRaises(ParseError):
+                verify_source(self.COUNT.replace("@D@", bad))
+
+    def test_mutual_recursion(self):
+        self.assertEqual(verify_source(self.EVEN_ODD).status, "PASS")
+        report = verify_source(self.EVEN_ODD.replace("call t := is_even(n - 1)", "call t := is_even(n)"))
+        self.assertEqual(report.status, "FAIL")
+        self.assertEqual([r.vc.kind for r in report.results if r.status == "invalid"], ["decreases"])
+
+    def test_recursion_runs_in_the_interpreter(self):
+        outcome = run_text(self.COUNT.replace("@D@", "decreases n;"), {"n": 5})
+        self.assertEqual(outcome.failures, [])
+        self.assertEqual(outcome.env["r"], 0)
+
+
+class TestSolverIsolation(unittest.TestCase):
+    def test_solving_a_vc_leaves_the_main_z3_context_untouched(self):
+        """Z3 的求解时间随上下文里已有表达式的编号变化（tile_max 的退出 VC 在某些偏移下超过 10 秒），
+        所以每条 VC 在独立的上下文里求解：解完之后主上下文里不多出表达式，结论不受之前解过什么影响。"""
+        import z3
+
+        from boogiefv.boogie_parser import parse_boogie
+        from boogiefv.solver import solve_vc
+        from boogiefv.vcgen import generate_vcs
+
+        vc = generate_vcs(parse_boogie(
+            "procedure f(x: int) returns (y: int)\n"
+            "  requires x >= 0;\n"
+            "  ensures y >= 0;\n"
+            "{ y := x + 1; }"))[0]
+        before = z3.Int("__probe_before").get_id()
+        self.assertEqual(solve_vc(vc, 10000).status, "valid")
+        after = z3.Int("__probe_after").get_id()
+        self.assertLessEqual(after - before, 1)
 
 
 if __name__ == "__main__":

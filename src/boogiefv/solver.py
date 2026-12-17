@@ -16,9 +16,10 @@ from fractions import Fraction
 
 import z3
 
-from .ast_nodes import (And, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred, FuncApp,
-                      Imp, Ite, Not, Num, Or, Quantifier, Select, Store, Var, free_vars,
-                      split_map_type)
+from .ast_nodes import (And, BExpr, BinOp, BitsEq, BoolLit, BoolVar, Cmp, FloatLit, FloatPred,
+                      FuncApp, Imp, Ite, Not, Num, Or, Quantifier, Select, Store, Var, free_vars,
+                      names_bexpr, names_expr, rename_bound, rename_expr, split_map_type, subst,
+                      subst_expr)
 from .vcgen import VC
 
 CMP_OP = {"<": "<", "<=": "<=", ">": ">", ">=": ">=", "==": "=", "!=": "distinct"}
@@ -67,17 +68,43 @@ def smt_sort(ty: str) -> str:
     return f"(Array {smt_sort(parts[0])} {smt_sort(parts[1])})"
 
 
-def z3_sort(ty: str):
+def z3_sort(ty: str, ctx=None):
     if ty == "int":
-        return z3.IntSort()
+        return z3.IntSort(ctx=ctx)
     if ty == "bool":
-        return z3.BoolSort()
+        return z3.BoolSort(ctx=ctx)
     if ty.startswith("bv") and ty[2:].isdigit():
-        return z3.BitVecSort(int(ty[2:]))
+        return z3.BitVecSort(int(ty[2:]), ctx=ctx)
     if ty == "f32":
-        return z3.Float32()
+        return z3.Float32(ctx=ctx)
     key, value = split_map_type(ty)
-    return z3.ArraySort(z3_sort(key), z3_sort(value))
+    return z3.ArraySort(z3_sort(key, ctx), z3_sort(value, ctx))
+
+
+def _expand(app: FuncApp, funcs: dict):
+    """有函数体的函数按宏展开：函数体里的参数换成实参。
+
+    参数先统一改成新名字再代入：直接逐个代入的话，前一个参数的实参里出现后一个参数的名字
+    会被再替换一次（f(x, y) { x == y } 用 f(a, b) 展开成 b == b）。
+    """
+    decl = funcs[app.name]
+    body = decl.body
+    args = list(app.args)
+    used = set()
+    for arg in args:
+        used |= names_bexpr(arg) if isinstance(arg, BExpr) else names_expr(arg)
+    fresh = []
+    for k, (pname, _) in enumerate(decl.params):
+        name = f"__farg{k}"
+        while name in used:
+            name += "_"
+        used.add(name)
+        fresh.append(name)
+        body = (rename_bound(body, pname, name) if isinstance(body, BExpr)
+                else rename_expr(body, pname, name))
+    for name, arg in zip(fresh, args):
+        body = subst(body, name, arg) if isinstance(body, BExpr) else subst_expr(body, name, arg)
+    return body
 
 
 def expr_type(e, env: dict, funcs: dict = None) -> str:
@@ -125,6 +152,8 @@ def expr_smt(e, env: dict = None, expect: str = None, funcs: dict = None) -> str
         return f"({op} {expr_smt(e.left, env, ty, funcs)} {expr_smt(e.right, env, ty, funcs)})"
     if isinstance(e, FuncApp):
         decl = funcs[e.name]
+        if decl.body is not None:
+            return expr_smt(_expand(e, funcs), env, expect, funcs)
         args = " ".join(expr_smt(arg, env, pty, funcs) for arg, (_, pty) in zip(e.args, decl.params))
         return f"({e.name} {args})"
     if isinstance(e, Ite):
@@ -150,6 +179,12 @@ def bexpr_smt(b, env: dict = None, funcs: dict = None) -> str:
         return "true" if b.value else "false"
     if isinstance(b, BoolVar):
         return b.name
+    if isinstance(b, FuncApp):      # 返回 bool 的函数
+        decl = funcs[b.name]
+        if decl.body is not None:
+            return bexpr_smt(_expand(b, funcs), env, funcs)
+        args = " ".join(expr_smt(arg, env, pty, funcs) for arg, (_, pty) in zip(b.args, decl.params))
+        return f"({b.name} {args})"
     if isinstance(b, Cmp):
         types = (expr_type(b.left, env, funcs), expr_type(b.right, env, funcs))
         ty = next((t for t in types if t.startswith("bv") or t == "f32"), types[0])
@@ -277,10 +312,11 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
     嵌套 map 或认不出来的模型形式退回截断的文本。
     """
     model = solver.model()
+    ctx = solver.ctx
     counterexample = {}
     for name in sorted(free_vars(vc.formula)):
         ty = (decls or {}).get(name, "int")
-        value = model.eval(z3.Const(name, z3_sort(ty)), model_completion=True)
+        value = model.eval(z3.Const(name, z3_sort(ty, ctx)), model_completion=True)
         if ty == "int":
             counterexample[name] = value.as_long()
             continue
@@ -305,17 +341,29 @@ def _extract_model(solver, vc: VC, decls=None) -> dict:
     return counterexample
 
 
-# 浮点理论下 Z3 的默认求解器时快时慢（同一公式、同一种子也会一次 0.3 秒、一次超时），
-# 所以含浮点的 VC 超时后换策略和种子再试。每一项是 (策略, 随机种子)。
-FP_RETRIES = [(None, 0), (("simplify", "solve-eqs", "smt"), 0), (None, 7)]
+# Z3 的默认求解器（先跑默认策略，判不了再回退到增量求解器）对带量词的公式不可靠：同一条 VC
+# 在默认求解器下可能 2 秒后报 "incomplete quantifiers" 或 10 秒超时，交给"先化简再进 smt 核"的
+# 策略求解器只要 0.1 秒（two_phase 读错地址、tile_max 的退出 VC 实测）。所以不含浮点的 VC 先用
+# 策略求解器，判不了再换默认求解器、别的策略和种子。浮点理论下默认求解器同样时快时慢，含浮点的
+# VC 保留原来的顺序：默认求解器优先，判不了再换策略和种子。
+# 每一项是 (策略, 随机种子, 是否用完整超时)；None 表示默认求解器。
+SIMPLIFY_SMT = ("simplify", "smt")
+SOLVE_EQS_SMT = ("simplify", "solve-eqs", "smt")
+FP_RETRIES = [(None, 0, True), (SOLVE_EQS_SMT, 0, False), (None, 7, False)]
+RETRIES = [(SIMPLIFY_SMT, 0, True), (None, 0, True), (SOLVE_EQS_SMT, 0, False), (None, 7, False)]
 RETRY_TIMEOUT_MS = 4000   # 重试时每次最多 4 秒：能解出来的通常 1 秒内就解出来了
 
 
 def _run(script: str, timeout_ms: int, tactic=None, seed: int = 0):
-    solver = z3.Then(*tactic).solver() if tactic else z3.Solver()
+    # 每条 VC 用独立的 Z3 上下文。Z3 的求解时间与上下文里已有表达式的编号有关：同一条 VC
+    # 在攒了几百个表达式的上下文里可能从 0.02 秒变成 10 秒以上（tile_max 的退出 VC 实测），
+    # 独立上下文让结论只取决于 VC 本身，不取决于同一进程里之前解过什么。
+    ctx = z3.Context()
+    solver = (z3.Then(*[z3.Tactic(name, ctx=ctx) for name in tactic]).solver()
+              if tactic else z3.Solver(ctx=ctx))
     solver.set("timeout", timeout_ms)
     solver.set("random_seed", seed)
-    solver.add(z3.parse_smt2_string(script))
+    solver.add(z3.parse_smt2_string(script, ctx=ctx))
     return solver, solver.check()
 
 
@@ -324,10 +372,10 @@ def solve_vc(vc: VC, timeout_ms: int = 10000, refine_with=None, decls=None) -> V
     找到反例后，带上它再解一次，让反例尽量落在满足前条件的输入上；
     附加约束下不可解时保留原反例，并把 precondition_satisfied 标成 False。"""
     script = vc_script(vc, decls=decls)
-    attempts = FP_RETRIES if FLOAT_SORT in script else [(None, 0)]
+    attempts = FP_RETRIES if FLOAT_SORT in script else RETRIES
     solver = result = None
-    for i, (tactic, seed) in enumerate(attempts):
-        limit = timeout_ms if i == 0 else min(timeout_ms, RETRY_TIMEOUT_MS)
+    for tactic, seed, full in attempts:
+        limit = timeout_ms if full else min(timeout_ms, RETRY_TIMEOUT_MS)
         solver, result = _run(script, limit, tactic, seed)
         if result != z3.unknown:
             break
@@ -337,9 +385,10 @@ def solve_vc(vc: VC, timeout_ms: int = 10000, refine_with=None, decls=None) -> V
         counterexample = _extract_model(solver, vc, decls)
         precondition_satisfied = None
         if refine_with is not None:
-            refined = z3.Solver()
+            ctx = z3.Context()
+            refined = z3.Solver(ctx=ctx)
             refined.set("timeout", timeout_ms)
-            refined.add(z3.parse_smt2_string(vc_script(vc, extra=refine_with, decls=decls)))
+            refined.add(z3.parse_smt2_string(vc_script(vc, extra=refine_with, decls=decls), ctx=ctx))
             if refined.check() == z3.sat:
                 counterexample = _extract_model(refined, vc, decls)
                 precondition_satisfied = True

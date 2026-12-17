@@ -3,6 +3,7 @@ import unittest
 
 from boogiefv.speclock import SpecLockError
 from boogiefv.triton import TritonError, verify_triton
+from boogiefv.triton.concurrency import DEVICE, PROGRAM
 
 EXAMPLES = pathlib.Path(__file__).parent.parent / "examples" / "triton"
 
@@ -262,6 +263,13 @@ COUNT_BODY = ("    pid = tl.program_id(axis=0)\n"
               "    for i in range(BLOCK):\n"
               "        acc = acc + 1\n"
               "    tl.store(out_ptr + offs, acc)\n")
+LOOP_LOAD_DOC = ("    const: BLOCK = 4\n"
+                 "    size: x_ptr = n\n"
+                 "    size: out_ptr = n\n"
+                 "    disjoint: x_ptr out_ptr\n"
+                 "    assumes: n >= 0\n"
+                 "    assumes: n <= n_programs0 * 4\n"
+                 "    invariant: 0 <= i and i <= 2\n")
 
 
 class TestTritonLoops(unittest.TestCase):
@@ -331,11 +339,40 @@ class TestTritonLoops(unittest.TestCase):
         with self.assertRaises(TritonError):
             verify_triton(kernel(body, COUNT_DOC))
 
-    def test_store_in_loop_and_after_loop_rejected(self):
+    def test_loop_load_with_iteration_independent_address(self):
+        """循环里的读取，地址不随迭代变化：按普通读取进旁条件。"""
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    for i in range(2):\n"
+                "        x = tl.load(x_ptr + offs, mask=mask)\n"
+                "    tl.store(out_ptr + offs, x, mask=mask)\n")
+        report, program = verify_triton(kernel(body, LOOP_LOAD_DOC))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("k_indep_1_1", [name for name, _ in program.procedures])
+
+    def test_loop_load_racing_with_an_earlier_store_is_caught(self):
+        """循环里读的那一格，别的 lane 在循环之前写过：读写独立旁条件拒收
+        （循环里的读取不进旁条件时，这种竞争查不出来）。"""
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    tl.store(x_ptr + offs + 1, 0, mask=offs + 1 < n)\n"
+                "    for i in range(2):\n"
+                "        x = tl.load(x_ptr + offs, mask=mask)\n"
+                "    tl.store(out_ptr + offs, x, mask=mask)\n")
+        report, _ = verify_triton(kernel(body, LOOP_LOAD_DOC))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertTrue(any("_indep_" in r.vc.description for r in failed))
+
+    def test_store_in_loop_and_after_loop(self):
+        """循环里写、循环外又写同一个指针：地址与迭代无关，两次写入按程序顺序先后发生。"""
         body = COUNT_BODY.replace("        acc = acc + 1\n",
                                   "        acc = acc + 1\n        tl.store(out_ptr + offs, acc)\n")
-        with self.assertRaises(TritonError):
-            verify_triton(kernel(body, COUNT_DOC))
+        report, program = verify_triton(kernel(body, COUNT_DOC))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("k_disjoint_1_2", [name for name, _ in program.procedures])
 
     def test_loop_variable_in_post_loop_address_rejected(self):
         body = COUNT_BODY.replace("tl.store(out_ptr + offs, acc)",
@@ -886,6 +923,98 @@ class TestTritonAtomic(unittest.TestCase):
                   "    assumes: n >= 0\n"
                   "    assumes: n <= n_programs0 * 8\n")
 
+    def test_returned_old_value_is_unconstrained(self):
+        """原子操作返回的旧值取决于各 lane 的原子操作以什么顺序串行化：验证时按无约束变量处理
+        （TensorLean 的做法），规约必须对所有可能的旧值成立。"""
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                "    old = tl.atomic_add(out_ptr + offs, x, mask=mask)\n"
+                "    tl.store(x_ptr + offs, old, mask=mask)\n")
+        doc = self.ATOMIC_DOC + "    ensures: not mask or read(x_ptr, offs) >= 0\n"
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "FAIL")   # 旧值可以是负数
+        doc = self.ATOMIC_DOC + "    ensures: not mask or read(x_ptr, offs) == read(x_ptr, offs)\n"
+        self.assertEqual(verify_triton(kernel(body, doc))[0].status, "PASS")
+
+    SAME_ADDRESS = ("    pid = tl.program_id(axis=0)\n"
+                    "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                    "    mask = offs < n\n"
+                    "    x = tl.load(x_ptr + offs, mask=mask)\n")
+
+    def test_same_kind_atomics_may_hit_the_same_address(self):
+        """同种原子操作之间不算冲突：加法可交换，最终结果与串行化顺序无关。"""
+        body = self.SAME_ADDRESS + ("    tl.atomic_add(out_ptr, x, mask=mask)\n"
+                                    "    tl.atomic_add(out_ptr, x, mask=mask)\n")
+        report, program = verify_triton(kernel(body, self.ATOMIC_DOC))
+        self.assertEqual(report.status, "PASS")
+        self.assertFalse([name for name, _ in program.procedures if "_disjoint_" in name])
+
+    def test_same_kind_atomic_max_may_hit_the_same_address(self):
+        body = self.SAME_ADDRESS + ("    tl.atomic_max(out_ptr, x, mask=mask)\n"
+                                    "    tl.atomic_max(out_ptr, x, mask=mask)\n")
+        report, _ = verify_triton(kernel(body, self.ATOMIC_DOC))
+        self.assertEqual(report.status, "PASS")
+
+    def test_atomic_xchg_and_cas_check_memory_safety_only(self):
+        """tl.atomic_xchg / tl.atomic_cas：内存安全与数据竞争照常验证，返回的旧值无约束。"""
+        for call in ("old = tl.atomic_xchg(out_ptr + offs, x, mask=mask)",
+                     "old = tl.atomic_cas(out_ptr + offs, 0, x, mask=mask)"):
+            with self.subTest(call):
+                body = ("    pid = tl.program_id(axis=0)\n"
+                        "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                        "    mask = offs < n\n"
+                        "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                        f"    {call}\n"
+                        "    tl.store(x_ptr + offs, old, mask=mask)\n")
+                report, _ = verify_triton(kernel(body, self.ATOMIC_DOC))
+                self.assertEqual(report.status, "PASS")
+
+    def test_xchg_and_cas_on_one_address_are_a_race(self):
+        """交换、比较交换不可交换：命中同一个地址的两次操作之间要证地址不同。"""
+        cases = {
+            "两次交换": ("    tl.atomic_xchg(out_ptr, x, mask=mask)\n"
+                     "    tl.atomic_xchg(out_ptr, x, mask=mask)\n"),
+            "交换与原子加": ("    tl.atomic_xchg(out_ptr, x, mask=mask)\n"
+                       "    tl.atomic_add(out_ptr, x, mask=mask)\n"),
+            "两次比较交换": ("    tl.atomic_cas(out_ptr, 0, x, mask=mask)\n"
+                       "    tl.atomic_cas(out_ptr, 0, x, mask=mask)\n"),
+        }
+        for name, tail in cases.items():
+            with self.subTest(name):
+                report, _ = verify_triton(kernel(self.SAME_ADDRESS + tail, self.ATOMIC_DOC))
+                self.assertEqual(report.status, "FAIL")
+                failed = [r.vc.description for r in report.results if r.status == "invalid"]
+                self.assertTrue(any("_disjoint_" in d and "数据竞争检查（写–写）" in d for d in failed))
+
+    def test_different_kind_atomics_on_one_address_are_a_race(self):
+        """原子加与原子 max 命中同一个地址：结果取决于顺序，和普通的写–写一样要证地址不同。"""
+        body = self.SAME_ADDRESS + ("    tl.atomic_add(out_ptr, x, mask=mask)\n"
+                                    "    tl.atomic_max(out_ptr, x, mask=mask)\n")
+        report, _ = verify_triton(kernel(body, self.ATOMIC_DOC))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertTrue(any("[k_disjoint_1_2]" in d and "数据竞争检查（写–写）" in d for d in failed))
+
+    def test_race_check_label_in_report(self):
+        """缺 barrier 的两段内核：读写独立旁条件失败时，报告里写明这是哪一对无序访问的数据竞争检查。"""
+        report, _ = verify_triton(source("two_phase_bug.py"))
+        failed = [r.vc.description for r in report.results if r.status == "invalid"]
+        self.assertTrue(any("数据竞争检查（读–写）" in d for d in failed))
+
+    def test_atomic_max_rejected(self):
+        cases = {
+            "浮点指针": kernel(self.SAME_ADDRESS + "    tl.atomic_max(out_ptr, x, mask=mask)\n",
+                          self.ATOMIC_DOC.replace("    size: out_ptr = n\n",
+                                                  "    dtype: out_ptr = f32\n    size: out_ptr = n\n")),
+            "atomic_sum 只认原子加": source("atomic_scatter_add.py").replace(
+                "tl.atomic_add(out_ptr + idx, x, mask=mask)", "tl.atomic_max(out_ptr + idx, x, mask=mask)"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
+
     def test_atomic_then_plain_store_on_own_address_passes(self):
         # 每个 lane 先原子加、再普通写到自己的地址：不同 lane 之间没有冲突
         report, _ = verify_triton(kernel(self.ATOMIC_BODY, self.ATOMIC_DOC))
@@ -962,12 +1091,13 @@ class TestTritonBranches(unittest.TestCase):
         report, _ = verify_triton(kernel(body, doc))
         self.assertEqual(report.status, "PASS")
 
-    def test_two_stores_on_one_path_rejected(self):
+    def test_two_stores_on_one_path(self):
+        """同一条路径上对同一个地址写两次：同一个 lane 按程序顺序写，结果与写一次相同。"""
         body = self.HEAD + ("    if n > 0:\n"
                             "        tl.store(out_ptr + offs, x, mask=mask)\n"
                             "        tl.store(out_ptr + offs, x, mask=mask)\n")
-        with self.assertRaises(TritonError):
-            verify_triton(kernel(body, self.DOC))
+        report, _ = verify_triton(kernel(body, self.DOC))
+        self.assertEqual(report.status, "PASS")
 
     def test_too_many_branches_rejected(self):
         body = self.HEAD + "".join(f"    if n > {i}:\n        x = x + 1\n" for i in range(5))
@@ -1002,11 +1132,13 @@ class TestBarrier(unittest.TestCase):
         report, program = verify_triton(source("two_phase.py"))
         self.assertEqual(report.status, "PASS")
         names = [name for name, _ in program.procedures]
-        # 第一段对 s_ptr 的写入与第二段对 s_ptr 的读取隔着 barrier，不生成读写独立旁条件；
-        # 第一段单独证一遍覆盖性（抬升不变式用），并有一个抬升过程
+        # 第一段对 s_ptr 的写入与第二段对 s_ptr 的读取隔着 barrier：同一个程序里的 lane 有先后，
+        # 但不同程序的 lane 之间没有，所以这一对（indep_2_1）仍然要证地址不同；第一段单独证一遍
+        # 块内覆盖性（抬升不变式用），并有一个抬升过程
         self.assertEqual([n for n in names if "_indep_" in n],
-                         ["two_phase_kernel_indep_1_1", "two_phase_kernel_indep_2_2"])
-        self.assertIn("two_phase_kernel_seg0_cover_1", names)
+                         ["two_phase_kernel_indep_1_1", "two_phase_kernel_indep_1_2",
+                          "two_phase_kernel_indep_2_1", "two_phase_kernel_indep_2_2"])
+        self.assertIn("two_phase_kernel_seg0_blockcover_1", names)
         self.assertIn("two_phase_kernel_barrier0", names)
 
     def test_missing_barrier_is_caught_by_independence(self):
@@ -1030,6 +1162,16 @@ class TestBarrier(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertIn("[two_phase_kernel_lane]", failed[0].vc.description)
 
+    def test_barrier_does_not_order_different_programs(self):
+        """tl.debug_barrier() 只同步同一个程序（block）里的 lane：第二段读别的程序写的地址，
+        验证器按跨程序的读写冲突拒收。"""
+        text = source("two_phase.py").replace(
+            self.NEIGHBOR, "y = tl.load(s_ptr + (1 - pid) * BLOCK + lane, mask=mask)")
+        report, failed = self.invalid(text)
+        self.assertEqual(report.status, "FAIL")
+        self.assertIn("two_phase_kernel_indep_2_1",
+                      {r.vc.description.split("]")[0][1:] for r in failed})
+
     def test_barrier_line_is_part_of_the_spec(self):
         """barrier: 是人给的内存事实，agent 不能改：改了规约 hash 就变，lock 直接拒收。"""
         text = source("two_phase.py")
@@ -1040,16 +1182,52 @@ class TestBarrier(unittest.TestCase):
         with self.assertRaises(SpecLockError):
             verify_triton(weakened, lock=report.spec_version)
 
-    def test_barrier_must_be_at_top_level(self):
+    def test_barrier_needs_lane_independent_control_flow(self):
+        """分支或循环里的 barrier 要求分支条件、循环次数与 lane 无关，也不依赖读进来的值：
+        同一个程序的所有 lane 走过的 barrier 序列必须相同。"""
         cases = {
-            "分支里": source("two_phase.py").replace(self.BARRIER, "    if mask:\n        tl.debug_barrier()\n"),
-            "循环里": source("two_phase.py").replace(
-                self.BARRIER, "    for k in range(2):\n        tl.debug_barrier()\n").replace(
-                self.INV, self.INV + "    invariant: 0 <= k and k <= 2\n"),
+            "分支条件随 lane 变": source("two_phase.py").replace(
+                self.BARRIER, "    if mask:\n        tl.debug_barrier()\n"),
+            "分支条件依赖读进来的值": source("two_phase.py").replace(
+                self.BARRIER, "    if x > 0:\n        tl.debug_barrier()\n"),
+            "循环次数随 lane 变": source("two_phase.py").replace(
+                self.BARRIER, "    for k in range(lane + 1):\n        tl.debug_barrier()\n").replace(
+                self.INV, self.INV + "    invariant: 0 <= k and k <= lane + 1\n"),
         }
         for name, text in cases.items():
             with self.subTest(name), self.assertRaises(TritonError):
                 verify_triton(text)
+
+    def test_barrier_in_a_lane_independent_branch(self):
+        """branch_barrier：barrier 在与 lane 无关的 if 分支里。走了分支的 lane 一起过 barrier，
+        读得到邻居写的那一格；没走分支的 lane 不过 barrier，只读得到自己写的那一格。"""
+        report, program = verify_triton(source("branch_barrier.py"))
+        self.assertEqual(report.status, "PASS")
+        g = program.graphs["branch_barrier_kernel"]
+        self.assertEqual(g.path_barriers, [[0], []])   # 第一条路径过 barrier，第二条不过
+        then_path, else_path = g.events[:4], g.events[4:]
+        self.assertEqual([e.phase for e in then_path], [0, 0, 1, 1])
+        self.assertEqual([e.phase for e in else_path], [0, 0, 0, 0])
+        # 同一个程序里，走了分支的 lane：barrier 之前的写入先于之后的读取；两条路径之间没有边
+        self.assertTrue(g.happens_before(then_path[1], then_path[2], PROGRAM))
+        self.assertTrue(g.unordered(then_path[1], then_path[1], PROGRAM))
+        self.assertTrue(g.unordered(then_path[1], else_path[2], PROGRAM))
+        self.assertTrue(g.unordered(then_path[1], then_path[2], DEVICE))
+
+    def test_missing_barrier_in_the_other_branch_is_caught(self):
+        """else 分支里没有 barrier，却去读邻居写的那一格：被同一程序内的读写独立旁条件拒收。"""
+        text = source("branch_barrier.py").replace(
+            "        y = tl.load(s_ptr + offsets, mask=mask)\n",
+            "        y = tl.load(s_ptr + pid * BLOCK + (lane + 1) % BLOCK, mask=mask)\n")
+        report, failed = self.invalid(text)
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("_indep_" in r.vc.description for r in failed))
+
+    def test_barrier_in_a_loop(self):
+        """loop_barrier：循环体里每轮一次 barrier，值在同一个程序的 lane 之间逐轮轮转。"""
+        report, program = verify_triton(source("loop_barrier.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("loop_barrier_kernel_barrier0", [name for name, _ in program.procedures])
 
     def test_one_barrier_line_per_barrier(self):
         for name, text in {
@@ -1071,11 +1249,209 @@ class TestBarrier(unittest.TestCase):
             with self.subTest(name), self.assertRaises(TritonError):
                 verify_triton(source("two_phase.py").replace(self.INV, inv))
 
-    def test_atomic_add_with_barrier_is_rejected(self):
-        text = source("two_phase.py").replace("tl.store(s_ptr + offsets, x, mask=mask)",
-                                              "tl.atomic_add(s_ptr + offsets, x, mask=mask)")
+    def with_counter(self, extra=""):
+        """two_phase 多一个计数器指针 cnt_ptr：barrier 之前所有 lane 都往 cnt_ptr 上原子加。"""
+        text = source("two_phase.py")
+        text = text.replace("def two_phase_kernel(x_ptr, s_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):",
+                            "def two_phase_kernel(x_ptr, s_ptr, out_ptr, cnt_ptr, n_elements, BLOCK: tl.constexpr):")
+        text = text.replace("    size: out_ptr = n_elements\n",
+                            "    size: out_ptr = n_elements\n    size: cnt_ptr = 1\n")
+        text = text.replace("    disjoint: x_ptr s_ptr out_ptr\n", "    disjoint: x_ptr s_ptr out_ptr cnt_ptr\n")
+        text = text.replace(self.BARRIER, "    tl.atomic_add(cnt_ptr, 1)\n" + self.BARRIER)
+        return text.replace("    ensures:", extra + "    ensures:")
+
+    def test_atomic_add_with_barrier_checks_memory_safety(self):
+        """带 barrier 的内核里可以用 tl.atomic_add：只查内存安全与数据竞争，不给功能规约。
+        不同程序的 lane 往同一个地址原子加不算冲突。"""
+        report, _ = verify_triton(self.with_counter())
+        self.assertEqual(report.status, "PASS")
+
+    def test_atomic_sum_with_barrier_is_rejected(self):
+        text = self.with_counter("    ensures: read(cnt_ptr, 0) == old_read(cnt_ptr, 0)"
+                                 " + atomic_sum(cnt_ptr, 0)\n")
         with self.assertRaises(TritonError):
             verify_triton(text)
+
+    def test_barrier_with_reversed_lane_order(self):
+        """写入偏移不是"程序号 * 块长 + lane"的形式（lane 反过来排）也能抬升。"""
+        text = source("two_phase.py").replace(
+            "    offsets = pid * BLOCK + lane\n", "    offsets = pid * BLOCK + (BLOCK - 1 - lane)\n")
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+
+    def test_barrier_with_two_dimensional_grid(self):
+        """二维 grid：抬升逐个 (lane0, lane1) 展开，每个程序写的是自己的那块 2x2 tile。"""
+        text = """import triton
+import triton.language as tl
+
+
+@triton.jit
+def shift2d_kernel(x_ptr, s_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    \"\"\"triton-fv
+    const: BLOCK_M = 2
+    const: BLOCK_N = 2
+    size: x_ptr = 16
+    size: s_ptr = 16
+    size: out_ptr = 16
+    disjoint: x_ptr s_ptr out_ptr
+    assumes: M >= 0 and N >= 0
+    assumes: M <= n_programs0 * 2 and N <= n_programs1 * 2
+    assumes: M <= 4 and N <= 4
+    covers: s_ptr = m * 4 + n where 0 <= m and m < M and 0 <= n and n < N
+    covers: out_ptr = m * 4 + n where 0 <= m and m < M and 0 <= n and n < N
+    tiles: m = offs_m, n = offs_n
+    barrier: not mask or read(s_ptr, offs_m * 4 + offs_n) == old_read(x_ptr, offs_m * 4 + offs_n)
+    ensures: not (mask and mask2) or read(out_ptr, offs_m * 4 + offs_n) == old_read(x_ptr, offs_m2 * 4 + offs_n)
+    \"\"\"
+    pid_m = tl.program_id(axis=0)
+    pid_n = tl.program_id(axis=1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    mask = (offs_m < M) and (offs_n < N)
+    x = tl.load(x_ptr + offs_m * 4 + offs_n, mask=mask)
+    tl.store(s_ptr + offs_m * 4 + offs_n, x, mask=mask)
+    tl.debug_barrier()
+    offs_m2 = pid_m * BLOCK_M + (tl.arange(0, BLOCK_M)[:, None] + 1) % BLOCK_M
+    mask2 = (offs_m2 < M) and (offs_n < N)
+    y = tl.load(s_ptr + offs_m2 * 4 + offs_n, mask=mask2)   # 读同一程序里下一行的 lane 写的那一格
+    tl.store(out_ptr + offs_m * 4 + offs_n, y, mask=mask)
+"""
+        report, program = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("shift2d_kernel_barrier0", [name for name, _ in program.procedures])
+
+
+class TestTritonBuiltins(unittest.TestCase):
+    """新增的内建：数学函数与 tl.dot（未解释函数）、tl.abs、tl.zeros、tl.trans、
+    (表达式)[None, :] 补维、constexpr 作 range 的步长。"""
+
+    BODY = ("    pid = tl.program_id(axis=0)\n"
+            "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offs < n\n")
+    DOC = ("    const: BLOCK = 8\n"
+           "    size: x_ptr = n\n"
+           "    size: out_ptr = n\n"
+           "    disjoint: x_ptr out_ptr\n"
+           "    assumes: n >= 0\n"
+           "    assumes: n <= n_programs0 * 8\n")
+
+    def test_math_functions_example(self):
+        report, program = verify_triton(source("exp_f32.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("未解释函数" in note for note in program.notes))
+
+    def test_math_function_result_is_not_verified(self):
+        """数学函数没有公理：把它的结果写进规约里证不出来。"""
+        text = source("exp_f32.py").replace(
+            "tl.store(out_ptr + offsets, x * 2.0, mask=mask)",
+            "tl.store(out_ptr + offsets, tl.exp(x), mask=mask)").replace(
+            "    tl.store(z_ptr + offsets, z, mask=mask)\n", "")
+        self.assertEqual(verify_triton(text)[0].status, "FAIL")
+
+    def test_gemm_dot_checks_memory_safety_only(self):
+        report, program = verify_triton(source("gemm_dot.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("tl.dot" in note for note in program.notes))
+        # 给累加结果加一条数值规约：证不出来（tl.dot 按未解释函数建模）
+        text = source("gemm_dot.py").replace(
+            "    invariant: k >= 0 and k <= K and k % 4 == 0\n",
+            "    invariant: k >= 0 and k <= K and k % 4 == 0\n"
+            "    ensures: read(c_ptr, rows * 4 + cols) == read(a_ptr, rows * 4)\n")
+        self.assertEqual(verify_triton(text)[0].status, "FAIL")
+
+    def test_tile_trans(self):
+        self.assertEqual(verify_triton(source("tile_trans.py"))[0].status, "PASS")
+        # 转置后写到转置的地址上：等于原样拷贝，规约不成立
+        text = source("tile_trans.py").replace(
+            "tl.store(out_ptr + rows * 4 + cols, tl.trans(x))",
+            "tl.store(out_ptr + cols * 4 + rows, tl.trans(x))")
+        self.assertEqual(verify_triton(text)[0].status, "FAIL")
+
+    def test_abs_int(self):
+        text = kernel(self.BODY +
+                      "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                      "    tl.store(out_ptr + offs, tl.abs(x), mask=mask)\n",
+                      self.DOC + "    ensures: not mask or read(out_ptr, offs) >= 0\n")
+        self.assertEqual(verify_triton(text)[0].status, "PASS")
+
+    def test_zeros(self):
+        text = kernel(self.BODY +
+                      "    z = tl.zeros((BLOCK,), tl.int32)\n"
+                      "    tl.store(out_ptr + offs, z + 1, mask=mask)\n",
+                      self.DOC + "    ensures: not mask or read(out_ptr, offs) == 1\n")
+        self.assertEqual(verify_triton(text)[0].status, "PASS")
+
+    def test_subscript_on_an_expression(self):
+        """(pid * BLOCK_M + tl.arange(0, BLOCK_M))[:, None]：补维的对象是一维表达式。"""
+        body = ADD2D_BODY.replace(
+            "offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]",
+            "offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M))[:, None]")
+        self.assertEqual(verify_triton(kernel2d(body, ADD2D_DOC))[0].status, "PASS")
+
+    def test_constexpr_loop_step(self):
+        text = kernel("    pid = tl.program_id(axis=0)\n"
+                      "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                      "    s = 0\n"
+                      "    for k in range(0, n, BLOCK):\n"
+                      "        s = s + 1\n"
+                      "    tl.store(out_ptr + offs, s, mask=offs < n)\n",
+                      self.DOC + "    assumes: n % 8 == 0\n"
+                      "    invariant: 0 <= k and k <= n and k % 8 == 0 and s == k // 8\n"
+                      "    ensures: not (offs < n) or read(out_ptr, offs) == n // 8\n")
+        self.assertEqual(verify_triton(text)[0].status, "PASS")
+
+    def test_cumsum_sort_flip_check_memory_safety_only(self):
+        """tl.cumsum / tl.sort / tl.flip：结果按未解释函数建模，只验证内存安全、竞争与覆盖性。"""
+        for call in ("y = tl.cumsum(x, axis=0)", "y = tl.sort(x)", "y = tl.flip(x)"):
+            with self.subTest(call):
+                body = (self.BODY + "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                        f"    {call}\n"
+                        "    tl.store(out_ptr + offs, y, mask=mask)\n")
+                report, program = verify_triton(kernel(body, self.DOC))
+                self.assertEqual(report.status, "PASS")
+                self.assertTrue(any("tl.cumsum" in note for note in program.notes))
+
+    def test_cumsum_result_is_not_verified(self):
+        """未解释函数没有公理：把 cumsum 的结果写进规约里证不出来。"""
+        body = (self.BODY + "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                "    y = tl.cumsum(x, axis=0)\n"
+                "    tl.store(out_ptr + offs, y, mask=mask)\n")
+        doc = self.DOC + "    ensures: not mask or read(out_ptr, offs) == read(x_ptr, offs)\n"
+        self.assertEqual(verify_triton(kernel(body, doc))[0].status, "FAIL")
+
+    def test_rejected(self):
+        cases = {
+            "数学函数喂 int 变量": kernel(
+                self.BODY + "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                            "    tl.store(out_ptr + offs, tl.exp(x), mask=mask)\n", self.DOC),
+            "tl.zeros 的 dtype 不支持": kernel(
+                self.BODY + "    tl.store(out_ptr + offs, tl.zeros((BLOCK,), tl.float16), mask=mask)\n",
+                self.DOC),
+            "tl.reshape 改变形状": kernel(
+                self.BODY + "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                            "    tl.store(out_ptr + offs, tl.reshape(x, (2, 4)), mask=mask)\n", self.DOC),
+            "tl.dot 一维": kernel(
+                self.BODY + "    x = tl.load(x_ptr + offs, mask=mask)\n"
+                            "    tl.store(out_ptr + offs, tl.dot(x, x), mask=mask)\n", self.DOC),
+            "tl.dot 形状对不上": kernel2d(
+                ADD2D_BODY.replace(
+                    "    tl.store(out_ptr + offs_m * 8 + offs_n, x, mask=mask)\n",
+                    "    a = tl.load(x_ptr + offs_n)\n"
+                    "    tl.store(out_ptr + offs_m * 8 + offs_n, tl.dot(a, a), mask=mask)\n"),
+                ADD2D_DOC),
+            "tl.trans 的参数不是直接读进来的": kernel2d(
+                ADD2D_BODY.replace("offs_n, x, mask=mask)", "offs_n, tl.trans(x + 1), mask=mask)"),
+                ADD2D_DOC),
+            "tl.trans 带掩码": kernel2d(
+                ADD2D_BODY.replace("offs_n, x, mask=mask)", "offs_n, tl.trans(x), mask=mask)"),
+                ADD2D_DOC),
+            "下标用在 tile 变量上": kernel2d(
+                ADD2D_BODY.replace("offs_n, x, mask=mask)", "offs_n, x[:, None], mask=mask)"),
+                ADD2D_DOC),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(TritonError):
+                verify_triton(text)
 
 
 class TestTritonRejects(unittest.TestCase):
@@ -1103,14 +1479,34 @@ class TestTritonRejects(unittest.TestCase):
         with self.assertRaises(TritonError):
             verify_triton(kernel(body, doc=""))
 
-    def test_two_stores_to_same_pointer_rejected(self):
+    def test_two_stores_to_the_same_pointer(self):
+        """同一个指针写两次：两次写入的偏移不重叠时通过；写同一个地址时被不重叠旁条件拒收。"""
         body = ("    pid = tl.program_id(axis=0)\n"
                 "    offs = tl.arange(0, BLOCK)\n"
                 "    x = tl.load(x_ptr + offs)\n"
                 "    tl.store(out_ptr + offs, x)\n"
-                "    tl.store(out_ptr + offs, x)\n")
-        with self.assertRaises(TritonError):
-            verify_triton(kernel(body))
+                "    tl.store(out_ptr + offs + BLOCK, x)\n")
+        doc = ("    const: BLOCK = 8\n"
+               "    size: x_ptr = 8\n"
+               "    size: out_ptr = 16\n"
+               "    disjoint: x_ptr out_ptr\n"
+               "    assumes: n_programs0 == 1\n")
+        report, program = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("k_disjoint_1_2", [name for name, _ in program.procedures])
+        # 第二次写到"下一个 lane 的地址"上：lane a 的第二次写命中 lane (a + 1) 的第一次写
+        bad = kernel(body.replace("tl.store(out_ptr + offs + BLOCK, x)",
+                                  "tl.store(out_ptr + (offs + 1) % BLOCK, x)"), doc)
+        report, _ = verify_triton(bad)
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("k_disjoint_1_2" in r.vc.description
+                            for r in report.results if r.status == "invalid"))
+
+    def test_rope_example(self):
+        """每个 lane 处理一对元素 (col, col + HALF)，同一个指针写两次。"""
+        report, program = verify_triton(source("rope.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertIn("rope_kernel_disjoint_1_2", [name for name, _ in program.procedures])
 
     def test_missing_arange_rejected(self):
         body = ("    pid = tl.program_id(axis=0)\n"

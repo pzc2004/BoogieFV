@@ -13,14 +13,15 @@ f32 是 IEEE 754 单精度浮点：+ - * / 按就近舍入（roundTiesToEven）�
 
 一个源文件由全局变量和若干过程组成，最后一个过程是入口。过程之间靠契约调用：
 被调用过程只能修改 modifies 子句列出的全局变量，调用方必须同样允许这些变量；
-入口过程没有 modifies 子句时视为可以修改任何全局变量。不支持递归。
+入口过程没有 modifies 子句时视为可以修改任何全局变量。递归过程必须写 decreases（终止度量）。
 检查通过后把完整的类型环境写回 program.decls，供求解器生成 SMT 声明。
 """
 from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
                         BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
                         Num, Old, Or, Program, Quantifier, Select, Skip, Store, Var, VarDecl, While,
-                        split_map_type)
+                        free_vars, names_expr, split_map_type)
 from .parser import ParseError
+from .vcgen import recursive_calls
 
 BV_WIDTHS = {"bv8": 8, "bv16": 16, "bv32": 32, "bv64": 64}
 
@@ -42,12 +43,13 @@ def check_boogie_program(program: Program) -> dict:
     for name, ty in program.globals.items():
         _check_type(name, ty)
     for name, decl in program.functions.items():
-        if decl.ret == "bool":
-            raise ParseError(f"函数 {name} 的返回类型暂不支持 bool")
         for pname, pty in decl.params:
             _check_type(pname, pty)
     _FUNCTIONS.clear()
     _FUNCTIONS.update(program.functions)
+    for name, decl in program.functions.items():
+        if decl.body is not None:
+            _check_function_body(name, decl, program)
     for i, axiom in enumerate(program.axioms, 1):
         _check_bexpr(axiom.formula, {})
     procs = {}
@@ -68,6 +70,13 @@ def check_boogie_program(program: Program) -> dict:
             _collect_declarations(stmt, declared)
         _check_bexpr(proc.requires, declared)
         _check_bexpr(proc.ensures, declared, allow_old=True)
+        if proc.decreases is not None:
+            if _type_of(proc.decreases, declared) != "int":
+                raise ParseError("decreases 的表达式必须是 int（终止度量按整数比较大小）")
+            extra = names_expr(proc.decreases) - {name for name, _ in proc.params} - set(program.functions)
+            if extra:
+                raise ParseError(f"过程 {proc.name} 的 decreases 只能引用它的参数，"
+                                 f"不能引用 {', '.join(sorted(extra))}")
         for g in proc.modifies:
             if g not in program.globals:
                 raise ParseError(f"过程 {proc.name} 的 modifies 引用了不是全局变量的 {g}")
@@ -78,7 +87,9 @@ def check_boogie_program(program: Program) -> dict:
                 raise ParseError(f"变量 {name} 在不同过程里类型不一致：{decls[name]} 与 {ty}")
             decls[name] = ty
     _check_modifies(program, procs)
-    _check_no_recursion(procs)
+    for name, callees in recursive_calls(procs).items():
+        if callees and procs[name].decreases is None:
+            raise ParseError(f"递归过程 {name} 必须写 decreases（终止度量）")
     program.decls = decls
     return decls
 
@@ -271,6 +282,84 @@ def _type_of(expr, declared: dict, allow_old: bool = False) -> str:
     raise ParseError(f"不支持的表达式节点: {expr!r}")
 
 
+def _called_functions(node) -> set:
+    """表达式或布尔公式里出现的函数名。"""
+    out = set()
+
+    def walk(n):
+        if isinstance(n, FuncApp):
+            out.add(n.name)
+            for arg in n.args:
+                walk(arg)
+        elif isinstance(n, (And, Or, Imp)):
+            walk(n.left)
+            walk(n.right)
+        elif isinstance(n, Not):
+            walk(n.operand)
+        elif isinstance(n, Quantifier):
+            walk(n.body)
+        elif isinstance(n, Cmp):
+            walk(n.left)
+            walk(n.right)
+        elif isinstance(n, FloatPred):
+            walk(n.expr)
+        elif isinstance(n, BitsEq):
+            walk(n.left)
+            walk(n.right)
+        elif isinstance(n, BinOp):
+            walk(n.left)
+            walk(n.right)
+        elif isinstance(n, Select):
+            walk(n.map)
+            walk(n.index)
+        elif isinstance(n, Store):
+            walk(n.map)
+            walk(n.index)
+            walk(n.value)
+        elif isinstance(n, Old):
+            walk(n.expr)
+        elif isinstance(n, Ite):
+            walk(n.cond)
+            walk(n.then)
+            walk(n.else_)
+
+    walk(node)
+    return out
+
+
+def _check_function_body(name, decl, program):
+    """函数定义 function f(x: int): T { e }：按宏展开，所以函数体只能引用参数，不能递归。"""
+    declared = dict(program.globals)
+    declared.update(decl.params)
+    params = {pname for pname, _ in decl.params}
+    used = free_vars(decl.body) if isinstance(decl.body, BExpr) else names_expr(decl.body)
+    extra = used - params
+    if extra:
+        raise ParseError(f"函数 {name} 的函数体里不能引用参数以外的变量：{', '.join(sorted(extra))}")
+    if isinstance(decl.body, BExpr):
+        if decl.ret != "bool":
+            raise ParseError(f"函数 {name} 的返回类型是 {decl.ret}，函数体却是布尔表达式")
+        _check_bexpr(decl.body, declared)
+    else:
+        ty = _type_of(decl.body, declared)
+        if ty != decl.ret and not (_is_bv(decl.ret) and _fits(decl.body, decl.ret)):
+            raise ParseError(f"函数 {name} 的返回类型是 {decl.ret}，函数体是 {ty}")
+    state = {}
+
+    def visit(fname):
+        if state.get(fname) == "done":
+            return
+        if state.get(fname) == "active":
+            raise ParseError(f"函数 {name} 的定义是递归的：函数体按宏展开，不能递归")
+        state[fname] = "active"
+        for callee in sorted(_called_functions(program.functions[fname].body)):
+            if program.functions[callee].body is not None:
+                visit(callee)
+        state[fname] = "done"
+
+    visit(name)
+
+
 def _check_bexpr(expr, declared: dict, allow_old: bool = False):
     if isinstance(expr, BoolLit):
         return
@@ -279,6 +368,10 @@ def _check_bexpr(expr, declared: dict, allow_old: bool = False):
             raise ParseError(f"使用未声明变量: {expr.name}")
         if declared[expr.name] != "bool":
             raise ParseError(f"变量 {expr.name} 不是 bool，不能当布尔值用")
+        return
+    if isinstance(expr, FuncApp):
+        if _type_of(expr, declared, allow_old) != "bool":
+            raise ParseError(f"函数 {expr.name} 的返回类型不是 bool，不能当布尔值用")
         return
     if isinstance(expr, Cmp):
         left = _type_of(expr.left, declared, allow_old)
@@ -350,31 +443,3 @@ def _check_modifies(program: Program, procs: dict):
         if extra:
             raise ParseError(f"过程 {proc.name} 修改了全局变量 {', '.join(sorted(extra))}，"
                              f"但 modifies 子句没有列出")
-
-
-def _check_no_recursion(procs: dict):
-    calls = {name: set() for name in procs}
-    for name, proc in procs.items():
-        stack, seen = list(proc.body), set()
-        while stack:
-            stmt = stack.pop()
-            if isinstance(stmt, Call):
-                calls[name].add(stmt.name)
-            elif isinstance(stmt, If):
-                stack += stmt.then_body + stmt.else_body
-            elif isinstance(stmt, While):
-                stack += stmt.body
-    state = {}
-
-    def visit(name, path):
-        if state.get(name) == "done":
-            return
-        if state.get(name) == "active":
-            raise ParseError(f"不支持递归：{' -> '.join(path + [name])}")
-        state[name] = "active"
-        for callee in sorted(calls[name]):
-            visit(callee, path + [name])
-        state[name] = "done"
-
-    for name in procs:
-        visit(name, [])

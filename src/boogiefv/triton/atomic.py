@@ -41,6 +41,8 @@ def _check_atomic_functional(kernel, body, dtypes, sizes, declared, grid):
         raise TritonError("atomic_sum 暂不支持带循环的内核")
     if set(grid) != {"__pid0", "__lane0"}:
         raise TritonError("atomic_sum 暂只支持一维 grid 的内核")
+    if any(a.op != "add" for a in body.accesses if a.kind == "atomic"):
+        raise TritonError("atomic_sum 暂只支持 tl.atomic_add 写入的指针")
     atomic = sorted({a.ptr for a in body.accesses if a.kind == "atomic"})
     if len(atomic) != 1:
         raise TritonError("atomic_sum 暂只支持恰好一个被 tl.atomic_add 写入的指针")

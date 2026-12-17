@@ -7,7 +7,7 @@
 import re
 from dataclasses import dataclass
 from .model import TritonError
-from .syntax import _all_lines, _parse_expr, _rename, _substitute, _tile_offset
+from .syntax import _all_lines, _linear_offset, _parse_expr, _rename, _substitute, _tile_offset
 
 
 @dataclass
@@ -22,6 +22,7 @@ class SideEnv:
     side_hyps: list             # 旁条件的前提：内存图不变、assumes、disjoint: 声明
     copies: list                # 两份网格变量 __pid0_1 / __pid0_2 …
     differ: str                 # 两份网格变量不全相同
+    programs_differ: str        # 两份程序号不同
     exists: str                 # 存在量词的绑定变量
 
     def ranges(self, suffix):
@@ -55,13 +56,31 @@ class SideEnv:
             used |= set(a.support) if a.support is not None else set(grid_names)
         return " || ".join(f"{v}_1 != {v}_2" for v in grid_names if v in used) or "false"
 
+    def differ_across_programs(self, *accesses):
+        """隔着 barrier 的两次写入：同一个程序里的 lane 之间有先后，只有不同程序的 lane 之间
+        可能同时写。相关的变量里有程序号时，两个程序号不同就要写不同的地址；与程序号无关时
+        （地址和值在所有程序里都一样，或只随 lane 变）按 differ_for 处理。
+        """
+        grid_names = list(self.ctx.grid)
+        used = set()
+        for a in accesses:
+            used |= set(a.support) if a.support is not None else set(grid_names)
+        pids = [v for v in grid_names if v.startswith("__pid") and v in used]
+        if pids:
+            return " || ".join(f"{v}_1 != {v}_2" for v in pids)
+        return " || ".join(f"{v}_1 != {v}_2" for v in grid_names if v in used) or "false"
+
+
+SCOPE_TEXT = {"lanes": "在不同的 lane 之间", "programs": "仅在不同程序之间"}
+
 
 def build_side_conditions(ctx, inl_paths, graph, lifted=None):
-    """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射})。
+    """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射}, {过程名: 这条旁条件检查什么})。
 
     graph 是并发层建的先后顺序图：不重叠与读写独立只为图上无序的访问对生成（图上有先后的
-    两个访问，比如隔着 barrier，不会同时发生）。lifted 是 barrier 不变式抬升用到的指针
-    （见 concurrency.lift_barrier_invariants）：每个指针在那一段里要单独证一遍覆盖性。
+    两个访问，比如同一个程序里隔着 barrier 的两个访问，不会同时发生）。lifted 是 barrier
+    不变式抬升用到的指针（见 concurrency.lift_barrier_invariants）：每个指针在那一段里要
+    单独证一遍块内覆盖性。
     """
     inl = inl_paths[0]
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
@@ -96,17 +115,27 @@ def build_side_conditions(ctx, inl_paths, graph, lifted=None):
         side_scalars=side_scalars, side_hyps=side_hyps,
         copies=[f"{v}_1: int" for v in grid_names] + [f"{v}_2: int" for v in grid_names],
         differ=" || ".join(f"{v}_1 != {v}_2" for v in grid_names),
+        programs_differ=" || ".join(f"{v}_1 != {v}_2" for v in grid_names
+                                    if v.startswith("__pid")),
         exists=", ".join(f"{v}: int" for v in grid_names))
-    procedures, line_maps = [], {}
-    _disjoint(env, procedures, line_maps)
-    _coverage(env, procedures, line_maps, env.inl_stores, "")
-    _independence(env, procedures, line_maps)
+    procedures, line_maps, labels = [], {}, {}
+    _disjoint(env, procedures, line_maps, labels)
+    _coverage(env, procedures, line_maps, env.inl_stores, labels)
+    _independence(env, procedures, line_maps, labels)
     for info in lifted or []:
+        j = info["barrier"]
+        prefix = f"_seg{info['seg']}" if j == info["seg"] else f"_barrier{j}"
         for ptr in info["ptrs"]:
             stores = [a for a in env.inl_stores
-                      if env.graph.phase_of(a) == info["seg"] and a.ptr == ptr]
-            _coverage(env, procedures, line_maps, stores, f"_seg{info['seg']}")
-    return procedures, line_maps
+                      if env.graph.before(a, j) and a.ptr == ptr]
+            _block_coverage(env, procedures, line_maps, stores, info, prefix, labels)
+    return procedures, line_maps, labels
+
+
+def _unordered_note(ea, eb, scope) -> str:
+    """旁条件过程里的注释：这是图上的哪一对无序访问。"""
+    note = f"  // 图上无序：{ea} 与 {eb}"
+    return note if scope == "lanes" else note + "（仅在不同程序之间）"
 
 
 def _head(env, name):
@@ -115,25 +144,27 @@ def _head(env, name):
             f"  requires {env.ranges('_1')};", f"  requires {env.ranges('_2')};"]
 
 
-def _disjoint(env, procedures, line_maps):
+def _disjoint(env, procedures, line_maps, labels):
     """不重叠：任意两次写入之间（不同路径、不同指针也算），只要来自不同的 (pid, lane)。
 
-    只比较图上无序的写入：barrier 之后的写入看到的是 barrier 之前所有 lane 写完的内存。
+    只比较图上无序且冲突的写入（同种原子操作之间不算冲突）。隔着 barrier 的两次写入在同一个
+    程序里有先后，只有不同程序的 lane 之间才可能同时写：这时只要求两个程序号不同。
     """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for k, a in enumerate(env.inl_stores, 1):
         for k2, b in enumerate(env.inl_stores, 1):
-            if a.kind == "atomic" and b.kind == "atomic":
-                continue   # 原子操作之间允许命中同一个地址
             ea, eb = env.graph.event_of(a), env.graph.event_of(b)
-            if not env.graph.unordered(ea, eb):
-                continue   # 图上这两个访问之间有先后（隔着 barrier），不存在同时写
+            scope = env.graph.conflict_scope(ea, eb)
+            if scope is None:
+                continue   # 图上这两个访问之间有先后，或者不冲突（同种原子操作），不存在同时写
+            differ = env.differ_for(a, b) if scope == "lanes" else env.differ_across_programs(a, b)
             name = f"{kernel.name}_disjoint_{k}" if k == k2 else f"{kernel.name}_disjoint_{k}_{k2}"
+            labels[name] = f"数据竞争检查（写–写）：{ea} 与 {eb} {SCOPE_TEXT[scope]}无序，地址必须不同"
             lines = _head(env, name)
-            lines.append(f"  // 图上无序：{ea} 与 {eb}")
+            lines.append(_unordered_note(ea, eb, scope))
             lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("_1")
                       + env.lane_facts("_2")]
-            lines.append(f"  ensures (({env.differ_for(a, b)}) && ({env.guard(a, '_1')})"
+            lines.append(f"  ensures (({differ}) && ({env.guard(a, '_1')})"
                          f" && ({env.guard(b, '_2')}))"
                          f" ==> ({_rename(a.index, '_1', grid_names)}"
                          f" != {_rename(b.index, '_2', grid_names)});")
@@ -142,11 +173,11 @@ def _disjoint(env, procedures, line_maps):
             line_maps[name] = _all_lines("\n".join(lines), a.line)
 
 
-def _coverage(env, procedures, line_maps, stores, prefix):
+def _coverage(env, procedures, line_maps, stores, labels):
     """覆盖性：按指针合并各条路径上的写入——地址空间里的每个地址至少被其中一次写入覆盖。
 
-    不带 prefix 时是整个内核的覆盖性（各段的写入合在一起）；带 prefix 时只算 stores
-    （某一段的写入），用来支撑 barrier 不变式的抬升。
+    这是整个内核的覆盖性（各段的写入合在一起）；某个 barrier 之前那一段的块内覆盖性见
+    _block_coverage。
     """
     ctx = env.ctx
     kernel, spec, grid, sizes = ctx.kernel, ctx.spec, ctx.grid, ctx.sizes
@@ -155,7 +186,8 @@ def _coverage(env, procedures, line_maps, stores, prefix):
         groups.setdefault(a.ptr, []).append((k, a))
     for ptr, group in groups.items():
         k0, first = group[0]
-        name = f"{kernel.name}{prefix}_cover_{k0}"
+        name = f"{kernel.name}_cover_{k0}"
+        shifted, forms = False, None
         if ptr in ctx.covers:
             addr, cond, free = ctx.covers[ptr]
             hints = {coord: ("expr", spec["tiles"][coord]) if coord in spec["tiles"] else None
@@ -177,10 +209,16 @@ def _coverage(env, procedures, line_maps, stores, prefix):
             tiles = [_tile_offset(a.offset) for _, a in group]
             canonical = all(t is not None and t == tiles[0] and t[1] == 0 for t in tiles)
             hints = {"i": ("tile", tiles[0]) if canonical else None}
+            # 同一个指针写了好几次，偏移是 程序号 * 块长 + lane + 平移（平移各不相同）：
+            # 每个地址给每次写入各取一个见证 lane，不需要存在量词
+            forms = None if canonical else [_linear_offset(a.offset) for _, a in group]
+            shifted = forms is not None and all(f is not None and f[:2] == (0, 0) for f in forms)
         extra = "".join(f", {n}: int" for n in free)
         head = f"procedure {name}({env.side_scalars}{extra})"
         req = [f"  requires {cond};"]
-        if all(hint is not None for hint in hints.values()):
+        if shifted:
+            lines = _coverage_shifted(env, head, req, ptr, addr, group, forms)
+        elif all(hint is not None for hint in hints.values()):
             lines = _coverage_with_witness(env, head, req, ptr, addr, free, hints, group)
         else:
             # 存在量词形式：内核的前条件对范围内每个 (pid, lane) 都成立，并进量词里
@@ -193,6 +231,72 @@ def _coverage(env, procedures, line_maps, stores, prefix):
             lines.append("{ }")
         procedures.append((name, "\n".join(lines)))
         line_maps[name] = _all_lines("\n".join(lines), first.line)
+        labels[name] = f"覆盖性检查：{ptr} 的每个地址都被某个 lane 写到"
+
+
+def _block_coverage(env, procedures, line_maps, stores, info, prefix, labels):
+    """块内覆盖性（某个 barrier 之前的那一段）：每个程序自己的 tile 里，声明范围内的每个
+    地址都被这个程序里的某个 lane 写到。
+
+    barrier 只同步同一个程序里的 lane，抬升 barrier: 不变式时只能依赖本程序写过的地址，
+    所以要单独证这一条。逐个 lane 下标（各 lane 轴取遍块长）证：这个下标对应的地址在声明
+    范围内时，本程序里有一次写入确实写到它。
+    """
+    ctx = env.ctx
+    if not stores:
+        return
+    k0, first = next(enumerate(stores, 1))
+    name = f"{ctx.kernel.name}{prefix}_blockcover_{k0}"
+    pids = sorted(v for v in ctx.grid if v.startswith("__pid"))
+    ranges = " && ".join(f"0 <= {v} && {v} < {ctx.grid[v]}" for v in pids)
+    lines = [f"procedure {name}({env.side_scalars}, {', '.join(f'{v}: int' for v in pids)})",
+             f"  requires {ranges};"]
+    if info.get("guard"):
+        lines.append(f"  requires {info['guard']};")
+    lines += [f"  requires {c};" for c in env.side_hyps]
+    goals = []
+    for item in info["lanes"]:
+        if item["ptr"] != stores[0].ptr or item["cond"] is None:
+            continue
+        witness = item["subst"]
+        per_store = []
+        for a in stores:
+            target = f"{a.index} == {a.ptr} + {item['coord']}"
+            per_store.append(f"(({_substitute(env.guard(a, ''), witness)})"
+                             f" && {_substitute(target, witness)})")
+        written = " || ".join(per_store)
+        lines += [f"  requires ({ranges}) ==> ({_substitute(r, witness)});" for r in ctx.requires]
+        goals.append(f"({item['cond']} ==> ({ranges} && ({written})))")
+    if not goals:
+        return
+    lines += ["{"] + [f"  assert {goal};" for goal in goals] + ["}"]
+    procedures.append((name, "\n".join(lines)))
+    line_maps[name] = _all_lines("\n".join(lines), first.line)
+    labels[name] = (f"块内覆盖性检查：第 {info['barrier'] + 1} 个 barrier 之前 {stores[0].ptr} "
+                    f"在每个程序自己的 tile 内被写满（barrier 不变式的抬升要用）")
+
+
+def _coverage_shifted(env, head, req, ptr, addr, group, forms):
+    """同一个指针写了好几次（偏移是 程序号 * A + lane + 平移）：每个地址 i 给每次写入各取一个
+    见证 lane，断言"至少有一次写入的见证 lane 真的写到 i"。没有量词。"""
+    ctx = env.ctx
+    bound = ctx.grid["__pid0"]
+    decls, setup, goals, facts = [], [], [], []
+    for (k, a), (_pid, _lane, block, shift) in zip(group, forms):
+        pvar, lvar = f"__wp{k}", f"__wl{k}"
+        coord = f"({addr} + {-shift})" if shift < 0 else f"({addr} - {shift})" if shift else addr
+        decls += [f"  var {pvar}: int;", f"  var {lvar}: int;"]
+        setup += [f"  if ({coord} < {bound} * {block}) {{ {pvar} := {coord} div {block}; }}"
+                  f" else {{ {pvar} := {bound} - 1; }}",
+                  f"  {lvar} := {coord} - {pvar} * {block};"]
+        witness = {"__pid0": pvar, "__lane0": lvar}
+        in_range = f"0 <= {pvar} && {pvar} < {bound} && 0 <= {lvar} && {lvar} < {block}"
+        goals.append(f"({in_range} && ({_substitute(env.guard(a, ''), witness)})"
+                     f" && {_substitute(f'{a.index} == {ptr} + ({addr})', witness)})")
+        facts += [f"({in_range}) ==> ({_substitute(r, witness)})" for r in ctx.requires]
+    lines = [head] + req + [f"  requires {c};" for c in env.side_hyps + facts]
+    lines += ["{"] + decls + setup + [f"  assert {' || '.join(goals)};", "}"]
+    return lines
 
 
 def _coverage_with_witness(env, head, req, ptr, addr, free, hints, group):
@@ -246,10 +350,11 @@ def _coverage_with_witness(env, head, req, ptr, addr, free, hints, group):
     return lines
 
 
-def _independence(env, procedures, line_maps):
+def _independence(env, procedures, line_maps, labels):
     """读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取。
 
-    只比较图上无序的读写：隔着 barrier 的写入发生在读取之前，是有意的数据传递。
+    只比较图上无序的读写：同一个程序里隔着 barrier 的写入发生在读取之前，是有意的数据
+    传递；不同程序的写入没有先后，要证地址不同。
     """
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for li, l in enumerate(env.inl_loads, 1):
@@ -257,14 +362,17 @@ def _independence(env, procedures, line_maps):
             if l.kind == "atomic" and a.kind == "atomic":
                 continue
             el, ea = env.graph.event_of(l), env.graph.event_of(a)
-            if not env.graph.unordered(el, ea):
+            scope = env.graph.conflict_scope(el, ea)
+            if scope is None:
                 continue
+            differ = env.differ if scope == "lanes" else env.programs_differ
             name = f"{kernel.name}_indep_{li}_{k}"
+            labels[name] = f"数据竞争检查（读–写）：{el} 与 {ea} {SCOPE_TEXT[scope]}无序，地址必须不同"
             lines = _head(env, name)
-            lines.append(f"  // 图上无序：{el} 与 {ea}")
+            lines.append(_unordered_note(el, ea, scope))
             lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("_1")
                       + env.lane_facts("_2")]
-            lines.append(f"  ensures (({env.differ}) && ({env.guard(l, '_1')})"
+            lines.append(f"  ensures (({differ}) && ({env.guard(l, '_1')})"
                          f" && ({env.guard(a, '_2')}))"
                          f" ==> ({_rename(l.index, '_1', grid_names)}"
                          f" != {_rename(a.index, '_2', grid_names)});")

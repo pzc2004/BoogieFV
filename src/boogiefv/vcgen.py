@@ -13,6 +13,8 @@ while 后面写了 decreases e，就再加两条 VC 证明终止（见 _variant_
   wp(call r := f(a), Q) = Pre_f[a]
       ∧ ∀ 被修改的全局变量', 返回值' ::
           (Post_f[a, 全局'/全局, 返回'/返回] ⇒ Q[全局'/全局, r/返回])
+递归（直接或间接）过程必须写 decreases：递归调用处再加一条 VC——上下文 ∧ 本过程的前条件 ∧
+被调用过程的前条件（按实参）⇒ 被调用过程的度量（按实参）< 本过程的度量。
 ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在入口处给这些变量拍快照，
 调用方则把 old(e) 换成调用前的 e。
 
@@ -27,7 +29,7 @@ from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, Bool
                         Program,
                         Quantifier,
                         Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
-                        names_expr, subst, subst_bool)
+                        names_expr, subst, subst_bool, subst_expr)
 
 
 @dataclass
@@ -45,6 +47,35 @@ class VC:
 class Context:
     decls: dict
     procs: dict
+    proc: object = None       # 正在生成 VC 的过程
+    recursive: dict = None    # 过程名 -> 它里面属于递归（直接或间接）的调用
+
+
+def recursive_calls(procs: dict) -> dict:
+    """每个过程里属于递归的调用（直接或间接）：{过程名: {被调用过程名}}。"""
+    calls = {name: set() for name in procs}
+    for name, proc in procs.items():
+        stack = list(proc.body)
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, Call):
+                calls[name].add(stmt.name)
+            elif isinstance(stmt, If):
+                stack += stmt.then_body + stmt.else_body
+            elif isinstance(stmt, While):
+                stack += stmt.body
+
+    def reaches(source, target):
+        seen, todo = set(), [source]
+        while todo:
+            for callee in calls[todo.pop()]:
+                if callee not in seen:
+                    seen.add(callee)
+                    todo.append(callee)
+        return target in seen
+
+    return {name: {callee for callee in callees if callee == name or reaches(callee, name)}
+            for name, callees in calls.items()}
 
 
 def _and(*parts):
@@ -103,7 +134,7 @@ def wp(stmt, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
             _variant_vcs(stmt, vcs, ctx, start)
         return stmt.inv
     if isinstance(stmt, Call):
-        return wp_call(stmt, post, ctx)
+        return wp_call(stmt, post, vcs, ctx, path)
     raise TypeError(f"未知语句节点: {stmt!r}")
 
 
@@ -134,7 +165,7 @@ def _variant_vcs(stmt: While, vcs: list, ctx: Context, start: BExpr) -> None:
             vcs.append(vc)
 
 
-def wp_call(stmt: Call, post: BExpr, ctx: Context) -> BExpr:
+def wp_call(stmt: Call, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
     callee = ctx.procs[stmt.name]
     pre, callee_post = callee.requires, callee.ensures
     for (pname, pty), arg in zip(callee.params, stmt.args):
@@ -142,6 +173,15 @@ def wp_call(stmt: Call, post: BExpr, ctx: Context) -> BExpr:
             pre, callee_post = subst_bool(pre, pname, arg), subst_bool(callee_post, pname, arg)
         else:
             pre, callee_post = subst(pre, pname, arg), subst(callee_post, pname, arg)
+    if ctx.proc is not None and stmt.name in (ctx.recursive or {}).get(ctx.proc.name, ()):
+        # 递归调用（直接或间接）：被调用过程的度量按实参算，必须小于本过程的度量。
+        # 上下文 path、本过程的前条件与被调用过程的前条件（按实参）成立时要求它。
+        measure = callee.decreases
+        for (pname, _pty), arg in zip(callee.params, stmt.args):
+            measure = subst_expr(measure, pname, arg)
+        vcs.append(VC("decreases", f"递归调用 {stmt.name} 的度量严格下降",
+                      Imp(_and(path, ctx.proc.requires, pre),
+                          Cmp("<", measure, ctx.proc.decreases)), stmt.line))
     # 调用之后的状态：被修改的全局变量和返回值各取一个新名字
     avoid = names_bexpr(pre) | names_bexpr(callee_post) | names_bexpr(post) | set(ctx.decls)
     fresh = {}
@@ -183,6 +223,8 @@ def _rename(b: BExpr, mapping: dict) -> BExpr:
         bound = {name for name, _ in b.vars}
         return Quantifier(b.kind, b.vars,
                           _rename(b.body, {k: v for k, v in mapping.items() if k not in bound}))
+    if isinstance(b, FuncApp):
+        return FuncApp(b.name, [_rename_expr(arg, mapping) for arg in b.args])
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -239,6 +281,8 @@ def _old_names(b: BExpr) -> set:
             walk(node.operand)
         elif isinstance(node, Quantifier):
             walk(node.body)
+        elif isinstance(node, FuncApp):
+            collect(node)
 
     walk(b)
     return out
@@ -284,6 +328,8 @@ def _replace_old(b: BExpr, snaps: dict) -> BExpr:
         return Not(_replace_old(b.operand, snaps))
     if isinstance(b, Quantifier):
         return Quantifier(b.kind, b.vars, _replace_old(b.body, snaps))
+    if isinstance(b, FuncApp):
+        return FuncApp(b.name, [_replace_old_expr(arg, snaps) for arg in b.args])
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -393,10 +439,11 @@ def split_vc(vc: VC) -> list:
 def generate_vcs(program: Program) -> list:
     procs = {p.name: p for p in program.procedures}
     named = len(program.procedures) > 1
+    recursive = recursive_calls(procs)
     vcs = []
     for proc in program.procedures:
         decls = dict(program.decls)
-        ctx = Context(decls, procs)
+        ctx = Context(decls, procs, proc, recursive)
         ensures, body = proc.ensures, proc.body
         old_names = sorted(_old_names(ensures))
         if old_names:

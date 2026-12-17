@@ -29,6 +29,10 @@ class TestExplore(unittest.TestCase):
         self.stencil = {"args": {"n_elements": 4}, "grid": {"n_programs0": 1},
                         "buffers": {"x_ptr": {"base": 0, "size": 5, "init": [1, 2, 4, 8, 16]},
                                     "out_ptr": {"base": 100, "size": 4}}}
+        self.two_phase = {"args": {"n_elements": 8}, "grid": {"n_programs0": 2},
+                          "buffers": {"x_ptr": {"base": 0, "size": 8, "init": "iota"},
+                                      "s_ptr": {"base": 100, "size": 8},
+                                      "out_ptr": {"base": 200, "size": 8}}}
 
     def test_lost_update_is_found(self):
         """两个 lane 都命中下标 0：穷举得到 1、2、3 三种结果。"""
@@ -54,12 +58,9 @@ class TestExplore(unittest.TestCase):
         self.assertEqual(values(ex, 200, 2), [(11, 22)])
 
     def test_barrier_makes_the_outcome_unique(self):
-        """有 barrier：第二段读到的总是邻居写完的值，只有一种结果；没有 barrier：读到旧值，结果有两种。"""
-        trigger = {"args": {"n_elements": 8}, "grid": {"n_programs0": 2},
-                   "buffers": {"x_ptr": {"base": 0, "size": 8, "init": "iota"},
-                               "s_ptr": {"base": 100, "size": 8},
-                               "out_ptr": {"base": 200, "size": 8}}}
-        lanes = [[0, 0], [0, 1]]
+        """同一个程序里：有 barrier 时第二段读到的总是邻居写完的值，只有一种结果；
+        没有 barrier：读到旧值，结果有两种。"""
+        trigger, lanes = self.two_phase, [[0, 0], [0, 1]]
         ex = explore_triton(read(TRITON, "two_phase.py"), trigger, lanes=lanes)
         self.assertTrue(ex.complete)
         self.assertEqual(ex.executions, 1)
@@ -67,6 +68,16 @@ class TestExplore(unittest.TestCase):
         self.assertEqual(values(ex, 200, 2, "mem1"), [(1, 0)])
         ex = explore_triton(read(TRITON, "two_phase_bug.py"), trigger, lanes=lanes)
         self.assertEqual(values(ex, 200, 2, "mem"), [(0, 0), (1, 0)])
+
+    def test_barrier_does_not_synchronize_programs(self):
+        """barrier 只同步同一个程序里的 lane：两个程序互相读对方写的地址，谁先跑完谁先读，
+        结果有两种。"""
+        source = read(TRITON, "two_phase.py").replace(
+            "y = tl.load(s_ptr + pid * BLOCK + (lane + 1) % BLOCK, mask=mask)",
+            "y = tl.load(s_ptr + (1 - pid) * BLOCK + lane, mask=mask)")
+        ex = explore_triton(source, self.two_phase, lanes=[[0, 0], [1, 0]])
+        self.assertTrue(ex.complete)
+        self.assertEqual(values(ex, 200, 2, "mem1"), [(0, 0), (4, 0)])
 
     def test_order_dependent_writes(self):
         trigger = {"args": {"M": 200}, "grid": {"n_programs0": 4},

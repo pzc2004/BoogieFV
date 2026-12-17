@@ -17,7 +17,7 @@ import struct
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BinOp, BitsEq, BoolAssign, BoolLit,
+from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, BitsEq, BoolAssign, BoolLit,
                         BoolVar, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
                         Num, Old, Or, Quantifier, Select, Skip, Store, Var, VarDecl, While,
                         split_map_type)
@@ -155,6 +155,8 @@ def bexpr_text(b) -> str:
         return "true" if b.value else "false"
     if isinstance(b, BoolVar):
         return b.name
+    if isinstance(b, FuncApp):
+        return f"{b.name}({', '.join(expr_text(a) for a in b.args)})"
     if isinstance(b, Cmp):
         return f"{expr_text(b.left)} {b.op} {expr_text(b.right)}"
     if isinstance(b, FloatPred):
@@ -187,6 +189,7 @@ class Interpreter:
         self.steps = 0
         self.line = 0        # 当前语句的行号
         self.quiet = False   # 正在检查规约：检查本身不算一次访存，不让出
+        self.copies = []     # 这一步里做过的整张内存图的复制：[(目标图, 源图)]
 
     def run(self, proc, args: dict, requires_env: dict = None) -> Outcome:
         """一次执行到底。requires_env 给出时，前条件在这个环境里检查。"""
@@ -246,11 +249,15 @@ class Interpreter:
         if isinstance(s, Skip):
             return
         if isinstance(s, Barrier):
-            # 同步点：让出，等所有 lane 都走到这里再继续（调度器负责）
+            # 同步点：让出，等同一个程序（block）里的 lane 都走到这里再继续（调度器负责）
             yield ("barrier", None, None)
             return
         if isinstance(s, Assign):
             env[s.var] = yield from self._expr(s.expr, env, old)
+            if isinstance(s.expr, Var) and isinstance(env.get(s.var), Map):
+                # 整张内存图的复制（barrier 之前接上下一段的图；分支、循环结束时并回上一张图）：
+                # 记下来，调度器据此知道这个 lane 现在用哪张图
+                self.copies.append((s.var, s.expr.name))
             return
         if isinstance(s, BoolAssign):
             env[s.var] = yield from self._bexpr(s.cond, env, old)
@@ -364,7 +371,7 @@ class Interpreter:
             branch = e.then if (yield from self._bexpr(e.cond, env, old)) else e.else_
             return (yield from self._expr(branch, env, old))
         if isinstance(e, FuncApp):
-            raise Unsupported(f"未解释函数 {e.name}")
+            return (yield from self._apply(e, env, old))
         raise Unsupported(f"无法解释的表达式 {e!r}")
 
     @staticmethod
@@ -393,6 +400,18 @@ class Interpreter:
             return a - b * _div(a, b)
         raise Unsupported(f"未知的运算符 {op}")
 
+    def _apply(self, app, env, old):
+        """函数应用：有函数体的按定义求值，未解释函数没有具体含义。"""
+        decl = self.program.functions.get(app.name)
+        if decl is None or decl.body is None:
+            raise Unsupported(f"未解释函数 {app.name}")
+        frame = dict(env)
+        for (pname, _), arg in zip(decl.params, app.args):
+            frame[pname] = yield from self._expr(arg, env, old)
+        if isinstance(decl.body, BExpr):
+            return (yield from self._bexpr(decl.body, frame, old))
+        return (yield from self._expr(decl.body, frame, old))
+
     def _bexpr(self, b, env, old):
         if isinstance(b, BoolLit):
             return b.value
@@ -401,6 +420,8 @@ class Interpreter:
             if not isinstance(value, bool):
                 raise Unsupported(f"布尔变量 {b.name} 没有取值")
             return value
+        if isinstance(b, FuncApp):
+            return (yield from self._apply(b, env, old))
         if isinstance(b, Cmp):
             a = yield from self._expr(b.left, env, old)
             c = yield from self._expr(b.right, env, old)
@@ -431,8 +452,48 @@ class Interpreter:
         if isinstance(b, Not):
             return not (yield from self._bexpr(b.operand, env, old))
         if isinstance(b, Quantifier):
-            raise Unsupported("量词")
+            return (yield from self._quantifier(b, env, old))
         raise Unsupported(f"无法解释的布尔表达式 {b!r}")
+
+    QUANTIFIER_LIMIT = 100000
+
+    def _quantifier(self, b, env, old):
+        """有界量词逐个求值：forall i: int :: lo <= i && i < hi ==> P 与
+        exists i: int :: lo <= i && i < hi && P。
+
+        多个绑定变量、界不是具体整数、范围太大或不是这种形状的量词解释不了（Unsupported）。
+        """
+        if len(b.vars) != 1 or b.vars[0][1] != "int":
+            raise Unsupported("量词")
+        name = b.vars[0][0]
+        if b.kind == "forall" and isinstance(b.body, Imp):
+            guard, inner = b.body.left, b.body.right
+        elif b.kind == "exists" and isinstance(b.body, And):
+            guard, inner = b.body.left, b.body.right
+        else:
+            raise Unsupported("量词")
+        if not (isinstance(guard, And) and isinstance(guard.left, Cmp) and isinstance(guard.right, Cmp)
+                and guard.left.op == "<=" and guard.right.op == "<"
+                and isinstance(guard.left.right, Var) and guard.left.right.name == name
+                and isinstance(guard.right.left, Var) and guard.right.left.name == name):
+            raise Unsupported("量词")
+        lo = yield from self._expr(guard.left.left, env, old)
+        hi = yield from self._expr(guard.right.right, env, old)
+        if not (isinstance(lo, int) and isinstance(hi, int)) or hi - lo > self.QUANTIFIER_LIMIT:
+            raise Unsupported("量词")
+        saved = env.get(name)
+        try:
+            for value in range(lo, hi):
+                env[name] = value
+                result = yield from self._bexpr(inner, env, old)
+                if result != (b.kind == "forall"):
+                    return result
+        finally:
+            if saved is None:
+                env.pop(name, None)
+            else:
+                env[name] = saved
+        return b.kind == "forall"
 
 
 def run_text(text: str, args: dict, proc: str = None, step_limit: int = 200000) -> Outcome:

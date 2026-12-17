@@ -2,17 +2,21 @@
 
 schedule.py 按固定的三种调度各跑一遍；这里反过来：把每个 lane 当成协程，每次访存之前
 都可以让给别的 lane，用动态偏序约简（DPOR，Flanagan & Godefroid 2005）只探索可能产生
-不同结果的交错。两次访存"相关"当且仅当它们访问同一张图的同一个地址、且至少一个是写：
-无关的两次访存谁先谁后不影响结果，所以只探索一种顺序。
+不同结果的交错。两次访存"相关"当且仅当它们访问同一个地址、且至少一个是写：无关的两次访存谁先谁后
+不影响结果，所以只探索一种顺序。带 barrier 的内核各段各用一张图（mem0 / mem1 …），它们是
+同一块内存在不同时刻的样子，所以跨段的访存也算相关；快照与视图（mem{k}__old、mem{k}_r）
+是每个程序自己看到的旧值，不算。
 
 这是无状态模型检测：每条要探索的执行都从头重放一遍，所以规模只能很小（几个 lane、
 每条 lane 几次访存）。它回答"可能发生什么"，和验证器回答的"一定不会发生什么"互补：
 验证器证明没有冲突访问；穷举把剩下的可能列出来，比如原子操作的返回值到底有几种。
 """
+import re
 from dataclasses import dataclass, field
 
 from .interp import Map, StepLimit, Unsupported
-from .schedule import _Lane, _lane_args, _open_barrier, _parse_unit, _prepare, _units
+from .schedule import (_Lane, _lane_args, _open_barrier, _parse_unit, _prepare, _units,
+                      observable)
 
 DEFAULT_LANES = 4
 
@@ -29,12 +33,15 @@ class Exploration:
 
 
 def _dependent(a, b) -> bool:
-    """两次访存是否相关：同一张图的同一个地址，且至少一个是写。"""
-    return a[1] == b[1] and a[2] == b[2] and "store" in (a[0], b[0])
+    """两次访存是否相关：同一个地址，且至少一个是写。"""
+    live = lambda name: re.fullmatch(r"memf?\d*", name)   # noqa: E731
+    return (live(a[1]) and live(b[1]) and a[2] == b[2] and "store" in (a[0], b[0]))
 
 
 def state_key(state: dict):
-    """最终状态的去重键。"""
+    """最终状态的去重键（各段的快照、视图和入口内存不算，见 schedule.observable）。"""
+    state = observable(state)
+
     def freeze(value):
         if isinstance(value, Map):
             return ("map", value.value_type, repr(value.default),
@@ -73,15 +80,20 @@ def explore_triton(source: str, trigger: dict, lanes=None, max_explored: int = 2
             lane.blocked = True
 
     def open_barriers(active, memory):
-        """所有还没结束的 lane 都停在 barrier 上时打开它，并让每个 lane 走到下一段的第一次访存之前
-        （这一步没有任何内存效果）。"""
+        """同一个程序的 lane 都停在 barrier 上时打开它（别的程序不受影响），并让这些 lane 走到
+        下一段的第一次访存之前（这一步没有任何内存效果）。"""
         while True:
-            remaining = [lane for lane in active if not lane.done]
-            if not remaining or not all(lane.blocked for lane in remaining):
+            groups = {}
+            for lane in active:
+                if not lane.done:
+                    groups.setdefault((lane.kernel, lane.unit[0], lane.unit[2]), []).append(lane)
+            waiting = [group for group in groups.values() if all(lane.blocked for lane in group)]
+            if not waiting:
                 return
-            _open_barrier(remaining, memory)
-            for lane in remaining:
-                advance(lane, memory)
+            for group in waiting:
+                _open_barrier(group, memory)
+                for lane in group:
+                    advance(lane, memory)
 
     def replay(seq):
         """从头重放一条执行前缀。返回 (各 lane, 内存, 沿途每个前缀之后各 lane 停在哪个访存前)。"""
@@ -135,6 +147,8 @@ def explore_triton(source: str, trigger: dict, lanes=None, max_explored: int = 2
                 break
             t = min(todo)
             done.setdefault(seq, set()).add(t)
+            if t not in enabled:
+                continue   # 这个 lane 此刻停在自己的 barrier 上（或者已经结束），排不到它
             child = seq + (t,)
             explore(child)
             if not result.complete:

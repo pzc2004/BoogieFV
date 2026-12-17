@@ -68,6 +68,25 @@ class TestPythonFeatures(unittest.TestCase):
         self.assertIn("assert 不成立", failed(report)[0].vc.description)
         self.assertEqual(failed(report)[0].vc.line, 6)   # assert x > 0 那一行
 
+    def test_min_max_abs(self):
+        self.assertEqual(verify(fn("return max(abs(x), 0)", ["ensures: result >= 0"])).status, "PASS")
+        self.assertEqual(verify(fn("return min(x, 3)", ["ensures: result <= 3"])).status, "PASS")
+        self.assertEqual(verify(fn("return abs(x)", ["ensures: result > 0"])).status, "FAIL")
+
+    def test_min_max_abs_in_specs(self):
+        good = fn("return abs(x)", ["requires: x >= -5 and x <= 5",
+                                    "ensures: result == abs(x) and result <= 5"])
+        self.assertEqual(verify(good).status, "PASS")
+        bad = fn("return abs(x)", ["requires: x >= -5 and x <= 5", "ensures: result == -abs(x)"])
+        self.assertEqual(verify(bad).status, "FAIL")
+
+    def test_chained_and_tuple_assignment(self):
+        """a = b = e 与 a, b = b, a：先求值右边，再从左到右赋值。"""
+        good = fn("a = b = x\nc, d = b, a\nreturn c - d", ["ensures: result == 0"])
+        self.assertEqual(verify(good).status, "PASS")
+        bad = fn("a, b = x, x + 1\nreturn a - b", ["ensures: result == 0"])
+        self.assertEqual(verify(bad).status, "FAIL")
+
     def test_overflow_check(self):
         body = "return x * 2"
         report = verify(fn(body, ["overflow: int32", "ensures: result >= 0"]))
@@ -201,7 +220,7 @@ class TestPythonRejects(unittest.TestCase):
             "列表别名": fn("b = a\nreturn len(b)", params="a: list[int]"),
             "列表参与算术": fn("return a + 1", params="a: list[int]"),
             "下标在非列表上": fn("return x[0]"),
-            "多重赋值": fn("a, b = 1, 2\nreturn a"),
+            "元组赋值个数不等": fn("a, b = 1, 2, 3\nreturn a"),
             "中途 return": fn("if x > 0:\n    return 1\nreturn 0"),
             "if 结尾只有一个分支 return": fn("if x > 0:\n    return 1\nelse:\n    return 0\nreturn x"),
             "break": fn("while x > 0:\n    break\nreturn x"),

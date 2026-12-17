@@ -54,10 +54,11 @@ def find_kernels(tree) -> list:
             and any(_is_triton_jit(d) for d in n.decorator_list)]
 
 
-def _barrier_calls(kernel) -> int:
-    """内核里 tl.debug_barrier() 出现了几次。"""
-    return sum(1 for n in ast.walk(kernel)
-               if isinstance(n, ast.Call) and _func_name(n.func) == "tl.debug_barrier")
+def _barrier_calls(kernel) -> list:
+    """内核里 tl.debug_barrier() 的调用节点，按源码顺序。"""
+    calls = [n for n in ast.walk(kernel)
+             if isinstance(n, ast.Call) and _func_name(n.func) == "tl.debug_barrier"]
+    return sorted(calls, key=lambda n: (n.lineno, n.col_offset))
 
 
 def find_kernel(tree) -> ast.FunctionDef:
@@ -68,10 +69,13 @@ def find_kernel(tree) -> ast.FunctionDef:
 
 
 def _uses_two_d(kernel) -> bool:
-    """内核里出现了带下标的 tl.arange（[:, None] / [None, :]）就算二维。"""
+    """内核里出现了 [:, None] / [None, :] 这样的补维下标就算二维（补维的对象可以是
+    tl.arange，也可以是 (k + tl.arange(0, BK)) 这样的一维 tile 表达式）。"""
     for node in ast.walk(kernel):
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call) \
-                and _func_name(node.value.func) == "tl.arange":
+        if not isinstance(node, ast.Subscript) or not isinstance(node.slice, ast.Tuple):
+            continue
+        first, second = node.slice.elts
+        if (_is_full_slice(first) and _is_none(second)) or (_is_none(first) and _is_full_slice(second)):
             return True
     return False
 
@@ -115,8 +119,11 @@ def _broadcast(a: tuple, b: tuple) -> tuple:
     return tuple(out)
 
 
-def _loop_header(node):
-    """for k in range(lo, hi, step) -> (变量名, 下界节点, 上界节点, 步长)。步长必须是正整数常量。"""
+def _loop_header(node, consts=None):
+    """for k in range(lo, hi, step) -> (变量名, 下界节点, 上界节点, 步长)。
+
+    步长必须是正整数常量：字面量，或 tl.constexpr 参数（consts 给出取值）。
+    """
     if node.orelse:
         raise TritonError("for 不支持 else")
     if not isinstance(node.target, ast.Name):
@@ -133,10 +140,14 @@ def _loop_header(node):
         lo, hi, step = args[0], args[1], args[2]
     else:
         raise TritonError("range 最多三个参数")
-    if not (isinstance(step, ast.Constant) and isinstance(step.value, int)
-            and not isinstance(step.value, bool) and step.value > 0):
-        raise TritonError("range 的步长必须是正整数常量")
-    return node.target.id, lo, hi, step.value
+    if isinstance(step, ast.Constant) and isinstance(step.value, int) \
+            and not isinstance(step.value, bool) and step.value > 0:
+        return node.target.id, lo, hi, step.value
+    if consts is not None and isinstance(step, ast.Name):
+        value = consts.get(step.id)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return node.target.id, lo, hi, value
+    raise TritonError("range 的步长必须是正整数常量")
 
 
 def _assigned_names(stmts):
@@ -251,6 +262,58 @@ def _tile_offset(expr: str):
     if m:
         return int(m.group(1)), None, int(m.group(2))
     return None
+
+
+def _linear_offset(expr: str):
+    """把偏移表达式拆成 (程序号所在轴, lane 所在轴, 块长, 平移)：
+    <程序号> * <块长> + <lane 下标> + <整数常量>。不是这种线性形式时返回 None。
+
+    与 _tile_offset 相比，多认一个常数平移（同一个指针写两次、第二次的地址整体偏移一段）。
+    """
+    from ..ast_nodes import BinOp, Num, Var
+    from ..boogie_parser import BoogieParser
+    from ..parser import ParseError
+    try:
+        node = BoogieParser(expr).parse_aexpr()
+    except ParseError:
+        return None
+
+    def linear(n):
+        """(变量系数, 常数项)；非线性（变量乘变量、div、mod）时返回 None。"""
+        if isinstance(n, Num):
+            return {}, n.value
+        if isinstance(n, Var):
+            return {n.name: 1}, 0
+        if isinstance(n, BinOp):
+            left, right = linear(n.left), linear(n.right)
+            if left is None or right is None:
+                return None
+            (lv, lc), (rv, rc) = left, right
+            if n.op == "+":
+                return {**lv, **{k: lv.get(k, 0) + v for k, v in rv.items()}}, lc + rc
+            if n.op == "-":
+                return {**lv, **{k: lv.get(k, 0) - v for k, v in rv.items()}}, lc - rc
+            if n.op == "*":
+                if not lv:
+                    return {k: v * lc for k, v in rv.items()}, rc * lc
+                if not rv:
+                    return {k: v * rc for k, v in lv.items()}, lc * rc
+        return None
+
+    result = linear(node)
+    if result is None:
+        return None
+    coeffs, const = result
+    lanes = [name for name, c in coeffs.items() if re.fullmatch(r"__lane\d", name) and c == 1]
+    pids = [(name, c) for name, c in coeffs.items() if re.fullmatch(r"__pid\d", name)]
+    if len(lanes) != 1 or len(pids) != 1 or len(coeffs) != 2:
+        return None
+    (pid_name, block), = pids
+    if not isinstance(block, int) or isinstance(block, bool) or block <= 0:
+        return None
+    if not isinstance(const, int) or isinstance(const, bool):
+        return None
+    return int(pid_name[-1]), int(lanes[0][-1]), block, const
 
 
 def _substitute(expr: str, mapping: dict) -> str:

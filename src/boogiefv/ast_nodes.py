@@ -230,14 +230,17 @@ class Procedure:
     modifies: list = field(default_factory=list)    # 可能修改的全局变量
     body: list = field(default_factory=list)
     line: int = 0
+    decreases: object = None                        # decreases e：递归过程必须写的终止度量（int 表达式）
 
 
 @dataclass
 class FuncDecl:
-    """未解释函数的声明：function f(x: int, m: [int]int): int;"""
+    """函数的声明：function f(x: int, m: [int]int): int;（未解释函数，含义由 axiom 给出）
+    或 function f(x: int): int { x + 1 }（函数定义，按宏展开）。"""
     name: str
     params: list = field(default_factory=list)      # [(参数名, 类型)]
     ret: str = "int"
+    body: object = None                             # 函数定义体（Expr 或 BExpr）；None 表示未解释函数
 
 
 @dataclass
@@ -316,6 +319,11 @@ def free_vars(b: BExpr) -> set:
         return free_vars(b.operand)
     if isinstance(b, Quantifier):
         return free_vars(b.body) - {name for name, _ in b.vars}
+    if isinstance(b, FuncApp):
+        out = set()
+        for arg in b.args:
+            out |= names_expr(arg)
+        return out
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -410,6 +418,8 @@ def rename_bound(b: BExpr, name: str, fresh: str) -> BExpr:
         if any(n == name for n, _ in b.vars):
             return b
         return Quantifier(b.kind, b.vars, rename_bound(b.body, name, fresh))
+    if isinstance(b, FuncApp):
+        return FuncApp(b.name, [rename_expr(arg, name, fresh) for arg in b.args])
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -455,6 +465,8 @@ def subst(b: BExpr, var: str, replacement: Expr) -> BExpr:
     if isinstance(b, Quantifier):
         return _subst_quantifier(b, var, names_expr(replacement),
                                  lambda body: subst(body, var, replacement))
+    if isinstance(b, FuncApp):
+        return FuncApp(b.name, [subst_expr(arg, var, replacement) for arg in b.args])
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
@@ -498,6 +510,8 @@ def subst_bool(b: BExpr, var: str, cond: BExpr) -> BExpr:
     if isinstance(b, Quantifier):
         return _subst_quantifier(b, var, free_vars(cond),
                                  lambda body: subst_bool(body, var, cond))
+    if isinstance(b, FuncApp):
+        return FuncApp(b.name, [_subst_bool_expr(arg, var, cond) for arg in b.args])
     raise TypeError(f"未知布尔节点: {b!r}")
 
 

@@ -175,7 +175,7 @@ class FunctionTranslator:
 
     def _call_value(self, node):
         fname = _func_name(node.func)
-        if self.cond_mode and fname not in ("len", "old", "sum"):
+        if self.cond_mode and fname not in ("len", "old", "sum", "min", "max", "abs"):
             # while 的条件文本在循环头里每轮重新求值，但读内存和函数调用会被提升成循环前的一条语句，
             # 只求值一次，语义不对；请把它们放进循环体
             raise PythonError("while 的条件里不能读内存或调用函数（它们每轮都要重新求值）："
@@ -203,6 +203,8 @@ class FunctionTranslator:
             self.used_sums = True
             self.loop_sums.append((name, lo, hi))
             return f"{SUM_NAMES['int'][0]}({name}, {lo}, {hi})", "int"
+        if fname in ("min", "max", "abs"):
+            return self._builtin_math(fname, node)
         if not isinstance(node.func, ast.Name):
             raise PythonError(f"不支持的方法调用 {ast.dump(node.func)}")
         info = self.functions.get(node.func.id)
@@ -218,6 +220,38 @@ class FunctionTranslator:
         self.emit(f"call {tmp} := {info.name}({', '.join(args)});")
         self.env[tmp] = info.ret
         return tmp, info.ret
+
+    def _builtin_math(self, fname, node):
+        """min(a, b) / max(a, b) / abs(x)：ite 表达式。
+
+        代码里先把参数求值到临时变量；规约和循环条件里要求参数不读内存、不调用函数，直接内联。
+        """
+        arity = 1 if fname == "abs" else 2
+        if node.keywords or len(node.args) != arity:
+            raise PythonError(f"{fname} 需要 {arity} 个整数参数（不支持关键字参数）")
+        if any(self.is_bool(arg) for arg in node.args):
+            raise PythonError(f"{fname} 的参数必须是整数")
+        if self.spec_mode or self.cond_mode:
+            if not all(_pure(arg) for arg in node.args):
+                raise PythonError(f"{fname} 在规约或循环条件里只能用于不读内存、不调用函数的表达式")
+            texts = [self.arith(arg)[0] for arg in node.args]
+        else:
+            texts = []
+            for arg in node.args:
+                text, _ = self.arith(arg)
+                tmp = self.fresh()
+                self.declare(tmp, "int")
+                self.env[tmp] = "int"
+                self.emit(f"{tmp} := {text};")
+                self.trace.append(("assign", tmp, text, "int"))
+                texts.append(tmp)
+        if fname == "abs":
+            result = f"ite(({texts[0]} < 0), (-{texts[0]}), {texts[0]})"
+        else:
+            op = "<" if fname == "min" else ">"
+            result = f"ite(({texts[0]} {op} {texts[1]}), {texts[0]}, {texts[1]})"
+        self.check_range(result)
+        return result, "int"
 
     def _call_args(self, info, node) -> list:
         if node.keywords:
@@ -345,9 +379,13 @@ class FunctionTranslator:
 
     def _assign(self, node):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        if len(targets) != 1:
-            raise PythonError("不支持多重赋值")
+        if isinstance(node, ast.Assign) and len(targets) > 1:
+            return self._assign_each(targets, node.value)         # a = b = e：一个值，逐个目标
         target = targets[0]
+        if isinstance(target, ast.Tuple) and isinstance(node, ast.Assign):
+            if not isinstance(node.value, ast.Tuple):
+                raise PythonError("元组赋值右边也必须是元组（如 a, b = b, a）")
+            return self._assign_each(target.elts, node.value.elts)   # a, b = e1, e2
         if isinstance(target, ast.Name):
             declared = annotation_type(node.annotation) if isinstance(node, ast.AnnAssign) else None
             if declared is None and isinstance(node, ast.AnnAssign):
@@ -356,6 +394,38 @@ class FunctionTranslator:
         if isinstance(target, ast.Subscript) and isinstance(node, ast.Assign):
             return self._assign_index(target, node.value)
         raise PythonError("只支持给单个变量或列表元素赋值")
+
+    def _assign_each(self, targets, values):
+        """a = b = e 与 a, b = e1, e2：先把右边的每个值求值到临时变量，再从左到右逐个赋值
+        （Python 先求值右边；a, b = b, a 不会互相覆盖）。values 是单个表达式时表示链式赋值。"""
+        single = not isinstance(values, list)
+        if single:
+            values = [values]
+        elif len(values) != len(targets):
+            raise PythonError(f"赋值左右两边的个数不一致：{len(targets)} 个目标，{len(values)} 个值")
+        temps = []
+        for value in values:
+            if isinstance(value, ast.List):
+                raise PythonError("列表不能放在多重赋值或元组赋值的右边")
+            if self.is_bool(value):
+                ty, text = "bool", self.boolean(value)
+            else:
+                ty, text = "int", self.arith(value)[0]
+            tmp = self.fresh()
+            self.declare(tmp, ty)
+            self.env[tmp] = ty
+            self.emit(f"{tmp} := {text};")
+            self.trace.append(("assign", tmp, text, "flag" if ty == "bool" else "int"))
+            temps.append(tmp)
+        if single:
+            temps = temps * len(targets)
+        for target, tmp in zip(targets, temps):
+            if isinstance(target, ast.Name):
+                self._assign_name(target.id, ast.Name(id=tmp), None)
+            elif isinstance(target, ast.Subscript):
+                self._assign_index(target, ast.Name(id=tmp))
+            else:
+                raise PythonError("只支持给单个变量或列表元素赋值")
 
     def _assign_name(self, name, value, declared):
         if name == "result":
@@ -583,3 +653,7 @@ class FunctionTranslator:
             return
         raise PythonError(f"不支持的语句调用 {ast.dump(call.func)}")
 
+
+def _pure(node) -> bool:
+    """表达式里没有读内存（下标）和函数调用。"""
+    return not any(isinstance(n, (ast.Call, ast.Subscript)) for n in ast.walk(node))

@@ -108,6 +108,9 @@ def assigned_names(stmts) -> list:
             add(t.id)
         elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
             add(t.value.id)
+        elif isinstance(t, ast.Tuple):
+            for elt in t.elts:
+                target_names(elt)
         else:
             raise PythonError("只支持给单个变量或列表元素赋值")
 

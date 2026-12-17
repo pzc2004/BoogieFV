@@ -20,6 +20,7 @@ class Access:
     support: frozenset = None   # 这次写入依赖哪些 (pid, lane) 变量；None 表示全都依赖
     value: str = ""             # 写入的值（原子加用），内联文本
     seg: int = 0                # 第几段（barrier 之间的代码是同一段，tl.debug_barrier 之后加一）
+    op: str = ""                # 原子操作的名字（add / max / min）；非原子操作为空
 
 
 @dataclass
@@ -41,6 +42,8 @@ class TritonProgram:
     atomic_lines: dict = field(default_factory=dict)  # 逐 lane 过程名 -> 原子加读-改-写语句的行号
     signature: dict = field(default_factory=dict)      # 内核名 -> [[参数名, ptr | constexpr | scalar], ...]
     graphs: dict = field(default_factory=dict)         # 内核名 -> 先后顺序图（concurrency.Graph）
+    labels: dict = field(default_factory=dict)         # 旁条件过程名 -> 它检查的是什么（写进验证报告）
+    atomic_reads: dict = field(default_factory=dict)   # 逐 lane 过程名 -> [(旧值变量, 内存图, 地址文本)]
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
@@ -57,6 +60,11 @@ BIN_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "div", ast.M
 
 CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
            ast.Eq: "==", ast.NotEq: "!="}
+
+
+# f32 -> f32 的数学函数（tl.exp 之类）：按未解释函数建模，没有公理
+MATH_FUNCS = ("exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "erf", "sin", "cos",
+              "floor", "ceil")
 
 
 # 规约里的 sum(p, a, b)：未解释函数 __sumi / __sumf 及其"展开一步"的版本 __sumi1 / __sumf1。

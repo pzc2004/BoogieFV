@@ -1,6 +1,7 @@
 """Translator 的函数调用部分：tl.* 算子、规约里的 read / sum / atomic_sum、归约循环。"""
 
 import ast
+from .model import MATH_FUNCS
 from .model import Access
 from .model import SUM_NAMES
 from .model import TritonError
@@ -91,6 +92,18 @@ class Builtins:
         self.trace.append(("assert", ptr, text, self.src_line))
         self.emit(f"assert {text};")
 
+    def frame(self, a):
+        """frame 条件：被掩码屏蔽的地址（落在声明的缓冲区范围内的）没有被改过。
+
+        范围之外被屏蔽的地址不归这个指针管：别的指针可以在那里写（指针之间只按声明的范围
+        disjoint），所以只管范围内的地址。
+        """
+        cond = f"!({a.mask})"
+        size = self.sizes.get(a.ptr)
+        if size is not None:
+            cond += f" && (0 <= {a.index} - {a.ptr} && {a.index} - {a.ptr} < {size})"
+        return f"{cond} ==> {self.unchanged(a)}"
+
     # 函数名 -> 处理方法。新增内建函数时在这里登记一条。
     CALLS = {
         "tl.arange": "_call_arange",
@@ -98,17 +111,36 @@ class Builtins:
         "tl.load": "_call_load",
         "tl.where": "_call_where",
         "tl.atomic_add": "_call_atomic_add",
+        "tl.atomic_max": "_call_atomic_max",
+        "tl.atomic_min": "_call_atomic_min",
+        "tl.atomic_xchg": "_call_atomic_xchg",
+        "tl.atomic_cas": "_call_atomic_cas",
+        "tl.cumsum": "_call_cumsum",
+        "tl.sort": "_call_sort",
+        "tl.flip": "_call_flip",
         "tl.max": "_call_reduce",
         "tl.min": "_call_reduce",
         "tl.sum": "_call_reduce",
         "tl.full": "_call_full",
+        "tl.zeros": "_call_zeros",
+        "tl.zeros_like": "_call_zeros_like",
         "tl.maximum": "_call_minmax",
         "tl.minimum": "_call_minmax",
+        "tl.abs": "_call_abs",
+        "tl.trans": "_call_trans",
+        "tl.reshape": "_call_reshape",
+        "tl.view": "_call_reshape",
+        "tl.dot": "_call_dot",
         "read": "_call_read",
         "old_read": "_call_read",
         "sum": "_call_sum",
         "atomic_sum": "_call_atomic_sum",
     }
+
+    # f32 -> f32 的数学函数：按未解释函数建模（没有公理），只验证内存安全、竞争与覆盖性
+    for _name in MATH_FUNCS:
+        CALLS[f"tl.{_name}"] = "_call_math"
+        CALLS[f"tl.math.{_name}"] = "_call_math"
 
     def eval_call(self, node):
         """函数调用：按名字分派到下面的处理方法，返回 (文本, 形状)。"""
@@ -119,9 +151,10 @@ class Builtins:
         return getattr(self, handler)(node)
 
     def _call_arange(self, node):
-        # 裸的 tl.arange 是一维 tile，按第 0 维取值；二维内核里只能单独用于一维的地址、掩码或值
+        # 裸的 tl.arange 是一维 tile，按第 0 维取值；二维内核里只能单独用于一维的地址、掩码或值。
+        # (k + tl.arange(0, BK))[None, :] 这样的补维表达式里，按补出来的那一维取值。
         length = self._arange_length(node)
-        return self._lane(0, length), (length,)
+        return self._lane(self.arange_axis, length), (length,)
 
     def _call_program_id(self, node):
         axis = node.args[0] if node.args else self.keyword(node, "axis")
@@ -142,7 +175,8 @@ class Builtins:
         ptr = node.args[0]
         if not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
             raise TritonError(f"{fname} 的第一个参数必须是指针参数")
-        index = f"({ptr.id} + {self.arith(node.args[1])})"
+        offset = self._inv_offsets.get(id(node)) if self.inv_mode else None
+        index = f"({ptr.id} + {offset if offset is not None else self.arith(node.args[1])})"
         mem = self.mem(ptr.id) if fname == "read" else self.entry_mem(ptr.id)
         if fname == "read" and ptr.id in self.view_ptrs and self.inv_views:
             mem = f"{mem}_r"   # 只读视图：等于这一段开始时的内存，见 frontend._build_lane
@@ -159,16 +193,22 @@ class Builtins:
             _ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
             return self.zero(ty), index_shape
         if self.inline and self.loop_names:
-            # 循环里的读取：地址可以随迭代变化，不进旁条件，只记下读了哪个指针
-            self.check_poison, self.relaxed = False, True
+            # 循环里的读取：地址和掩码不随迭代变化时，按普通的读取进旁条件（与别的 lane 的
+            # 写入比地址）；地址随迭代变化的不进旁条件，只记下读了哪个指针
             try:
-                ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
-            finally:
-                self.relaxed = False
-            self.loop_loads.add(ptr)
-            return self.zero(ty), index_shape
-        ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
-        mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
+                ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+                mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
+            except TritonError:
+                self.check_poison, self.relaxed = False, True
+                try:
+                    ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
+                finally:
+                    self.relaxed = False
+                self.loop_loads.add(ptr)
+                return self.zero(ty), index_shape
+        else:
+            ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+            mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
         other_node = self.keyword(node, "other")
         if other_node is not None:
             other, other_shape = self.eval_arith(other_node)
@@ -225,19 +265,42 @@ class Builtins:
         return tmp, shape
 
     def _call_atomic_add(self, node):
-        if len(node.args) < 2:
-            raise TritonError("tl.atomic_add 需要 (指针, 值)")
+        return self._call_atomic(node, "add")
+
+    def _call_atomic_max(self, node):
+        return self._call_atomic(node, "max")
+
+    def _call_atomic_min(self, node):
+        return self._call_atomic(node, "min")
+
+    def _call_atomic_xchg(self, node):
+        return self._call_atomic(node, "xchg")
+
+    def _call_atomic_cas(self, node):
+        return self._call_atomic(node, "cas")
+
+    def _call_atomic(self, node, op):
+        fname = _func_name(node.func)
+        if len(node.args) < (3 if op == "cas" else 2):
+            raise TritonError(f"{fname} 需要 (指针, 比较值, 新值)" if op == "cas"
+                              else f"{fname} 需要 (指针, 值)")
         ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
         value, value_shape = self.eval_arith(node.args[1])
         ty = "f32" if self.dtypes.get(ptr) == "f32" else "int"
+        if op != "add" and ty == "f32":
+            raise TritonError(f"{fname} 暂只支持 int 指针")
         if ty == "f32" and not self.is_float(node.args[1]):
             value = self.promote(node.args[1])
         elif ty == "int" and self.is_float(node.args[1]):
-            raise TritonError(f"tl.atomic_add 不能把浮点值加到 int 指针 {ptr} 上")
+            raise TritonError(f"{fname} 不能把浮点值写到 int 指针 {ptr} 上")
         shape = _broadcast(value_shape, index_shape)
+        compare = None
+        if op == "cas":
+            compare, compare_shape = self.eval_arith(node.args[2])
+            shape = _broadcast(compare_shape, shape)
         mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
         self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset, None, value, self.seg))
+                                    tuple(self.path_conds), offset, None, value, self.seg, op))
         if self.inline or self.inline_view:
             self.inline_stores += 1
             return self.zero(ty), shape
@@ -245,14 +308,27 @@ class Builtins:
         tmp = self.fresh()
         self.emit(f"var {tmp}: {ty};")
         mem = self.mem(ptr)
-        read, write = f"{mem}[{index}]", f"{mem}[{index}] := {tmp} + {value};"
+        # 原子操作返回的旧值取决于各 lane 的原子操作以什么顺序串行化：验证时按无约束变量处理
+        # （规约和循环不变式必须对所有可能的旧值成立）；重放时由调度器换成当时内存里的值。
+        self.atomic_reads.append((tmp, mem, index))
+        read = f"{mem}[{index}]"
+        if op == "add":
+            write = f"{mem}[{index}] := {tmp} + {value};"
+        elif op == "max":
+            write = f"{mem}[{index}] := ite({tmp} > {value}, {tmp}, {value});"
+        elif op == "min":
+            write = f"{mem}[{index}] := ite({tmp} < {value}, {tmp}, {value});"
+        elif op == "xchg":
+            write = f"{mem}[{index}] := {value};"
+        else:   # cas：旧值等于比较值时换成新值
+            write = f"{mem}[{index}] := ite({tmp} == {compare}, {value}, {tmp});"
         if mask is None:
-            self.emit(f"{tmp} := {read};")
+            self.emit(f"havoc {tmp};")
             self.emit(write)
             self.trace.append(("assign", tmp, read, ty))
         else:
             zero = self.zero(ty)
-            self.emit(f"if ({mask}) {{ {tmp} := {read}; {write} }} else {{ {tmp} := {zero}; }}")
+            self.emit(f"if ({mask}) {{ havoc {tmp}; {write} }} else {{ {tmp} := {zero}; }}")
             self.trace.append(("if", mask, [("assign", tmp, read, ty)],
                                [("assign", tmp, zero, ty)]))
         # 读和写要么是相邻的两条语句，要么在同一条 if 语句里
@@ -311,6 +387,230 @@ class Builtins:
             raise TritonError("tl.full 的形状维数与内核不一致")
         text, _ = self.eval_arith(value_node)
         return text, shape
+
+    def _call_math(self, node):
+        """tl.exp / tl.log / tl.sqrt …：f32 -> f32，结果是未解释函数 __f_<名字> 的应用。"""
+        fname = _func_name(node.func)
+        name = fname.split(".")[-1]
+        if len(node.args) != 1:
+            raise TritonError(f"{fname} 需要一个参数")
+        arg = node.args[0]
+        text, shape = self.eval_arith(arg)
+        if not self.is_float(arg):
+            text = self.promote(arg)   # int 字面量提升；int 变量不行
+        self.used_math.add(name)
+        return f"__f_{name}({text})", shape
+
+    def _call_abs(self, node):
+        """tl.abs：int 取相反数（负数取反）；f32 按符号位取反（-0.0 也取反，NaN 原样返回）。"""
+        if len(node.args) != 1:
+            raise TritonError("tl.abs 需要一个参数")
+        arg = node.args[0]
+        text, shape = self.eval_arith(arg)
+        ty = "f32" if self.is_float(arg) else "int"
+        if self.inline or self.inline_view:
+            return self.zero(ty), shape
+        tmp = self.fresh()
+        self.emit(f"var {tmp}: {ty};")
+        if ty == "f32":
+            neg = f"(0.0 - {text})"
+            self.check_finite(neg)
+            cond = f"(({text} < 0.0) || samebits({text}, -0.0))"
+            self.emit(f"if {cond} {{ {tmp} := {neg}; }} else {{ {tmp} := {text}; }}")
+            self.trace.append(("if", cond, [("assign", tmp, neg, ty)],
+                               [("assign", tmp, text, ty)]))
+        else:
+            neg = f"(-{text})"
+            self.check_range(neg)
+            cond = f"({text} < 0)"
+            self.emit(f"if {cond} {{ {tmp} := {neg}; }} else {{ {tmp} := {text}; }}")
+            self.trace.append(("if", cond, [("assign", tmp, neg, ty)],
+                               [("assign", tmp, text, ty)]))
+        return tmp, shape
+
+    def _dtype_of(self, node) -> str:
+        """tl.zeros 的 dtype 参数：tl.float32 -> f32，tl.int32 / tl.int64 -> int。"""
+        if isinstance(node, ast.Attribute):
+            name = _func_name(node)
+        elif isinstance(node, ast.Call):
+            name = _func_name(node.func)
+        else:
+            raise TritonError(f"dtype 要写成 tl.float32 或 tl.int32，遇到 {ast.dump(node)}")
+        if name in ("tl.float32", "tl.float64"):
+            return "f32"
+        if name in ("tl.int8", "tl.int16", "tl.int32", "tl.int64", "tl.uint8", "tl.uint16",
+                    "tl.uint32", "tl.uint64"):
+            return "int"
+        raise TritonError(f"dtype 只支持 tl.float32 和 tl.int32 / tl.int64，遇到 {name}")
+
+    def _call_zeros(self, node):
+        """tl.zeros((M, N), tl.float32)：每个元素都是 0 的 tile。"""
+        if len(node.args) != 2:
+            raise TritonError("tl.zeros 需要 (形状, dtype)")
+        shape_node = node.args[0]
+        if not isinstance(shape_node, (ast.Tuple, ast.List)) or not shape_node.elts:
+            raise TritonError("tl.zeros 的形状要写成 (BLOCK,) 或 (BLOCK_M, BLOCK_N)")
+        shape = tuple(self.arith(e) for e in shape_node.elts)
+        if len(shape) != (2 if self.two_d else 1):
+            raise TritonError("tl.zeros 的形状维数与内核不一致")
+        return self.zero(self._dtype_of(node.args[1])), shape
+
+    def _call_zeros_like(self, node):
+        """tl.zeros_like(x)：与 x 同形状的全 0 tile。"""
+        if len(node.args) != 1:
+            raise TritonError("tl.zeros_like 需要一个参数")
+        text, shape = self.eval_arith(node.args[0])
+        return self.zero("f32" if self.is_float(node.args[0]) else "int"), shape
+
+    def _call_dot(self, node):
+        """tl.dot(a, b, acc=None)：a [M, K] 与 b [K, N] 的矩阵乘，结果 [M, N]。
+
+        结果按未解释函数建模（每个调用点一个）：张量核的累加顺序与舍入由硬件决定，模型不断言
+        数值，只验证内存安全、竞争与覆盖性。
+        """
+        if len(node.args) not in (2, 3):
+            raise TritonError("tl.dot 需要 (a, b) 或 (a, b, acc)")
+        _a, a_shape = self.eval_arith(node.args[0])
+        _b, b_shape = self.eval_arith(node.args[1])
+        if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[1] != b_shape[0]:
+            raise TritonError(f"tl.dot 的两个参数必须是二维 tile，且 a 的列数等于 b 的行数："
+                              f"{a_shape} 与 {b_shape}")
+        ty = "f32" if (self.is_float(node.args[0]) or self.is_float(node.args[1])) else "int"
+        shape = (a_shape[0], b_shape[1])
+        acc = None
+        if len(node.args) == 3:
+            acc, acc_shape = self.eval_arith(node.args[2])
+            if acc_shape != shape:
+                raise TritonError(f"tl.dot 的 acc 形状与结果不一致：{acc_shape} 与 {shape}")
+            if ty == "f32" and not self.is_float(node.args[2]):
+                acc = self.promote(node.args[2])
+            elif ty == "int" and self.is_float(node.args[2]):
+                raise TritonError("tl.dot 的结果是整数，acc 不能是浮点值")
+        self.last_support = set(self.grid)   # 结果依赖所有 lane
+        if self.inline or self.inline_view:
+            return self.zero(ty), shape
+        self.dot_count += 1
+        fn = f"__dot{self.dot_count}"
+        self.used_dots[fn] = ty
+        value = f"{fn}(__lane0, __lane1)" if acc is None else f"({acc} + {fn}(__lane0, __lane1))"
+        tmp = self.fresh()
+        self.emit(f"var {tmp}: {ty};")
+        self.emit(f"{tmp} := {value};")
+        self.trace.append(("assign", tmp, value, ty))
+        return tmp, shape
+
+    def _call_tile_fn(self, node, fname):
+        """tl.cumsum / tl.sort / tl.flip：整块 tile 上的操作，结果按未解释函数建模（每个调用点一个）。
+
+        模型不断言数值，只验证内存安全、竞争与覆盖性。
+        """
+        if len(node.args) != 1:
+            raise TritonError(f"{fname} 需要一个 tile 参数")
+        _x, shape = self.eval_arith(node.args[0])
+        if len(shape) not in (1, 2):
+            raise TritonError(f"{fname} 的参数必须是一维或二维 tile")
+        ty = "f32" if self.is_float(node.args[0]) else "int"
+        self.last_support = set(self.grid)   # 结果依赖所有 lane
+        if self.inline or self.inline_view:
+            return self.zero(ty), shape
+        self.tile_fn_count += 1
+        fn = f"__{fname.split('.')[-1]}{self.tile_fn_count}"
+        self.used_tile_fns[fn] = (ty, len(shape))
+        lanes = ", ".join(f"__lane{axis}" for axis in range(len(shape)))
+        value = f"{fn}({lanes})"
+        tmp = self.fresh()
+        self.emit(f"var {tmp}: {ty};")
+        self.emit(f"{tmp} := {value};")
+        self.trace.append(("assign", tmp, value, ty))
+        return tmp, shape
+
+    def _call_cumsum(self, node):
+        return self._call_tile_fn(node, "tl.cumsum")
+
+    def _call_sort(self, node):
+        return self._call_tile_fn(node, "tl.sort")
+
+    def _call_flip(self, node):
+        return self._call_tile_fn(node, "tl.flip")
+
+    def _reindexed(self, name, mapping, fname):
+        """变量 name 直接来自不带掩码的 tl.load 时，把它的地址表达式按 mapping 重新取下标，
+        返回 (指针, 新地址, 类型, 新形状)。mapping 里的替换同时进行。"""
+        if name not in self.loads:
+            raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        ptr, arg_node, mask_node, shape = self.loads[name]
+        if mask_node is not None:
+            raise TritonError(f"{fname} 的参数 {name} 带掩码：掩码外的元素重新读不出来")
+        if self.load_segs.get(name) != self.seg:
+            raise TritonError(f"{fname} 的参数 {name} 与 {fname} 不在同一个 barrier 段里")
+        if any(a.kind in ("store", "atomic") and a.ptr == ptr for a in self.accesses):
+            raise TritonError(f"{fname} 的参数来自对 {ptr} 的读取，之后 {ptr} 又被写入，"
+                              f"无法重新读出原来的元素")
+        self.inline_view = True
+        try:
+            _ptr, index, _index_shape, _offset = self.pointer_expr(arg_node)
+        finally:
+            self.inline_view = False
+        fresh = {old: f"__reindex{k}" for k, old in enumerate(mapping)}
+        for old, new in fresh.items():
+            index = _substitute(index, {old: new})
+        for old, new in fresh.items():
+            index = _substitute(index, {new: mapping[old]})
+        return ptr, index, ("f32" if self.dtypes.get(ptr) == "f32" else "int")
+
+    def _emit_reindexed(self, ptr, index, ty, shape):
+        """重新取下标读到的值：同程序的别的 lane 在本段开始时读到的那个元素（它与别的 lane 的
+        写入不冲突，由那次读取自己的读写独立旁条件保证），所以读本段开始时的快照。"""
+        if self.freeze_at_load:
+            self.frozen = True
+            return self.zero(ty), ()
+        if self.inline or self.inline_view:
+            return self.zero(ty), shape
+        tmp = self.fresh()
+        read = f"{self.old_mem(ptr)}[{index}]"
+        self.emit(f"var {tmp}: {ty};")
+        self.emit(f"{tmp} := {read};")
+        self.trace.append(("assign", tmp, read, ty))
+        return tmp, shape
+
+    def _call_trans(self, node):
+        """tl.trans(x)：二维 tile 转置，第 (i, j) 个元素是 x 的第 (j, i) 个元素。"""
+        if len(node.args) != 1 or not isinstance(node.args[0], ast.Name):
+            raise TritonError("tl.trans 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        name = node.args[0].id
+        if name not in self.loads:
+            raise TritonError("tl.trans 的参数必须直接是 tl.load 的结果（先赋给变量）")
+        shape = self.loads[name][3]
+        if len(shape) != 2:
+            raise TritonError("tl.trans 只支持二维 tile")
+        ptr, index, ty = self._reindexed(name, {"__lane0": "__lane1", "__lane1": "__lane0"},
+                                          "tl.trans")
+        return self._emit_reindexed(ptr, index, ty, (shape[1], shape[0]))
+
+    def _call_reshape(self, node):
+        """tl.reshape(x, (M, N)) / tl.view(x, (M, N))：形状不变时原样返回。
+
+        改变形状暂不支持：本前端每个轴只有一个长度，reshape 之后 tile 的某一维要有新的长度，
+        和别的 tile 冲突；请直接用二维下标取元素。
+        """
+        fname = _func_name(node.func)
+        if len(node.args) != 2:
+            raise TritonError(f"{fname} 需要 (tile, 新形状)")
+        shape_node = node.args[1]
+        if not isinstance(shape_node, (ast.Tuple, ast.List)) or not shape_node.elts:
+            raise TritonError(f"{fname} 的新形状要写成 (M, N)")
+        new_dims = []
+        for e in shape_node.elts:
+            value = e.value if isinstance(e, ast.Constant) else \
+                self.consts.get(e.id) if isinstance(e, ast.Name) else None
+            if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+                raise TritonError(f"{fname} 的新形状各维必须是正整数常量"
+                                  f"（字面量或 tl.constexpr 参数）")
+            new_dims.append(str(value))
+        if tuple(new_dims) != self.eval_arith(node.args[0])[1]:
+            raise TritonError(f"{fname} 改变形状暂不支持：本前端每个轴只有一个长度，"
+                              f"新形状 {tuple(new_dims)} 与 tile 的形状不一致；请直接用下标取元素")
+        return self.eval_arith(node.args[0])
 
     def _call_minmax(self, node):
         """tl.maximum / tl.minimum。f32 按 maxNum / minNum：只有一个操作数是 NaN 时返回另一个。"""

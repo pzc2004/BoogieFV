@@ -91,8 +91,9 @@ def format_report(report: Report) -> str:
         lines.append("规约锁定: 已锁定，与 lock 文件一致")
     else:
         lines.append("规约锁定: 未锁定（没有 lock 文件）")
-    # 写了 decreases 的循环同时证明了终止，其余部分仍按部分正确性
-    proved = "；写了 decreases 的循环同时证明了终止" if any(r.vc.kind == "variant" for r in report.results) else ""
+    # 写了 decreases 的循环、递归过程同时证明了终止，其余部分仍按部分正确性
+    proved = "；写了 decreases 的循环或递归过程同时证明了终止" \
+        if any(r.vc.kind in ("variant", "decreases") for r in report.results) else ""
     verdict = {
         "PASS": f"结论: PASS —— 所有验证条件恒真，程序满足规约（部分正确性{proved}）。",
         "FAIL": "结论: FAIL —— 存在验证条件未通过；可能是实现错误或循环不变式不足，拒收。",

@@ -22,6 +22,6 @@ def two_phase_kernel(x_ptr, s_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     tl.store(s_ptr + offsets, x, mask=mask)   # 第一段：每个 lane 写自己的那一格
-    tl.debug_barrier()                        # 等所有 lane 都写完
+    tl.debug_barrier()                        # 等同一个程序（block）里的 lane 都写完
     y = tl.load(s_ptr + pid * BLOCK + (lane + 1) % BLOCK, mask=mask)   # 第二段：读右边邻居写的那一格
     tl.store(out_ptr + offsets, y, mask=mask)

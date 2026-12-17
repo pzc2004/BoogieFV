@@ -5,6 +5,7 @@ import re
 from .f32 import _float_text
 from .model import BIN_OPS
 from .model import CMP_OPS
+from .model import MATH_FUNCS
 from .model import TritonError
 from .syntax import _broadcast
 from .syntax import _func_name
@@ -26,7 +27,9 @@ class Expressions:
         if isinstance(node, ast.UnaryOp):
             return self.is_float(node.operand)
         if isinstance(node, ast.Subscript):
-            return False
+            if isinstance(node.value, ast.Call) and _func_name(node.value.func) == "tl.arange":
+                return False
+            return self.is_float(node.value)   # (一维表达式)[None, :] 这样的补维
         if isinstance(node, ast.Call):
             fname = _func_name(node.func)
             if fname in ("read", "old_read"):
@@ -38,9 +41,20 @@ class Expressions:
                 return isinstance(node.args[0], ast.Name) and self.dtypes.get(node.args[0].id) == "f32"
             if fname == "tl.where":
                 return self.is_float(node.args[1]) or self.is_float(node.args[2])
-            if fname in ("tl.maximum", "tl.minimum", "tl.atomic_add", "tl.full"):
+            if fname in ("tl.maximum", "tl.minimum", "tl.atomic_add", "tl.atomic_max",
+                         "tl.atomic_min", "tl.atomic_xchg", "tl.atomic_cas", "tl.full"):
                 return self.is_float(node.args[1])
-            if fname in ("tl.max", "tl.min", "tl.sum"):
+            if fname in ("tl.max", "tl.min", "tl.sum", "tl.cumsum", "tl.sort", "tl.flip"):
+                return self.is_float(node.args[0])
+            if fname == "tl.abs":
+                return self.is_float(node.args[0])
+            if fname == "tl.dot":
+                return self.is_float(node.args[0]) or self.is_float(node.args[1])
+            if fname == "tl.zeros":
+                return len(node.args) == 2 and _func_name(node.args[1]) in ("tl.float32", "tl.float64")
+            if fname == "tl.zeros_like":
+                return self.is_float(node.args[0])
+            if fname.split(".")[-1] in MATH_FUNCS and fname.startswith("tl."):
                 return self.is_float(node.args[0])
         return False
 
@@ -147,13 +161,28 @@ class Expressions:
         self.emit(f"assert {cond};")
 
     def eval_subscript(self, node):
+        """[: , None] / [None, :]：给一维 tile 补一维。
+
+        补维的对象可以是 tl.arange 本身，也可以是 (k + tl.arange(0, BK)) 这样的一维 tile
+        表达式：表达式里的裸 tl.arange 按补出来的那一维取值。
+        """
         axis = _subscript_axis(node.slice)
         value = node.value
         if isinstance(value, ast.Call) and _func_name(value.func) == "tl.arange":
             length = self._arange_length(value)
             return self._lane(axis, length), ((length, 1) if axis == 0 else (1, length))
-        raise TritonError("下标只能用在 tl.arange 上：tile 变量的下标会改变每个 lane 取到的元素，"
-                          "本前端不支持")
+        if isinstance(value, ast.Name):
+            raise TritonError("下标不能用在 tile 变量上：它会改变每个 lane 取到的元素，"
+                              "本前端不支持（请直接写 tl.arange 的表达式）")
+        saved = self.arange_axis
+        self.arange_axis = axis
+        try:
+            text, shape = self.eval_arith(value)
+        finally:
+            self.arange_axis = saved
+        if len(shape) != 1:
+            raise TritonError("下标 [:, None] / [None, :] 只能用在 tl.arange 或一维 tile 表达式上")
+        return text, ((shape[0], 1) if axis == 0 else (1, shape[0]))
 
     def _arange_length(self, call) -> str:
         if len(call.args) != 2:
@@ -296,6 +325,8 @@ class Expressions:
             if not boolean and kind in ("int", "f32"):
                 return text, shape
             raise TritonError(f"barrier: 里 {name} 的类型不对")
+        if name in self._inv_loop_vars:
+            return name, ()   # 所在循环的循环变量：同一个程序的所有 lane 走到这里时相同
         if name in self.locals:
             raise TritonError(f"barrier: 里不能引用内核里的局部变量 {name}"
                               f"（它的值依赖内存或分支，请改写成 read / old_read）")

@@ -16,27 +16,34 @@ wp/VC/Z3 验证。"所有 lane 合起来也对"由自动生成的旁条件保证
 支持的子集：
 - 参数：指针（默认按 _ptr 后缀识别，或用 pointers: 列出）、int 标量、
   tl.constexpr 常量（必须用 const: 给出具体值，覆盖性证明需要）。
-- 语句：赋值、if/else、tl.load、tl.store、tl.atomic_add、tl.where、pass、
+- 语句：赋值、if/else、tl.load、tl.store、tl.atomic_add、tl.atomic_max、tl.atomic_min、tl.atomic_xchg、
+  tl.atomic_cas、tl.where、pass、
   for k in range(...)（必须给出 invariant: 提示；循环体里可以 tl.store，但地址和掩码不能
-  依赖循环变量或循环里赋值的变量；循环体里读取的指针不能再被写入）、
-  tl.debug_barrier()（只能在内核体顶层，把内核切成段；每段各用一张内存图，旁条件只比
-  同一段内的访存，barrier: 行给出这一段结束时的内存事实并抬升成对所有地址成立的形式）。
+  依赖循环变量或循环里赋值的变量；循环体里地址随迭代变化的读取所在的指针不能再被写入）、
+  tl.debug_barrier()（把内核切成段，可以出现在内核体顶层、与 lane 无关的 if 分支里、循环
+  次数与 lane 无关的循环里；每段各用一张内存图，旁条件只比同一段内的访存，barrier: 行
+  给出这一段结束时的内存事实并抬升成本程序写过的每个地址都成立的形式）。
 - 表达式：+ - *、// 和 %（除数必须是正整数常量）、一元负号、比较、and/or/not、
   tl.program_id(axis=0/1)、tl.arange(0, BLOCK) 及其 [:, None] / [None, :] 下标
   （二维内核里裸的 tl.arange 只能单独用于一维的地址、掩码或值）、
-  tl.full、tl.maximum / tl.minimum、tl.max / tl.min / tl.sum（沿一条轴归约，参数必须直接是
+  tl.full、tl.maximum / tl.minimum、tl.cumsum / tl.sort / tl.flip（整块 tile 上的操作，结果按未解释
+  函数建模）、tl.max / tl.min / tl.sum（沿一条轴归约，参数必须直接是
   不带掩码的 tl.load 的结果）；规约里可以用 all(条件 for j in range(a, b)) 和
   any(...) 写有界量词，用 sum(p, a, b) 表示 p[a] + … + p[b-1]。
 - 指针的元素类型默认是 int；dtype: <指针> = f32 声明为 IEEE 754 单精度浮点。f32 值支持
   + - * /（就近舍入）、比较、tl.where、tl.maximum / tl.minimum（按 maxNum / minNum）、
   tl.full、tl.atomic_add；浮点 tile 的 tl.max / tl.min 暂不支持。整数字面量可以直接出现在
   f32 表达式里（x * 2），int 变量不行。
-- tl.atomic_add 只验证内存安全：越界，以及它与非原子读写之间没有冲突。两个原子操作之间
-  允许冲突。原子写入的指针的最终内容、原子操作的返回值都取决于调度顺序，不能出现在规约里。
+- tl.atomic_add / tl.atomic_max / tl.atomic_min / tl.atomic_xchg / tl.atomic_cas：内存安全（越界，与非原子
+  读写、不同种的原子操作之间没有冲突）照常验证；同种可交换的原子操作（加、max、min）之间允许命中
+  同一个地址，交换、比较交换与任何原子操作都算冲突。原子写入的指针的最终内容取决于
+  调度顺序，不能出现在规约里；原子操作返回的旧值按无约束变量处理（规约和循环不变式必须对所有
+  可能的旧值成立）。
 - 规约写在 docstring 里：requires / ensures / assumes / size / const / pointers /
   covers / tiles / overflow / invariant / disjoint / dtype / barrier，其中 read(p, off) / old_read(p, off) 表示读 p+off 处的元素。
   requires 可以引用内核变量（mask、offsets 等），但只能是第一次 tl.load 之前定义的。
-- 每个指针参数在每条路径上最多写一次；旁条件按分支组合逐条路径生成。
+- 同一个指针参数可以写多次（各次写入的地址要互不重叠，覆盖性按各次写入的并集算）；
+  旁条件按分支组合逐条路径生成。
 - 二维内核的步长必须用 const: 固定：符号步长下地址是不重叠与覆盖性变成非线性约束，
   SMT 求解器判不了。二维的覆盖性还要用 covers: 声明输出地址空间、用 tiles: 说明每个
   坐标由哪条轴的 tile 铺满（覆盖性里的存在量词由它给出显式见证）。

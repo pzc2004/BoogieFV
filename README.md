@@ -61,13 +61,13 @@ Boogie++ 程序也可以直接作为输入（`boogiefv foo.bpl`），这时 Boog
 
 继承的 Boogie 核心设施包括：
 
-- 多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；不支持递归；
+- 多个 `procedure`（最后一个是入口）、`requires`、`ensures`、`modifies`、过程调用 `call r := f(a)`、全局变量、ensures 里的 `old(e)`；递归过程要写 `decreases e`（过程级终止度量）；
 - 赋值（int 与 bool）、if、while、`invariant`、可选的 `decreases e`（终止度量：证明 e 每轮非负且严格下降）；
 - `div` / `mod`（除数必须是正整数常量）；
 - `bv8` / `bv16` / `bv32` / `bv64`：补码整数，算术回绕、比较按有符号数；
 - `f32`：IEEE 754 单精度浮点，`+ - * /` 就近舍入，比较按 IEEE 语义（`< <= > >= ==` 遇 NaN 为假，`!=` 为真）；`isnan(e)` / `isinf(e)` / `isfinite(e)`、`samebits(a, b)`（逐位相同）；int 与 f32 不能混用；
 - `assert`、`assume`、`havoc`、`barrier`（同步点：验证时不起作用，具体执行时让出）；
-- `function` / `axiom`：未解释函数与公理（`function sum(m: [int]int, lo: int, hi: int): int;`、`axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;`），公理是每条 VC 的前提；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；
+- `function` / `axiom`：未解释函数与公理（`function sum(m: [int]int, lo: int, hi: int): int;`、`axiom forall m: [int]int, lo: int :: sum(m, lo, lo) == 0;`），公理是每条 VC 的前提；函数要声明在使用它的过程之前，公理里的自由变量要显式用 forall 绑定；函数也可以带函数体 `function f(x: int): int { x + 1 }`（按宏展开，函数体只能引用参数、不能递归），返回类型可以是 `bool`；
 - `ite(c, a, b)`：算术表达式里的条件选择；
 - map、数组读写和 `forall`/`exists` 量词。
 
@@ -105,9 +105,9 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 一个文件里可以有多个内核。文件开头的 docstring 用 `launch:` 声明启动顺序：分号分隔阶段，阶段之间顺序执行，同一阶段里的内核并发执行。并发阶段里的内核，一方写的缓冲区不能是另一方读或写的缓冲区，除非在文件级 `disjoint:` 里声明它们不重叠；否则直接拒收并列出所有冲突的缓冲区。顺序启动的内核之间没有竞争。
 
-`tl.debug_barrier()` 把内核切成几段，目前只能出现在内核体顶层（所以所有 lane 走到的 barrier 序列相同）。每段各用一张内存图，旁条件只比较同一段内的访存：barrier 之后读别的 lane 在 barrier 之前写的地址是允许的。docstring 里每个 barrier 写一行 `barrier:`，说明这一段结束时内存满足什么，写法与 `ensures` 相同（`read(p, off)` 是此刻的内存，`old_read(p, off)` 是内核入口时的内存）。验证器先把它当作逐 lane 的结论证一遍（这一段结束时，本 lane 写的那几个地址满足它），再结合这一段的写写不重叠与覆盖性，抬升成“覆盖范围内每个地址都成立”的形式交给下一段。抬升的条件：不变式里 `read(p, e)` 的 `p` 在这一段被写入时，`e` 必须是这一段写入用的 tile 变量（读的是本 lane 自己写的地址），且这一段把 `p` 整片写满（偏移是 `<程序号> * <块长> + <lane 下标>`）；不变式里不能引用读进来的值。只支持一维 grid、不带 `tl.atomic_add` 的内核。`barrier:` 行进规约 hash。`examples/triton/two_phase.py`（正确）和 `two_phase_bug.py`（少了 barrier）是这一对例子。
+`tl.debug_barrier()` 把内核切成几段。它是 block 级的同步（PTX 的 `bar.sync`）：只保证同一个程序（block）里的 lane 都到齐，不同程序之间没有先后。所以每段各用一张内存图，同一段内的访存都要比；隔着 barrier 的两个访存，只有不同程序的 lane 之间要证地址不同（同一个程序里，读别的 lane 在 barrier 之前写的地址是允许的）。跨程序的数据传递要拆成多个内核，用 `launch:` 声明先后。barrier 可以出现在内核体顶层、与 lane 无关的 `if` 分支里、循环次数与 lane 无关的循环里（分支条件、循环次数不能随 lane 变，也不能依赖读进来的值）：同一个程序的所有 lane 走过的 barrier 序列相同；分支或循环体结束时，里面临时用的内存图并回进来之前的那张。docstring 里每个 barrier 写一行 `barrier:`，说明这一段结束时内存满足什么，写法与 `ensures` 相同（`read(p, off)` 是此刻的内存，`old_read(p, off)` 是内核入口时的内存）。验证器先把它当作逐 lane 的结论证一遍（这一段结束时，本 lane 写的那几个地址满足它），再结合这一段的写写不重叠与块内覆盖性，抬升成“本程序写过的每个地址都成立”的形式交给下一段：逐个 lane 下标、逐次写入展开成合取项，不用量词。抬升的条件：不变式里 `read(p, e)` 的 `p` 在这一段被写入时，`e` 必须是本 lane 在这一段写 `p` 的偏移（读的是本 lane 自己写的地址）；不变式里不能引用读进来的值，可以引用所在循环的循环变量。grid 可以是一维或二维，写入偏移可以是任意表达式；带 `tl.atomic_add` 的内核只查内存安全与数据竞争，不给 `atomic_sum` 功能规约。`barrier:` 行进规约 hash。例子：`two_phase.py`（正确）与 `two_phase_bug.py`（少了 barrier）、`branch_barrier.py`（barrier 在与 lane 无关的分支里）、`loop_barrier.py`（循环体里每轮一次 barrier）。
 
-`tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；两个原子操作之间允许命中同一个地址。原子操作的返回值取决于调度顺序，不能出现在 `ensures` 里。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum1(a, k)`，每一步用 `assume` 的公理把 `__asum1` 展开一次（递归出现的位置换成 `__asum1`，避免求解器无限展开）；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
+`tl.atomic_add` 的内存安全照常验证：越界，以及它与非原子读写之间没有冲突；同种可交换的原子操作之间允许命中同一个地址（加、max、min），不同种的原子操作之间、以及不可交换的原子操作（`tl.atomic_xchg`、`tl.atomic_cas`）之间要证地址不同。原子操作返回的旧值取决于各 lane 的原子操作以什么顺序串行化：验证时按无约束变量处理，不能出现在 `ensures` 里，循环不变式必须对所有可能的旧值成立。`tl.atomic_max` / `tl.atomic_min` / `tl.atomic_xchg` / `tl.atomic_cas`（int 指针）只验证内存安全，没有功能规约。功能规约写成 `ensures: all(read(p, i) == old_read(p, i) + atomic_sum(p, i) for i in range(n))`：每个地址的最终值等于旧值加上内核里所有命中它的原子加的贡献之和。验证按顺序化进行：把 (pid, lane) 按固定顺序逐个执行一遍读-改-写，用未解释函数 `__asum(a, k)` 记下前 k 个 lane 对地址 a 的贡献，循环不变式说 `mem[a] == mem__old[a] + __asum1(a, k)`，每一步用 `assume` 的公理把 `__asum1` 展开一次（递归出现的位置换成 `__asum1`，避免求解器无限展开）；int 加法可交换，所以结论与真实执行顺序无关。贡献的地址和值取自内核的原子加语句，规约不对它们另提要求。目前只支持只用原子加写入、没有循环、一维 grid、恰好一个被写的 int 指针的内核，读写的指针要用 `disjoint:` 声明不重叠。`examples/triton/atomic_scatter_add.py` 是完整的例子。
 
 二维 tile 用 `tl.arange(0, BLOCK)[:, None]` / `[None, :]` 标出轴，tile 值取成"第 (lane0, lane1) 个元素"，形状按 NumPy 规则广播。规约多两行：`covers:` 声明输出地址空间，`tiles:` 说明每个坐标由哪条轴的 tile 铺满：
 
@@ -144,7 +144,7 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
 
 内核体可以有 `if` 分支：旁条件按分支组合逐条路径生成。
 
-内核体可以有 `for k in range(...)` 循环，循环不变式写在 docstring 的 `invariant:` 行里（多个循环时写成 `invariant <循环变量>: …`）。规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，所以 max / min 这类归约可以写成显式循环加量词不变式。循环之前定义且循环里不改写的变量、以及循环体不改写的前条件，会自动补进不变式。循环体里可以有 `tl.store`，但写入地址和掩码不能依赖循环变量或循环里赋值的变量；循环体里读过的指针不能再被写入。循环里写内存时，不变式要说明循环结束时的内存状态（包括被掩码屏蔽的地址没有变）。`examples/triton/maxpool1d.py` 和 `examples/triton/loop_store.py` 是两个完整的例子。
+内核体可以有 `for k in range(...)` 循环，循环不变式写在 docstring 的 `invariant:` 行里（多个循环时写成 `invariant <循环变量>: …`）。规约里可以用 `all(条件 for j in range(a, b))` / `any(...)` 写有界量词，所以 max / min 这类归约可以写成显式循环加量词不变式。循环之前定义且循环里不改写的变量、以及循环体不改写的前条件，会自动补进不变式。循环体里可以有 `tl.store`，但写入地址和掩码不能依赖循环变量或循环里赋值的变量；循环体里地址随迭代变化的读取不进旁条件，这样的指针不能再被写入；地址不随迭代变化的读取按普通读取进旁条件。循环里写内存时，不变式要说明循环结束时的内存状态（包括被掩码屏蔽的地址没有变）。`examples/triton/maxpool1d.py` 和 `examples/triton/loop_store.py` 是两个完整的例子。
 
 内建归约 `tl.max(x, axis=d)` / `tl.min(x, axis=d)` 直接可用：输入必须直接来自不带掩码的 `tl.load`，前端把它展开成带量词不变式的循环（结果不小于 / 不大于每个元素，且等于某个元素或仍是初始值），结果形状与 Triton 一致——去掉被归约的那一维，一维 tile 归约成标量，二维 tile 归约成一行或一列。归约结果与被归约的 lane 无关：按行归约后写回一行的地址时，这一行上的各 lane 写的是同一个地址、同一个值，验证器按良性冗余写入处理，只要求相关的 (pid, lane) 不同的写入地址不同；`tl.store(out_ptr + pid, m)` 这种每个程序写一个标量的写法同理。`examples/triton/tile_max.py` 是完整的例子。
 
@@ -184,8 +184,8 @@ def sum_to(n: int) -> int:
 支持的子集：
 
 - 类型：`int`、`bool`、`list[int]`（参数和返回值要有标注，`-> None` 表示没有返回值）；
-- 语句：赋值、增量赋值、`if` / `elif` / `else`、`while`、`for k in range(...)`（步长是正整数常量）、`return`（只能在函数末尾，或各分支都以 `return` 结尾的 `if` / `else`）、`assert`、`pass`、`a.append(v)`、调用没有返回值的函数；
-- 表达式：整数与布尔字面量、`+ - * // %`（除数是正整数常量）、一元负号、比较、`and` / `or` / `not`、`len(a)`、`a[i]`、函数调用；
+- 语句：赋值（含 `a = b = e` 与 `a, b = b, a`：先求值右边，再从左到右赋值）、增量赋值、`if` / `elif` / `else`、`while`、`for k in range(...)`（步长是正整数常量）、`return`（只能在函数末尾，或各分支都以 `return` 结尾的 `if` / `else`）、`assert`、`pass`、`a.append(v)`、调用没有返回值的函数；
+- 表达式：整数与布尔字面量、`+ - * // %`（除数是正整数常量）、一元负号、比较、`and` / `or` / `not`、`len(a)`、`a[i]`、`min(a, b)` / `max(a, b)` / `abs(x)`（规约和循环条件里只能用于不读内存、不调用函数的表达式）、函数调用；
 - 规约：`requires:` / `ensures:`（`result` 是返回值，`old(e)` 是入口时的值）、`invariant:`（多个循环时写成 `invariant <循环变量>: …`）、`decreases:`（终止度量，多个循环时同样写成 `decreases <循环变量>: …`）、`overflow: int32`；规约里可以用 `all(...)` / `any(...)` 有界量词和 `sum(a, lo, hi)`（`a[lo] + … + a[hi-1]`）。
 
 `list[int]` 的模型是一张整数 map 加一个长度变量 `a__len`：按下标读写，`append` 就是在 `a__len` 处写入再把长度加一，列表参数自动带上 `a__len >= 0`。列表按值传递，没有别名（`b = a`、函数返回列表都不支持）。下标读写带越界断言，失败时定位到那一行；`assert` 不成立和溢出也定位到具体的语句行。被调用的函数要写 `ensures:`，调用按契约验证。
@@ -193,6 +193,8 @@ def sum_to(n: int) -> int:
 `while` 循环可以在 docstring 里写 `decreases: <整数表达式>`：验证器额外证明它在每轮开始时非负、循环体执行后严格变小，于是循环一定终止。`for k in range(lo, hi, step)` 不用写：上界不能依赖循环里会变的量，`hi - k` 天然每轮减 `step`。没写 `decreases` 的 `while` 只验证部分正确性（终止的话结果正确）。终止度量和循环不变式一样是证明提示，不进规约 hash。
 
 不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 12 个例子：10 个验证通过（其中 `grow_forever.py` 是不写 `decreases` 时只验证部分正确性的反例），2 个故意写错的被拒收。
+
+其它内建：`tl.abs`（int 取相反数；f32 按符号位取反）、`tl.zeros` / `tl.zeros_like`、`tl.trans`（二维 tile 转置，参数要直接来自不带掩码的 `tl.load`）、`tl.dot`（两个二维 tile 的矩阵乘）、`tl.cumsum` / `tl.sort` / `tl.flip`（整块 tile 上的操作）、`tl.exp` / `tl.log` / `tl.sqrt` / `tl.rsqrt` / `tl.sigmoid` / `tl.tanh` / `tl.erf` / `tl.sin` / `tl.cos` / `tl.floor` / `tl.ceil`。`tl.dot`、`tl.cumsum` / `tl.sort` / `tl.flip` 与数学函数的结果按未解释函数建模：验证的是访存越界、竞争与覆盖性，不断言数值，也不检查结果是否有限（备注里会写明）。补维下标 `[:, None]` / `[None, :]` 也可以用在 `(k + tl.arange(0, BK))` 这样的一维表达式上；`range` 的步长可以是 `tl.constexpr` 参数。同一个指针可以写多次（如 RoPE 的两半）：各次写入之间要证地址互不相同，覆盖性按各次写入的并集算。`tl.reshape` / `tl.view` 只支持形状不变的情况。
 
 ## TensorLean bug 模式的交叉核验
 
@@ -293,14 +295,16 @@ uv run boogiefv lock --triton examples/triton/vector_add_bug.py      # 闭环要
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 ```
 
+`--json` 时标准输出只有一个 JSON 对象，方便脚本或 agent 调用：验证结果是 `{"status": "PASS" | "FAIL" | "UNKNOWN", "spec_version", "source_version", "spec_locked", "spec_matches_lock", "results": [...], "notes": [...]}`，`lock` 是 `{"status": "LOCKED", "spec_version", "lock_file"}`，出错是 `{"status": "ERROR", "kind": "usage" | "io" | "parse" | "spec_lock" | "internal", "error"}`。退出码：0 通过，1 有反例，2 unknown 或输入错误，3 规约锁定被破坏。`lock` 子命令出现在参数里任意位置都算。
+
 ## 验证语义与边界
 
-- 默认验证**部分正确性**：若程序终止，则满足后条件。循环写了 `decreases e` 就同时证明终止（每轮开始时 e ≥ 0，循环体执行后 e 严格变小）；不写 `decreases` 的循环和递归调用仍只按部分正确性处理。
+- 默认验证**部分正确性**：若程序终止，则满足后条件。循环写了 `decreases e` 就同时证明终止（每轮开始时 e ≥ 0，循环体执行后 e 严格变小）；递归过程必须写 `decreases e`（只引用它的参数），每个递归调用处要求被调用过程的度量（按实参）严格小于本过程的度量，直接或间接递归都算；不写 `decreases` 的循环仍只按部分正确性处理。
 - 初始整数采用数学整数；Boogie++ 另有 `bv8` / `bv16` / `bv32` / `bv64` 类型按补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
-- `tl.debug_barrier` 目前只能在内核体顶层，且只支持一维 grid、不带 `tl.atomic_add` 的内核；分支或循环里的 barrier 直接拒收。
+- `tl.debug_barrier` 只同步同一个程序（block）里的 lane，跨程序的数据传递要拆成多个内核；分支或循环里的 barrier 要求分支条件、循环次数与 lane 无关，也不依赖读进来的值；带 barrier 的内核不支持 `atomic_sum` 功能规约。
 - 循环的验证条件带上下文前提：嵌套在别的循环或 `if` 分支里的循环，除了自己的不变式与循环条件，还假设外层循环的不变式与条件、外层分支的条件成立（最外层的循环没有这类前提）。
 - 普通 Python 前端同样只覆盖列出的子集：列表按值传递、没有别名；`for k in range(...)` 自动带终止度量，`while` 要自己写 `decreases:`。
 - 验证结论针对 Boogie++ 的形式化模型；模型与真实硬件之间仍需要可信的语义提取。
@@ -334,12 +338,12 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
 - bug 分类体系（`bugs/`）：43 个分类节点、27 个叶子、22 个样例，每个样例给出验证器的静态结论和重放结论；
-- barrier 分段（`tl.debug_barrier`）：各段各用一张内存图，旁条件只比同一段内的访存，`barrier:` 不变式从逐 lane 的结论抬升成对所有地址成立的内存事实；重放与穷举交错也按段推进；
-- 并发层（`triton/concurrency.py`）：把内核的并发结构显式化成先后顺序图，节点是访存与 barrier，边是程序顺序（只在同一个 lane 上成立）与同步（顶层 barrier 的段序）；旁条件只为图上无序的冲突访问对生成，各阶段的内存图和阶段间事实的抬升也在这一层；
+- barrier 分段（`tl.debug_barrier`）：block 级同步，只排同一个程序里的 lane；各段各用一张内存图，同一段内和跨程序的访存都要比；`barrier:` 不变式从逐 lane 的结论抬升成本程序写过的每个地址都成立的内存事实；barrier 也可以在与 lane 无关的分支和循环里；重放与穷举交错也按程序、按段推进；
+- 并发层（`triton/concurrency.py`）：把内核的并发结构显式化成先后顺序图，节点是访存与 barrier，边是程序顺序（只在同一个 lane 上成立）与同步（block 级 barrier 的段序，只在同一个程序里的 lane 之间成立；barrier 在分支里时只连走过它的路径）；旁条件只为图上无序的冲突访问对生成，各阶段的内存图和阶段间事实的抬升也在这一层；
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **336 个单元测试全部通过**。`examples/triton/` 下 25 个内核文件里 19 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **394 个单元测试全部通过**。`examples/triton/` 下 31 个内核文件里 25 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

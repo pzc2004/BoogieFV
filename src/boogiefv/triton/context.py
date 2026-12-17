@@ -29,7 +29,8 @@ class KernelContext:
     overflow: str = None                           # int32 / int64 / f32
     fresh: list = field(default_factory=list)      # 内存图与入口时相同：mem == mem__old …
     segmented: bool = False                        # 内核里有 tl.debug_barrier：按段验证
-    segments: int = 1                              # 段数 = barrier 数 + 1
+    segments: int = 1                              # 内存图的张数（逐 lane 过程翻译完才知道）
+    barrier_ids: dict = field(default_factory=dict)  # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
 
     def scalar_decl(self, name):
         """过程参数里的声明：指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量。"""
@@ -52,7 +53,9 @@ class KernelContext:
 def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     """读参数与规约行，翻译 size / assumes / requires / covers，检查各行引用的名字。"""
     two_d = _uses_two_d(kernel)
-    barriers = _barrier_calls(kernel)
+    calls = _barrier_calls(kernel)
+    barriers = len(calls)
+    barrier_ids = {id(n): k for k, n in enumerate(calls)}
     if len(spec["barrier"]) != barriers:
         raise TritonError(f"内核里有 {barriers} 个 tl.debug_barrier，需要写 {barriers} 行 barrier:"
                           f"（每个 barrier 一行，现在 {len(spec['barrier'])} 行）")
@@ -95,20 +98,24 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
     # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
     pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
-                     dtypes=dtypes, segmented=segmented)
+                     dtypes=dtypes, segmented=segmented, barrier_ids=barrier_ids)
     pre.setup(params)
     for stmt in kernel.body:
         pre.stmt(stmt)
     requires = [pre.boolean(_parse_expr(text)) for text in spec["requires"]]
     covers = {}
-    for ptr, (addr_text, cond_text) in spec["covers"].items():
-        addr_node, cond_node = _parse_expr(addr_text), _parse_expr(cond_text)
-        # 坐标：既不是内核参数、也不是前端引入的符号量的名字
-        free = list(dict.fromkeys(n for n in _free_names(addr_node) + _free_names(cond_node)
-                                  if n not in init.env and not n.startswith("__")))
+    # 坐标：既不是内核参数、也不是前端引入的符号量的名字。几行 covers: 可以共用坐标名
+    # （两个指针铺的是同一块地址空间）：先全部认出来，再一起放进环境
+    free_names = {ptr: list(dict.fromkeys(n for n in _free_names(_parse_expr(addr_text))
+                                          + _free_names(_parse_expr(cond_text))
+                                          if n not in init.env and not n.startswith("__")))
+                  for ptr, (addr_text, cond_text) in spec["covers"].items()}
+    for free in free_names.values():
         for name in free:
             init.env[name] = (name, "int", ())
-        covers[ptr] = (init.arith(addr_node), init.boolean(cond_node), free)
+    for ptr, (addr_text, cond_text) in spec["covers"].items():
+        covers[ptr] = (init.arith(_parse_expr(addr_text)), init.boolean(_parse_expr(cond_text)),
+                       free_names[ptr])
     for name in spec["tiles"]:
         if name not in {c for entry in covers.values() for c in entry[2]}:
             raise TritonError(f"tiles: 里的坐标 {name} 没有出现在任何 covers: 行里")
@@ -130,7 +137,8 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
         scalars=scalars, dtypes=dtypes, floats=floats, sizes=sizes, disjoint_facts=disjoint_facts,
         assumes=assumes, requires=requires, covers=covers,
         declared={frozenset(pair) for pair in spec["disjoint"]},
-        overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1)
+        overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1,
+        barrier_ids=barrier_ids)
 
 
 def probe_grid(ctx: KernelContext) -> Translator:
@@ -143,7 +151,7 @@ def probe_grid(ctx: KernelContext) -> Translator:
     loops = [n for n in ast.walk(kernel) if isinstance(n, ast.For)]
     probe = Translator(ctx.pointers, ctx.consts, ctx.sizes, two_d=ctx.two_d, dtypes=ctx.dtypes,
                        invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                       segmented=ctx.segmented)
+                       segmented=ctx.segmented, barrier_ids=ctx.barrier_ids)
     probe.setup(ctx.params)
     for stmt in kernel.body:
         probe.stmt(stmt)

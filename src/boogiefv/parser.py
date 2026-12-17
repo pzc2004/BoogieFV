@@ -137,21 +137,26 @@ class Parser:
             left = self._connect(And, left, self.parse_not())
         return left
 
+    def _is_bool(self, node) -> bool:
+        """布尔上下文里的节点：布尔表达式，或者返回 bool 的未解释函数应用。"""
+        return isinstance(node, BExpr) or (isinstance(node, FuncApp)
+                                           and self.functions[node.name].ret == "bool")
+
     def parse_not(self):
         if self.accept("!"):
             operand = self.parse_not()
-            if not isinstance(operand, BExpr):
+            if not self._is_bool(operand):
                 raise ParseError("! 的操作数必须是布尔表达式")
             return Not(operand)
         return self.parse_batom()
 
     def _connect(self, cls, left, right):
-        if not isinstance(left, BExpr) or not isinstance(right, BExpr):
+        if not self._is_bool(left) or not self._is_bool(right):
             raise ParseError("算术表达式不能直接参与 && / || / ==>")
         return cls(left, right)
 
     def _compare(self, op, left, right):
-        left_bool, right_bool = isinstance(left, BExpr), isinstance(right, BExpr)
+        left_bool, right_bool = self._is_bool(left), self._is_bool(right)
         if left_bool and right_bool:
             same = And(Imp(left, right), Imp(right, left))
             if op == "==":
@@ -173,6 +178,8 @@ class Parser:
         if op in CMP_OPS:
             self.next()
             return self._compare(op, left, self.parse_operand())
+        if isinstance(left, FuncApp) and self.functions[left.name].ret == "bool":
+            return left
         if isinstance(left, Expr):
             if self.bare_arith:
                 return left

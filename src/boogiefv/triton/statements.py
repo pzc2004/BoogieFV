@@ -12,6 +12,10 @@ from .syntax import _loop_header
 from .syntax import _parse_expr
 
 
+ATOMIC_CALLS = ("tl.atomic_add", "tl.atomic_max", "tl.atomic_min",
+                "tl.atomic_xchg", "tl.atomic_cas")
+
+
 class Statements:
     """语句的翻译：赋值、写入、循环、分支。
     """
@@ -20,7 +24,7 @@ class Statements:
         if self.frozen:
             return
         self.last_support = None
-        if (isinstance(value, ast.Call) and _func_name(value.func) == "tl.atomic_add") \
+        if (isinstance(value, ast.Call) and _func_name(value.func) in ATOMIC_CALLS) \
                 or any(isinstance(n, ast.Name) and n.id in self.tainted for n in ast.walk(value)):
             self.tainted.add(name)   # 原子操作的返回值及其派生值不能进规约
         if self.is_bool(value):
@@ -33,6 +37,8 @@ class Statements:
         text, shape = self.eval_bool(value)
         if self.frozen:   # 求值时遇到了第一次读内存：这个变量不算"读内存之前"能算出来的
             return
+        if not self.uniform(text):
+            self.nonuniform.add(name)
         self.support[name] = self.expr_support(text, value)
         if self.inline:
             self.env[name] = (text, "formula", shape)
@@ -50,11 +56,14 @@ class Statements:
         text, shape = self.eval_arith(value)
         if self.frozen:
             return
+        if not self.uniform(text):
+            self.nonuniform.add(name)
         from_load = isinstance(value, ast.Call) and _func_name(value.func) == "tl.load" \
             and self.accesses and self.accesses[-1].kind == "load"
         if from_load:
             self.loads[name] = (self.accesses[-1].ptr, value.args[0],
                                 self.keyword(value, "mask"), shape)
+            self.load_segs[name] = self.seg
             self.support[name] = self.access_support(self.accesses[-1])
         else:
             self.loads.pop(name, None)
@@ -101,6 +110,9 @@ class Statements:
         support |= self.access_support(acc)
         acc.support = frozenset(support)
         self.accesses.append(acc)
+        self.path_stores.append(acc)
+        if self.nested == 0:
+            self.top_stores.add(id(acc))
         if self.inline:
             self.inline_stores += 1
             return
@@ -109,16 +121,25 @@ class Statements:
             self.emit(f"{self.mem(ptr)}[{index}] := {value};")
         else:
             self.emit(f"if ({mask}) {{ {self.mem(ptr)}[{index}] := {value}; }}")
+        if self.segmented and self.nested and mask is not None:
+            # 分支或循环里的写入：frame 条件就在写入处断言（之后的语句可能改写同一张图）
+            self.emit(f"assert {self.frame(acc)};")
+            self.framed.add(id(acc))
 
-    def block_stmts(self, stmts):
-        saved, saved_trace = self.stmts, self.trace
+    def block_stmts(self, stmts, close=None):
+        """翻译一块语句。close 给出时，块结束时把块里临时用的内存图并回这张图。"""
+        saved, saved_trace, saved_base = self.stmts, self.trace, self.base
         self.stmts, self.trace = [], []
+        self.base = saved_base + len(saved)
         self.nested += 1
         try:
             for stmt in stmts:
                 self.stmt(stmt)
+            if close is not None:
+                self.copy_back(close)
         finally:
             self.nested -= 1
+            self.base = saved_base
         block, block_trace = self.stmts, self.trace
         self.stmts, self.trace = saved, saved_trace
         return block, block_trace
@@ -135,32 +156,51 @@ class Statements:
 
         逐 lane 过程里：先 assert 这一段结束时的 barrier: 不变式（逐 lane 的那一份）和
         frame 条件，再发出 barrier; 语句，下一段换用下一张内存图。旁条件重放里只记下
-        段号加一。barrier 只能出现在内核体顶层：这样所有 lane 走到的 barrier 序列相同。
+        路径上经过了这个 barrier、段号加一。
+
+        barrier 可以出现在内核体顶层、与 lane 无关的 if 分支里、循环次数与 lane 无关的循环
+        里：同一个程序的所有 lane 走过的 barrier 序列相同。分支或循环体结束时，里面临时
+        用的内存图并回进来之前的那张（copy_back）。
         """
         if call.args or call.keywords:
             raise TritonError("tl.debug_barrier 不带参数")
         if self.frozen:
             return
         if self.nested:
-            raise TritonError("tl.debug_barrier 只能出现在内核体顶层（不支持分支或循环里的 barrier）")
-        k = len(self.barrier_lines)
-        self.barrier_lines.append(self.src_line)
-        self.barrier_states.append((dict(self.inv_defs), set(self.inv_bad), set(self.locals)))
+            for text in self.branch_conds + [t for bounds in self.loop_bounds for t in bounds]:
+                if not self.uniform(text):
+                    raise TritonError("分支或循环里的 tl.debug_barrier 要求分支条件、循环次数都与 lane 无关"
+                                      "（同一个程序的所有 lane 走过的 barrier 序列相同）")
+        k = self.barrier_ids.get(id(call))
+        if k is None:
+            raise TritonError("tl.debug_barrier 只能出现在内核体里")
+        self.barrier_lines[k] = self.src_line
         if self.inline:
+            self.path_barriers.append(k)
             self.seg += 1
             return
+        state = (dict(self.inv_defs), set(self.inv_bad), set(self.locals), set(self.loop_vars))
         if self.barrier_specs is not None:
             if k >= len(self.barrier_specs):
                 raise TritonError(f"第 {k + 1} 个 barrier 没有对应的 barrier: 行")
-            text = self.invariant(self.barrier_specs[k])
+            text = self.invariant(self.barrier_specs[k], state)
             self.trace.append(("assert", "barrier", text, self.src_line))
             self.emit(f"assert {text};")
-            for a in self.accesses:
-                if a.seg == self.seg and a.kind == "store" and a.mask is not None:
-                    self.emit(f"assert !({a.mask}) ==> {self.unchanged(a)};")
+            for a in self.path_stores:
+                if a.seg == self.seg and a.mask is not None and id(a) not in self.framed:
+                    self.emit(f"assert {self.frame(a)};")
+                    self.framed.add(id(a))
+        # 下一段的图从当前这张接上：barrier 之后，这个 lane 看到的内存是它自己 barrier 之前
+        # 写下的东西，加上抬升后的前提（同一个程序里别的 lane 写下的）
+        self.copy_maps(self.seg + 1, self.seg, snapshot_now=True)
         self.emit("barrier;")
-        self.barrier_positions.append(len(self.stmts))
+        self.barrier_positions[k] = self.base + len(self.stmts)
+        self.barrier_segs[k] = self.seg
+        self.barrier_stores[k] = [a for a in self.path_stores if a.seg == self.seg]
+        self.barrier_guards[k] = list(self.branch_conds)
+        self.barrier_states[k] = state
         self.seg += 1
+        self.max_seg = max(self.max_seg, self.seg)
 
     def loop_type(self, name, body) -> str:
         """循环里赋值的变量类型：循环体里有一次赋的是 f32 就按 f32 声明。"""
@@ -196,7 +236,7 @@ class Statements:
                 out.append(f"({name} == {text})")
         out += [text for text in self.loop_preconditions()
                 if not mentions(text)
-                and not (writes_mem and re.search(r"\bmemf?(__old)?\b", text))]
+                and not (writes_mem and re.search(r"\bmemf?\d*(__old|_r)?\b", text))]
         if writes_mem:
             out += self.disjoint_facts
         out += [f"({text} == 0 || {text} == 1)"
@@ -242,22 +282,26 @@ class Statements:
 
     def _stmt_for(self, node):
         """for k in range(...)：翻译成带不变式的 while；内联重放时只走一遍循环体。"""
-        var, lo, hi, step = _loop_header(node)
+        var, lo, hi, step = _loop_header(node, self.consts)
         assigned = _assigned_names(node.body)
         if var in assigned:
             raise TritonError(f"循环变量 {var} 不能在循环体里赋值")
         if self.inline:
-            # 旁条件只重放一遍循环体：循环里的读取不参与旁条件（地址随迭代变化），
+            # 旁条件只重放一遍循环体：循环里地址随迭代变化的读取不参与旁条件，
             # 循环里的写入要求地址和掩码与迭代无关；循环里赋值的变量之后不能用。
             self.poisoned |= set(assigned) | {var}
             self.env[var] = (var, "int", ())   # 循环变量在内联重放里只是一个符号名
             self.loop_names.append(set(assigned) | {var})
+            self.loop_vars.append(var)
+            self.loop_bounds.append((self.arith(lo), self.arith(hi)))
             self.nested += 1
             try:
                 for inner_stmt in node.body:
                     self.stmt(inner_stmt)
             finally:
                 self.nested -= 1
+                self.loop_bounds.pop()
+                self.loop_vars.pop()
                 self.loop_names.pop()
             return
         hints = [text for name, text in self.invariants
@@ -284,14 +328,21 @@ class Statements:
         def mentions_loop(text):
             return bool(loop_names & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)))
 
-        writes_mem = any(isinstance(n, ast.Call) and _func_name(n.func) in ("tl.store", "tl.atomic_add")
+        writes_mem = any(isinstance(n, ast.Call) and _func_name(n.func) in ("tl.store",) + ATOMIC_CALLS
                          for n in ast.walk(ast.Module(body=node.body, type_ignores=[])))
         inv_texts += self.auto_invariants(loop_names, writes_mem)
         self.emit(f"while ({var} < {hi_text})")
         for text in inv_texts:
             self.emit(f"  invariant {text};")
         self.emit("{")
-        body_stmts, body_trace = self.block_stmts(node.body)
+        saved = self.seg
+        self.loop_vars.append(var)
+        self.loop_bounds.append((lo_text, hi_text))
+        try:
+            body_stmts, body_trace = self.block_stmts(node.body, close=saved)
+        finally:
+            self.loop_bounds.pop()
+            self.loop_vars.pop()
         self.stmts += body_stmts
         self.trace.append(("loop", var, hi_text, str(step), body_trace))
         self.src_line = node.lineno
@@ -317,22 +368,33 @@ class Statements:
             finally:
                 self.check_poison = False
             self.path_conds.append(cond if decision else f"!({cond})")
+            self.branch_conds.append(cond)
             self.nested += 1
             try:
                 for stmt in (node.body if decision else node.orelse):
                     self.stmt(stmt)
             finally:
                 self.nested -= 1
+                self.branch_conds.pop()
             return
         cond = self.boolean(node.test)
-        then_stmts, then_trace = self.block_stmts(node.body)
-        else_stmts, else_trace = self.block_stmts(node.orelse)
-        self.trace.append(("if", cond, then_trace, else_trace))
+        saved, mark = self.seg, len(self.path_stores)
+        self.branch_conds.append(cond)
         self.src_line = node.lineno
         self.emit(f"if ({cond}) {{")
-        self.stmts += then_stmts
-        self.emit("} else {")
-        self.stmts += else_stmts
+        try:
+            then_stmts, then_trace = self.block_stmts(node.body, close=saved)
+            self.stmts += then_stmts
+            self.src_line = node.lineno
+            self.emit("} else {")
+            else_stmts, else_trace = self.block_stmts(node.orelse, close=saved)
+            self.stmts += else_stmts
+        finally:
+            self.branch_conds.pop()
+        self.seg = saved
+        del self.path_stores[mark:]   # 分支里的写入不在之后的路径上
+        self.trace.append(("if", cond, then_trace, else_trace))
+        self.src_line = node.lineno
         self.emit("}")
 
     def _stmt_call(self, call):
@@ -340,7 +402,7 @@ class Statements:
         if fname == "tl.store":
             self.store(call)
             return
-        if fname == "tl.atomic_add":
+        if fname in ATOMIC_CALLS:
             self.eval_call(call)   # 返回值丢弃
             return
         if fname == "tl.debug_barrier":

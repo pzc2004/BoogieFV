@@ -30,13 +30,14 @@ class Translator(Expressions, Builtins, Statements):
                  freeze_at_load=False, decisions=None, overflow=None,
                  invariants=None, single_loop=True, preconditions=None,
                  disjoint_facts=None, dtypes=None, float_check=False,
-                 segmented=False, barrier_specs=None):
+                 segmented=False, barrier_specs=None, barrier_ids=None):
         # ---- 配置：内核的参数、规约行与检查开关 ----
         self.pointers = pointers
         self.consts = consts
         self.sizes = sizes
         self.dtypes = dict(dtypes or {})       # 指针参数名 -> "f32"（缺省是 int）
         self.two_d = two_d
+        self.arange_axis = 0               # 裸 tl.arange 按哪一维取值（补维表达式里会临时改）
         self.overflow = overflow               # (下界, 上界)：算术结果必须落在机器整数的范围内
         self.float_check = float_check         # 浮点运算的结果必须是有限值
         self.invariants = list(invariants or [])           # [(循环变量或 None, 表达式文本)]
@@ -45,6 +46,7 @@ class Translator(Expressions, Builtins, Statements):
         self.disjoint_facts = list(disjoint_facts or [])   # disjoint: 声明的区间不重叠
         self.segmented = segmented             # 内核里有 tl.debug_barrier：各段用各自的内存图 mem0 / mem1 …
         self.barrier_specs = barrier_specs     # barrier: 行（每个 barrier 一行）；None 表示不翻译不变式
+        self.barrier_ids = barrier_ids or {}   # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
         # ---- 模式 ----
         self.inline = inline                   # 内联重放：不产生语句，只记录展开后的表达式
         self.inline_view = False               # 临时用内联方式再算一遍表达式
@@ -72,17 +74,33 @@ class Translator(Expressions, Builtins, Statements):
         # ---- barrier 分段 ----
         self.seg = 0                           # 当前是第几段
         self.nested = 0                        # 所处的分支 / 循环层数（barrier 只能在内核体顶层）
-        self.barrier_lines = []                # 每个 barrier 的内核源码行号
-        self.barrier_states = []               # 每个 barrier 处的局部变量快照（抬升不变式时用）
-        self.barrier_positions = []            # 每个 barrier 语句之后在 stmts 里的下标（下一段的前提插在这里）
+        self.barrier_lines = {}                # 第几个 barrier -> 内核源码行号
+        self.barrier_states = {}               # 第几个 barrier -> 局部变量快照（抬升不变式时用）
+        self.barrier_positions = {}            # 第几个 barrier -> 它之后在 stmts 里的下标（下一段的前提插在这里）
+        self.barrier_segs = {}                 # 第几个 barrier -> 它之前的内存图下标
+        self.barrier_stores = {}               # 第几个 barrier -> 到达它之前本 lane 的写入
+        self.barrier_guards = {}               # 第几个 barrier -> 包着它的分支条件
+        self.path_barriers = []                # 内联重放：这条路径依次经过哪几个 barrier
+        self.branch_conds = []                 # 所处的 if 的条件文本
+        self.loop_bounds = []                  # 所处的循环的 (下界, 上界) 文本
+        self.loop_vars = []                    # 所处的循环的循环变量
+        self.top_stores = set()                # 在内核体顶层执行的写入（id）
+        self.path_stores = []                  # 当前路径上、到当前位置为止的写入
+        self.nonuniform = set()                # 赋值结果与 lane 有关（或依赖读进来的值）的局部变量
+        self.framed = set()                    # 已经发出过 frame 断言的写入（id）
+        self.base = 0                          # 外层语句块已有的语句数（块内语句在整段代码里的位置）
+        self.max_seg = 0                       # 用到过的最大的内存图下标
         self.locals = set()                    # 逐 lane 过程里的局部变量：声明过的名字与临时变量
         self.assigned = {}                     # 局部变量名 -> 赋值次数
         self.inv_defs = {}                     # 能进 barrier: 不变式的局部变量 -> (定义式, 类型, 形状)
         self.inv_bad = set()                   # 其余局部变量：赋值多次、在分支 / 循环里赋值，或定义式里有内存
         self.inv_mode = False                  # 正在翻译 barrier: 不变式
         self._inv_defs = {}                    # 这次翻译用的定义式（某个 barrier 处的快照）
+        self._inv_offsets = {}                 # id(read 调用节点) -> 偏移文本（抬升时把某次 read 换成指定地址）
+        self._inv_loop_vars = set()            # 这个 barrier 所在循环的循环变量（可以在不变式里引用）
         self.inv_views = True                  # 不变式里 read() 对只读指针用不用视图
-        self.atomic_stmts = set()   # tl.atomic_add 的读-改-写语句在 stmts 里的下标（重放时不可被打断）
+        self.atomic_stmts = set()   # 原子操作的读-改-写语句在 stmts 里的下标（重放时不可被打断）
+        self.atomic_reads = []      # 原子操作返回的旧值：[(变量, 内存图, 地址文本)]（验证时 havoc，重放时读内存）
         # ---- 内联重放的状态 ----
         self.decisions = list(decisions or [])   # 依次遇到 if 取哪个分支（True / False）
         self.path_conds = []                     # 到达当前语句要经过的分支条件
@@ -95,6 +113,12 @@ class Translator(Expressions, Builtins, Statements):
         # ---- 规约里用到的只读视图、求和函数与原子加 ----
         self.view_ptrs = set()     # ensures 里通过只读视图 mem_r / memf_r 读取的指针
         self.used_sums = set()     # 用到的求和函数："int"
+        self.used_math = set()     # 用到的数学函数（tl.exp 之类）：名字
+        self.used_dots = {}        # tl.dot 的未解释函数：函数名 -> "int" | "f32"
+        self.used_tile_fns = {}    # tl.cumsum / tl.sort / tl.flip 的未解释函数：函数名 -> (类型, 维数)
+        self.tile_fn_count = 0
+        self.dot_count = 0
+        self.load_segs = {}        # 直接来自 tl.load 的变量 -> 读取发生在第几段
         self.sum_ptrs = set()      # tl.sum 的输入指针与规约里 sum(p, a, b) 的指针
         self.bridges = []          # tl.sum 循环体里 assume 的桥接等式（只用于说明）
         self.atomic_ptrs = set()   # 被 tl.atomic_add 写入的指针
@@ -169,6 +193,56 @@ class Translator(Expressions, Builtins, Statements):
     def identifiers(text) -> set:
         return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
 
+    def uniform(self, text: str) -> bool:
+        """表达式在同一个程序的所有 lane 上是不是同一个值：不依赖 lane 下标，也不依赖读进来的值。
+
+        分支或循环里的 barrier 靠这一点：同一个程序的所有 lane 走过的 barrier 序列相同。
+        """
+        names = self.identifiers(text)
+        seen = set()
+        while names:
+            name = names.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            if name.startswith("__lane"):
+                return False
+            if name in self.loop_vars or name in ("true", "false"):
+                continue
+            if name in self.params or name in self.consts or name in self.grid \
+                    or name.startswith("__pid") or name.startswith("n_programs"):
+                continue
+            if name in self.nonuniform:
+                return False
+            entry = self.env.get(name) if self.inline else self.defs.get(name)
+            if entry is None or not isinstance(entry[0], str):
+                return False
+            if re.search(r"\bmemf?\d*\b", entry[0]):
+                return False
+            names |= self.identifiers(entry[0])
+        return True
+
+    def copy_maps(self, dst: int, src: int, snapshot_now: bool = False):
+        """整张内存图的复制：mem{dst} 及其视图取自 mem{src}；快照取自 mem{src} 的快照，
+        snapshot_now 为真时取自 mem{src} 本身（barrier 之前：下一段的快照就是此刻的内存）。"""
+        for base in ("mem", "memf"):
+            if base == "memf" and not any(self.dtypes.get(p) == "f32" for p in self.pointers):
+                continue
+            self.emit(f"{base}{dst} := {base}{src};")
+            self.emit(f"{base}{dst}__old := {base}{src}{'' if snapshot_now else '__old'};")
+            if any((self.dtypes.get(p) == "f32") == (base == "memf") for p in self.view_ptrs):
+                self.emit(f"{base}{dst}_r := {base}{src};")
+
+    def copy_back(self, target: int):
+        """分支或循环体结束时，把里面临时用的内存图并回进来之前的那张。
+
+        之后两条路径的 lane 又用同一张图；走过 barrier 的那条路径上，这张图连同快照一起
+        换成 barrier 之后的内存。
+        """
+        if self.seg != target:
+            self.copy_maps(target, self.seg)
+            self.seg = target
+
     def track_pure(self, name, text, kind, shape):
         """记下局部变量的定义式能不能进 barrier: 不变式。
 
@@ -193,10 +267,12 @@ class Translator(Expressions, Builtins, Statements):
         binding 先代进去（抬升时把 tile 变量换成地址坐标），其余局部变量再展开：
         这样 mask = offs < n 这样的定义直接变成 i < n，不必绕道程序号与 lane 下标。
         """
-        inv_defs, inv_bad, local_names = state or (self.inv_defs, self.inv_bad, self.locals)
+        inv_defs, inv_bad, local_names = (state or (self.inv_defs, self.inv_bad, self.locals))[:3]
+        loop_vars = set(state[3]) if state and len(state) > 3 else set()
         raw = {name: entry for name, entry in inv_defs.items()
                if name not in inv_bad
-               and not (self.identifiers(entry[0]) & (inv_bad | (local_names - set(inv_defs))))}
+               and not (self.identifiers(entry[0])
+                        & (inv_bad | (local_names - set(inv_defs) - loop_vars)))}
         if binding:
             raw = {name: (_substitute(text, {n: e[0] for n, e in binding.items()}), kind, shape)
                    for name, (text, kind, shape) in raw.items()}
@@ -210,31 +286,37 @@ class Translator(Expressions, Builtins, Statements):
             out[name] = (text, kind, shape)
         return out
 
-    def invariant(self, node, state=None, binding=None, views=True):
+    def invariant(self, node, state=None, binding=None, views=True, offsets=None):
         """把一行 barrier:（或其中的一部分）翻译成 Boogie++ 文本。
 
         state 是某个 barrier 处的局部变量快照 (inv_defs, inv_bad, locals)；binding 把 tile
-        变量换成给定的坐标（抬升成"对所有地址成立"时用）；views=False 时 read() 不走只读视图。
+        变量换成给定的坐标；offsets 把某次 read(p, e) 的偏移 e 换成给定的地址文本（抬升成
+        "在这个地址上成立"时用）；views=False 时 read() 不走只读视图。
         """
         defs = dict(self.pure_defs(state, binding))
         defs.update(binding or {})
-        saved = (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views)
+        saved = (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_offsets,
+                 self._inv_loop_vars)
         self.spec_mode = self.inv_mode = True
         self._inv_defs, self.inv_views = defs, views
+        self._inv_offsets = offsets or {}
+        self._inv_loop_vars = set(state[3]) if state and len(state) > 3 else set()
         try:
             return self.boolean(_parse_expr(node) if isinstance(node, str) else node)
         finally:
-            self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views = saved
+            (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_offsets,
+             self._inv_loop_vars) = saved
 
     def inv_arith(self, node, state=None):
         """不变式里一个算术表达式的文本（与 invariant 用同一套规则）。"""
-        saved = (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views)
+        saved = (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_loop_vars)
         self.spec_mode = self.inv_mode = True
         self._inv_defs, self.inv_views = self.pure_defs(state), False
+        self._inv_loop_vars = set(state[3]) if state and len(state) > 3 else set()
         try:
             return self.arith(node)
         finally:
-            self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views = saved
+            self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_loop_vars = saved
 
     def zero(self, ty: str) -> str:
         return "0.0" if ty == "f32" else "0"
