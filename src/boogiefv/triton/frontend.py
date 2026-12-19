@@ -417,9 +417,12 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
     if lock is not None and lock != spec_version:
         raise SpecLockError(f"规约已被修改：lock 记录 {lock}，当前 {spec_version}")
     results = []
+    warnings = []
     for name, bpl in program.procedures:
         report = verify_source(bpl, timeout_ms)
         mapping = program.lines.get(name, {})
+        warnings += [{"kind": w["kind"], "description": f"[{name}] {w['description']}",
+                      "line": mapping.get(w["line"], 0)} for w in report.warnings]
         for r in report.results:
             # 行号换回内核源码；逐 lane 过程失败时再定位到具体是哪条访存断言不成立
             kind, desc = r.vc.kind, f"[{name}] {program.labels.get(name, r.vc.description)}"
@@ -447,4 +450,4 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
             results.append(r)
     return Report(results, spec_version, source_hash(source),
                   spec_locked=lock is not None,
-                  spec_matches_lock=True if lock is not None else None), program
+                  spec_matches_lock=True if lock is not None else None, warnings=warnings), program

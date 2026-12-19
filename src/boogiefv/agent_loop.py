@@ -51,6 +51,7 @@ def build_feedback(report, program=None) -> dict:
         "status": data["status"],
         "unreachable": data["unreachable"],
         "hint": hint,
+        "warnings": data["warnings"],
         "spec_version": data["spec_version"],
         "spec_locked": data["spec_locked"],
         "failed": failed,

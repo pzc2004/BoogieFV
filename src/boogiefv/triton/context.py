@@ -96,13 +96,17 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
             raise TritonError(f"disjoint: {a} 和 {b} 都需要先用 size: 声明大小")
         disjoint_facts.append(f"({a} + {sizes[a]} <= {b} || {b} + {sizes[b]} <= {a})")
     assumes = [init.boolean(_parse_expr(text)) for text in spec["assumes"]]
-    # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些
-    pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
-                     dtypes=dtypes, segmented=segmented, barrier_ids=barrier_ids)
-    pre.setup(params)
-    for stmt in kernel.body:
-        pre.stmt(stmt)
-    requires = [pre.boolean(_parse_expr(text)) for text in spec["requires"]]
+    # requires 可以引用内核变量（mask、offsets 等），但只能是第一次读内存之前定义的那些。
+    # 没有 requires: 行时不必重放：重放只到第一次读内存为止，分支里有赋值就会报
+    # "requires 里不能引用定义在 if 分支里的变量"，与 requires 无关
+    requires = []
+    if spec["requires"]:
+        pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
+                         dtypes=dtypes, segmented=segmented, barrier_ids=barrier_ids)
+        pre.setup(params)
+        for stmt in kernel.body:
+            pre.stmt(stmt)
+        requires = [pre.boolean(_parse_expr(text)) for text in spec["requires"]]
     covers = {}
     # 坐标：既不是内核参数、也不是前端引入的符号量的名字。几行 covers: 可以共用坐标名
     # （两个指针铺的是同一块地址空间）：先全部认出来，再一起放进环境

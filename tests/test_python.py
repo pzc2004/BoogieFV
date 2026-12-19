@@ -199,6 +199,17 @@ class TestPythonTermination(unittest.TestCase):
         self.assertEqual([r.vc.kind for r in failed(verify(text))], ["variant"])
 
 
+class TestPythonVacuity(unittest.TestCase):
+    def test_non_terminating_loop_is_flagged(self):
+        """grow_forever：不写 decreases 时验证通过，但循环不会退出，后条件是空的。"""
+        report = verify(source("grow_forever.py"))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("循环不会退出" in w["description"] for w in report.warnings))
+
+    def test_terminating_loop_has_no_warning(self):
+        self.assertEqual(verify(source("sum_to.py")).warnings, [])
+
+
 class TestPythonRejects(unittest.TestCase):
     def test_unsupported_syntax(self):
         cases = {

@@ -223,9 +223,10 @@ def bexpr_smt(b, env: dict = None, funcs: dict = None) -> str:
     raise TypeError(f"未知布尔节点: {b!r}")
 
 
-def vc_script(vc: VC, extra=None, decls=None) -> str:
+def vc_script(vc: VC, extra=None, decls=None, negate: bool = True) -> str:
     """完整 SMT-LIB 脚本：按类型环境声明自由变量，断言 VC 的否定。
-    extra 为可选附加约束（如程序前条件），用于优化反例展示。"""
+    extra 为可选附加约束（如程序前条件），用于优化反例展示。
+    negate=False 时断言公式本身（查可满足性用）。"""
     names = set(free_vars(vc.formula))
     if extra is not None:
         names |= free_vars(extra)
@@ -238,7 +239,8 @@ def vc_script(vc: VC, extra=None, decls=None) -> str:
         f" {smt_sort(decl.ret)})"
         for name, decl in sorted(funcs.items()))
     env = decls or {}
-    script = f"{decls_text}\n(assert (not {bexpr_smt(vc.formula, env, funcs)}))\n"
+    text = bexpr_smt(vc.formula, env, funcs)
+    script = f"{decls_text}\n(assert {'(not ' + text + ')' if negate else text})\n"
     if extra is not None:
         script += f"(assert {bexpr_smt(extra, env, funcs)})\n"
     return script
@@ -365,6 +367,23 @@ def _run(script: str, timeout_ms: int, tactic=None, seed: int = 0):
     solver.set("random_seed", seed)
     solver.add(z3.parse_smt2_string(script, ctx=ctx))
     return solver, solver.check()
+
+
+def check_satisfiable(vc: VC, timeout_ms: int = 10000, decls=None):
+    """查一条公式是否可满足：True 可满足，False 不可满足（规约空洞），None 判不了。"""
+    script = vc_script(vc, decls=decls, negate=False)
+    attempts = FP_RETRIES if FLOAT_SORT in script else RETRIES
+    result = z3.unknown
+    for tactic, seed, full in attempts:
+        limit = timeout_ms if full else min(timeout_ms, RETRY_TIMEOUT_MS)
+        _solver, result = _run(script, limit, tactic, seed)
+        if result != z3.unknown:
+            break
+    if result == z3.sat:
+        return True
+    if result == z3.unsat:
+        return False
+    return None
 
 
 def solve_vc(vc: VC, timeout_ms: int = 10000, refine_with=None, decls=None) -> VCResult:

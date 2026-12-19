@@ -1,6 +1,6 @@
 # agent 修复闭环演示
 
-演示里的“agent”都是本次会话中的 Claude：根据验证反馈手写补丁，再用 `ScriptedAgent` 注入 `run_loop`。规约先由人确认并 `lock`。反馈里的数组变量（`mem_*`）已略去；行号是内核源码行号。
+演示里的“agent”都是本次会话中的 minimax m4：根据验证反馈手写补丁，再用 `ScriptedAgent` 注入 `run_loop`。规约先由人确认并 `lock`。反馈里的数组变量（`mem_*`）已略去；行号是内核源码行号。
 
 ## 演示 1：实现写错，规约正确
 

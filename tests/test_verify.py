@@ -987,6 +987,93 @@ class TestRecursion(unittest.TestCase):
         self.assertEqual(outcome.env["r"], 0)
 
 
+class TestVacuity(unittest.TestCase):
+    """规约空洞：前条件或循环不变式不可满足时，VC 的前提恒假，后条件是"证过"的。"""
+
+    def warnings(self, src):
+        return [w["description"] for w in verify_source(src).warnings]
+
+    def test_contradictory_precondition(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n > 0 && n < 0;\n"
+               "  ensures y == 12345;\n"
+               "{ y := 0; }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "PASS")          # 后条件是假的，却"证过"了
+        self.assertEqual(len(report.warnings), 1)
+        self.assertIn("前条件自相矛盾", report.warnings[0]["description"])
+        self.assertIn("规约空洞", format_report(report))
+        self.assertEqual(report.to_dict()["warnings"], report.warnings)
+
+    def test_loop_that_never_exits(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures y == 12345;\n"
+               "{ var i: int; i := 0; y := 0;\n"
+               "  while (i >= 0)\n"
+               "    invariant i >= 0;\n"
+               "  { } }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("循环不会退出" in d for d in self.warnings(src)))
+        self.assertEqual(report.warnings[0]["line"], 5)
+
+    def test_unreachable_loop(self):
+        """n >= 0 的过程里，if (n < 0) 分支里的循环不可达：只报最粗的一级。"""
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y == 0;\n"
+               "{ var i: int; i := 0; y := 0;\n"
+               "  if (n < 0) {\n"
+               "    while (i < n)\n"
+               "      invariant i >= 0;\n"
+               "    { i := i + 1; }\n"
+               "  } }")
+        found = self.warnings(src)
+        self.assertEqual(len(found), 1)
+        self.assertIn("循环不可达", found[0])
+
+    def test_contradictory_invariant(self):
+        """不变式自相矛盾：可达的循环在入口 VC 上就被拒收；不可达的循环里它让一切后条件变空。"""
+        loop = ("  while (i < n)\n"
+                "    invariant i >= 0 && i < 0;\n"
+                "  { i := i + 1; }\n")
+        head = ("procedure f(n: int) returns (y: int)\n"
+                "  requires n >= 0;\n"
+                "  ensures y == 0;\n"
+                "{ var i: int; i := 0; y := 0;\n")
+        self.assertEqual(verify_source(head + loop + "}").status, "FAIL")
+        found = self.warnings(head + "  if (n < 0) {\n" + loop + "  } }")
+        self.assertEqual(len(found), 1)
+        self.assertIn("不变式自相矛盾", found[0])
+
+    def test_loop_body_never_runs(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires true;\n"
+               "  ensures y == 0;\n"
+               "{ var i: int; i := 0; y := 0;\n"
+               "  while (i < 0)\n"
+               "    invariant i == 0;\n"
+               "  { i := i + 1; } }")
+        found = self.warnings(src)
+        self.assertTrue(any("循环体不可达" in d for d in found))
+        self.assertFalse(any("循环不会退出" in d for d in found))
+
+    def test_ordinary_program_has_no_warnings(self):
+        src = ("procedure f(n: int) returns (y: int)\n"
+               "  requires n >= 0;\n"
+               "  ensures y == n;\n"
+               "{ var i: int; i := 0; y := 0;\n"
+               "  while (i < n)\n"
+               "    invariant i >= 0 && i <= n && y == i;\n"
+               "  { i := i + 1; y := y + 1; } }")
+        report = verify_source(src)
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual(report.warnings, [])
+        self.assertEqual(report.to_dict()["warnings"], [])
+        self.assertNotIn("规约空洞", format_report(report))
+
+
 class TestHavoc(unittest.TestCase):
     """havoc x：x 之后取任意值。引入的新名字不能和程序里已声明的变量撞名。"""
 

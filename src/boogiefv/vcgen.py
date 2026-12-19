@@ -438,6 +438,62 @@ def split_vc(vc: VC) -> list:
             for i, part in enumerate(parts, 1)]
 
 
+@dataclass
+class VacuityCheck:
+    """一条规约空洞检查：vc.formula 是要查可满足性的式子。"""
+    vc: VC
+    group: int       # 同一个循环的检查属于同一组
+    level: int       # 0 不变式本身；1 循环可达；2 循环体可达、循环可退出
+
+
+def vacuity_checks(program: Program) -> list:
+    """规约空洞检查：前条件、循环不变式是否可满足。
+
+    验证结论是"若程序终止且不崩，则满足规约"。前条件或循环不变式不可满足时，VC 的前提
+    恒假，任何后条件都能"证过"：过程的前条件自相矛盾、循环不变式自相矛盾、循环不可达、
+    循环体不可达、循环不会退出（循环之后的后条件是空的）。这些只报出来，不影响 PASS / FAIL。
+    同一个循环里粗一级的检查不可满足时（不变式自相矛盾、循环不可达），不再报细一级的。
+    """
+    axioms = [axiom.formula for axiom in program.axioms]
+    out = []
+    named = len(program.procedures) > 1
+    for proc in program.procedures:
+        prefix = f"[{proc.name}] " if named else ""
+        if proc.requires is not None:
+            out.append(VacuityCheck(VC("vacuity", prefix + "过程的前条件自相矛盾（任何输入都不满足它）",
+                                       _and(*axioms, proc.requires), proc.line), -1, 0))
+        # 循环的可达性从过程的前条件出发判断：n >= 0 的过程里，if (n < 0) 分支里的循环不可达
+        _loop_vacuity(proc.body, _and(*axioms, proc.requires), out, prefix, len(out))
+    for check in out:
+        check.vc.decls = program.decls
+        check.vc.functions = dict(program.functions)
+    return out
+
+
+def _loop_vacuity(stmts: list, path: BExpr, out: list, prefix: str, group: int) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, If):
+            _loop_vacuity(stmt.then_body, _and(path, stmt.cond), out, prefix, group)
+            _loop_vacuity(stmt.else_body, _and(path, Not(stmt.cond)), out, prefix, group)
+        elif isinstance(stmt, While):
+            where = f"第 {stmt.line} 行的循环" if stmt.line else "循环"
+            group = len(out)
+            out.append(VacuityCheck(VC("vacuity", prefix + f"{where}：不变式自相矛盾",
+                                       stmt.inv, stmt.line), group, 0))
+            out.append(VacuityCheck(VC("vacuity", prefix + f"{where}：循环不可达"
+                                       "（不变式与到达它的路径条件矛盾）",
+                                       _and(path, stmt.inv), stmt.line), group, 1))
+            out.append(VacuityCheck(VC("vacuity", prefix + f"{where}：循环体不可达"
+                                       "（不变式与循环条件矛盾）",
+                                       _and(path, And(stmt.inv, stmt.cond)), stmt.line), group, 2))
+            out.append(VacuityCheck(VC("vacuity", prefix + f"{where}：循环不会退出"
+                                       "（不变式与循环条件的否定矛盾），循环之后的后条件是空的",
+                                       _and(path, And(stmt.inv, Not(stmt.cond))), stmt.line), group, 2))
+            _loop_vacuity(stmt.body, _and(path, And(stmt.inv, stmt.cond)), out, prefix, group)
+        elif isinstance(stmt, Assume):
+            path = _and(path, stmt.cond)
+
+
 def generate_vcs(program: Program) -> list:
     procs = {p.name: p for p in program.procedures}
     named = len(program.procedures) > 1

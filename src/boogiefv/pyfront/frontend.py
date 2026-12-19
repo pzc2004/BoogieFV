@@ -157,6 +157,12 @@ def verify_python(source: str, timeout_ms: int = 10000, lock: str = None):
         raise PythonError(f"生成的 Boogie++ 程序不合法：{e}")
     named = len(program.procedures) > 1           # 多于一个过程时 Boogie++ 会在描述前加 [过程名]
     results = []
+    warnings = []
+    for w in report.warnings:
+        name = next((n for n, start in starts.items() if w["line"] >= start), program.name)
+        mapping = program.lines.get(name, {})
+        warnings.append({"kind": w["kind"], "description": w["description"],
+                         "line": mapping.get(w["line"] - starts[name] + 1, 0)})
     for r in report.results:
         name = next((n for n, start in starts.items() if r.vc.line >= start), program.name)
         mapping = program.lines.get(name, {})
@@ -174,4 +180,4 @@ def verify_python(source: str, timeout_ms: int = 10000, lock: str = None):
         results.append(r)
     return Report(results, spec_version, source_hash(source),
                   spec_locked=lock is not None,
-                  spec_matches_lock=True if lock is not None else None), program
+                  spec_matches_lock=True if lock is not None else None, warnings=warnings), program

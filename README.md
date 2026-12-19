@@ -295,7 +295,7 @@ uv run boogiefv lock --triton examples/triton/vector_add_bug.py      # 闭环要
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 ```
 
-`--json` 时标准输出只有一个 JSON 对象，方便脚本或 agent 调用：验证结果是 `{"status": "PASS" | "FAIL" | "UNKNOWN", "spec_version", "source_version", "spec_locked", "spec_matches_lock", "results": [...], "notes": [...]}`，`lock` 是 `{"status": "LOCKED", "spec_version", "lock_file"}`，出错是 `{"status": "ERROR", "kind": "usage" | "io" | "parse" | "spec_lock" | "internal", "error"}`。退出码：0 通过，1 有反例，2 unknown 或输入错误，3 规约锁定被破坏。`lock` 子命令出现在参数里任意位置都算。
+`--json` 时标准输出只有一个 JSON 对象，方便脚本或 agent 调用：验证结果是 `{"status": "PASS" | "FAIL" | "UNKNOWN", "spec_version", "source_version", "spec_locked", "spec_matches_lock", "unreachable", "results": [...], "warnings": [...], "notes": [...]}`（`unreachable` 是失败的反例不满足过程前条件的条数，`warnings` 是规约空洞），`lock` 是 `{"status": "LOCKED", "spec_version", "lock_file"}`，出错是 `{"status": "ERROR", "kind": "usage" | "io" | "parse" | "spec_lock" | "internal", "error"}`。退出码：0 通过，1 有反例，2 unknown 或输入错误，3 规约锁定被破坏。`lock` 子命令出现在参数里任意位置都算。
 
 ## 验证语义与边界
 
@@ -303,6 +303,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 初始整数采用数学整数；Boogie++ 另有 `bv8` / `bv16` / `bv32` / `bv64` 类型按补码回绕，Triton 前端用 `overflow: int32` 做范围检查。
 - Triton 的 `//` 和 `%` 按 C 的语义：商向零截断，余数与被除数同号（被除数为负时与 Python 的 `//` 和 `%` 不同）；两边都是编译期常量时按 Python。Boogie++ 核心的 `div` / `mod` 是欧几里得语义，Python 前端的 `//` 和 `%` 是 Python 语义。
 - 失败的反例不满足过程的前条件时，报告里点明这是从入口到不了的状态，应加强循环不变式或前条件，而不是改规约。
+- 规约空洞检查：前条件或循环不变式不可满足时，VC 的前提恒假，任何后条件都能“证过”。验证器查一遍这些式子的可满足性，不可满足的地方报“规约空洞”（前条件自相矛盾、不变式自相矛盾、循环不可达、循环体不可达、循环不会退出），不影响 PASS / FAIL。
 - f32 按 IEEE 754 单精度精确建模：舍入、溢出成无穷、NaN 的比较语义、运算顺序都在模型里；数值误差上界暂缓。
 - 通用并发、网络通信不在第一版范围内。
 - Triton 前端只覆盖上面列出的子集，不代表完整的 Triton；`disjoint:` 声明的指针区间不重叠是人给的前提，不是验证出来的。
@@ -345,7 +346,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **402 个单元测试全部通过**。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **414 个单元测试全部通过**。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -92,6 +92,43 @@ ADD2D_BODY = """    pid_m = tl.program_id(axis=0)
 """
 
 
+class TestTritonVacuity(unittest.TestCase):
+    """规约空洞检查在 Triton 前端上：循环不变式太弱时，退出 VC 的前提恒假。"""
+
+    HEAD = ("    pid = tl.program_id(axis=0)\n"
+            "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    acc = tl.full((BLOCK,), 0, tl.int32)\n")
+    LOOP = ("    for i in range(BLOCK):\n"
+            "        acc = acc + 1\n")
+    DOC = ("    const: BLOCK = 4\n"
+           "    size: out_ptr = 4\n"
+           "    assumes: n_programs0 == 1\n"
+           "    invariant: 0 <= i and i <= BLOCK and acc == i\n")
+
+    def test_loop_in_an_infeasible_branch_is_flagged(self):
+        """n <= 100 时 if (n > 100) 分支里的循环不可达：报出来，验证照常通过。"""
+        body = (self.HEAD + "    if n > 100:\n"
+                + "".join("    " + line for line in self.LOOP.splitlines(keepends=True))
+                + "    tl.store(out_ptr + offs, acc)\n")
+        doc = self.DOC + "    assumes: n <= 100\n    ensures: read(out_ptr, offs) == 0\n"
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual(len(report.warnings), 1)
+        self.assertIn("循环不可达", report.warnings[0]["description"])
+
+    def test_complete_invariant_has_no_warning(self):
+        body = self.HEAD + self.LOOP + "    tl.store(out_ptr + offs, acc)\n"
+        doc = self.DOC + "    ensures: read(out_ptr, offs) == BLOCK\n"
+        report, _ = verify_triton(kernel(body, doc))
+        self.assertEqual(report.status, "PASS")
+        self.assertEqual(report.warnings, [])
+
+    def test_loop_examples_have_no_warnings(self):
+        for name in ("maxpool1d.py", "loop_store.py"):
+            with self.subTest(name):
+                self.assertEqual(verify_triton(source(name))[0].warnings, [])
+
+
 class TestTritonDivMod(unittest.TestCase):
     """Triton 的 // 与 % 按 C 的语义：商向零截断，余数与被除数同号。"""
 
@@ -1092,6 +1129,22 @@ class TestTritonBranches(unittest.TestCase):
             "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
             "    mask = offs < n\n"
             "    x = tl.load(x_ptr + offs, mask=mask)\n")
+
+    def test_branch_with_assignment_before_any_load_without_requires(self):
+        """没有 requires: 行时，分支里有赋值、且前面没有读内存的内核不该被拒收。"""
+        body = ("    pid = tl.program_id(axis=0)\n"
+                "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
+                "    mask = offs < n\n"
+                "    if n > 0:\n"
+                "        v = 1\n"
+                "    else:\n"
+                "        v = 0\n"
+                "    tl.store(out_ptr + offs, v, mask=mask)\n")
+        doc = ("    const: BLOCK = 8\n"
+               "    size: out_ptr = n\n"
+               "    assumes: n >= 0\n"
+               "    assumes: n <= n_programs0 * 8\n")
+        self.assertEqual(verify_triton(kernel(body, doc))[0].status, "PASS")
 
     def test_both_branches_write(self):
         body = self.HEAD + ("    if n > 0:\n"
