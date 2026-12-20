@@ -100,6 +100,9 @@ class Builtins:
         范围之外被屏蔽的地址不归这个指针管：别的指针可以在那里写（指针之间只按声明的范围
         disjoint），所以只管范围内的地址。
         """
+        if a.ptr in self.lock_protected:
+            # 受保护的数据由持锁者决定：别的 lane 可能在临界区里改过它，"没被改过"不适用
+            return "true"
         cond = f"!({a.mask})"
         size = self.sizes.get(a.ptr)
         if size is not None:

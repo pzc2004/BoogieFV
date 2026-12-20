@@ -1,6 +1,7 @@
 """内核的翻译上下文：把规约行、参数、指针类型、网格等整理成后面各阶段共用的一个结构。"""
 
 import ast
+import re
 from dataclasses import dataclass, field
 from .model import OVERFLOW_RANGES, TritonError
 from .syntax import _barrier_calls, _free_names, _is_constexpr, _parse_expr, _uses_two_d
@@ -32,6 +33,7 @@ class KernelContext:
     segments: int = 1                              # 内存图的张数（逐 lane 过程翻译完才知道）
     barrier_ids: dict = field(default_factory=dict)  # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
     locks: set = field(default_factory=set)          # locks: 声明的锁指针（至多一把）
+    lock_protected: set = field(default_factory=set)  # lock_invariant: 里读到的指针：只能在临界区里访问
 
     def scalar_decl(self, name):
         """过程参数里的声明：指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量。"""
@@ -138,6 +140,21 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
             raise TritonError(f"locks: 指向的不是指针参数 {ptr}")
     if len(spec["locks"]) > 1:
         raise TritonError("locks: 暂只支持一把锁")
+    protected = set()
+    if spec["lock_invariant"]:
+        if not spec["locks"]:
+            raise TritonError("lock_invariant: 需要先写 locks: 声明它属于哪把锁")
+        if segmented:
+            raise TritonError("lock_invariant: 暂不支持与 tl.debug_barrier 同用")
+        protected = set(re.findall(r"\b(?:read|sum)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,",
+                                   spec["lock_invariant"]))
+        if not protected:
+            raise TritonError("lock_invariant: 里要写受保护的数据：read(指针, 偏移)")
+        for ptr in sorted(protected):
+            if ptr not in pointers:
+                raise TritonError(f"lock_invariant: 里的 {ptr} 不是指针参数")
+            if ptr in spec["locks"]:
+                raise TritonError("lock_invariant: 不能读锁指针本身")
     overflow = spec["overflow"] or overflow
     if overflow is not None and overflow not in OVERFLOW_RANGES and overflow != "f32":
         raise TritonError(f"overflow: 只支持 int32 / int64 / f32，遇到 {overflow!r}")
@@ -148,7 +165,7 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
         assumes=assumes, requires=requires, covers=covers,
         declared={frozenset(pair) for pair in spec["disjoint"]},
         overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1,
-        barrier_ids=barrier_ids, locks=set(spec["locks"]))
+        barrier_ids=barrier_ids, locks=set(spec["locks"]), lock_protected=protected)
 
 
 def probe_grid(ctx: KernelContext) -> Translator:

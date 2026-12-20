@@ -66,7 +66,8 @@ class TritonProgram:
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
-             "overflow", "invariant", "disjoint", "dtype", "barrier", "release", "locks"}
+             "overflow", "invariant", "disjoint", "dtype", "barrier", "release", "locks",
+             "lock_invariant"}
 
 
 OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),

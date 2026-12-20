@@ -19,6 +19,9 @@ def check_locks(ctx, inl_paths):
         if path.lock_depth:
             raise TritonError("获取锁之后没有释放：获取和释放必须成对出现在同一块里")
         for a in path.accesses:
+            if a.ptr in ctx.lock_protected and not a.cs:
+                raise TritonError(f"指针 {a.ptr} 受锁保护（lock_invariant: 里读它），只能在临界区里访问，"
+                                  f"第 {a.line} 行在临界区外")
             if a.ptr not in ctx.locks:
                 continue
             if a.kind != "atomic" or a.op != "xchg" or a.mask is not None or a.in_loop \

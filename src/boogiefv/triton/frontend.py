@@ -237,6 +237,11 @@ def _build_lane(ctx, probe, post=None):
                       segmented=segmented, barrier_specs=spec["barrier"],
                       barrier_ids=ctx.barrier_ids, locks=ctx.locks)
     body.setup(ctx.params)
+    body.lock_protected = ctx.lock_protected
+    if spec["lock_invariant"]:
+        # 不变式只提参数、常量、网格变量和受保护的内存（读当前内存图，不走只读视图）
+        body.lock_invariant = body.invariant(spec["lock_invariant"], state=({}, set(), set()),
+                                            views=False)
     if segmented:
         body.view_ptrs = probe_views      # barrier: 不变式在翻译内核体的过程中就要用到
     for stmt in kernel.body:
@@ -385,6 +390,10 @@ def _check_ensures(ctx, body, atomic_ptrs, functional):
                                   f"调度顺序，不能出现在 ensures 里（用 atomic_sum 给出功能规约）")
             if isinstance(node, ast.Name) and node.id in body.tainted:
                 raise TritonError("原子操作的返回值取决于调度顺序，不能出现在 ensures 里")
+            if isinstance(node, ast.Call) and _func_name(node.func) in ("read", "old_read", "sum") \
+                    and isinstance(node.args[0], ast.Name) and node.args[0].id in ctx.lock_protected:
+                raise TritonError(f"指针 {node.args[0].id} 受锁保护，最终内容由临界区决定，"
+                                  f"不能出现在 ensures 里（它在 lock_invariant: 里）")
 
 
 def _replay_paths(ctx) -> list:
@@ -474,6 +483,12 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
         notes.append("locks: 声明的锁由人保证互斥（同一时刻至多一个 lane 持有）；验证器检查的是用法："
                      "获取和释放成对出现在同一块里、临界区里不再等待、锁指针只用于获取和释放。"
                      "临界区里的访存之间有序，不要求地址互不相同；临界区里读别的 lane 写的数据不在验证范围内。")
+    if spec["lock_invariant"]:
+        notes.append("lock_invariant: 行是锁保护的数据的不变式。入口时它成立（与 locks: 的互斥一样由人保证）；"
+                     "每次获取锁时受保护的数据换成任意满足它的状态，释放锁之前断言它，所以每个临界区都"
+                     "是从任意满足不变式的状态出发验证的。不变式里 read 的指针只能在临界区里访问，"
+                     "也不能出现在 ensures 里。只认对单个临界区成立的不变式"
+                     "（计数器的上界这类要靠逐 lane 的辅助变量）。")
     if spec["release"]:
         notes.append("release: 行按 release/acquire 语义建模：置位是 tl.atomic_xchg(..., sem=\"release\")、"
                      "等待是带 sem=\"acquire\" 的原子读，置位之前的写入对等待之后的读取可见。")
@@ -530,6 +545,9 @@ def verify_triton(source: str, timeout_ms: int = 10000, lock: str = None,
                     elif label == "barrier":
                         kind = "assert"
                         desc = f"[{name}] barrier: 不变式不成立：这一段结束时本 lane 写的地址不满足它"
+                    elif label == "锁不变式":
+                        kind = "assert"
+                        desc = f"[{name}] 锁不变式不成立：第 {src} 行释放锁之前 lock_invariant: 不成立"
                     else:
                         kind = "assert"
                         desc = f"[{name}] 访存越界：{label} 的下标不在 size 声明的范围内"

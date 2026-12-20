@@ -35,7 +35,8 @@ def parse_module_spec(doc: str) -> dict:
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
             "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": [],
-            "disjoint": [], "dtype": {}, "barrier": [], "release": [], "locks": []}
+            "disjoint": [], "dtype": {}, "barrier": [], "release": [], "locks": [],
+            "lock_invariant": None}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -55,6 +56,10 @@ def parse_spec(doc: str) -> dict:
             spec["locks"] = rest.replace(",", " ").split()
         elif key in ("requires", "ensures", "assumes", "barrier", "release"):
             spec[key].append(rest)
+        elif key == "lock_invariant":
+            if spec["lock_invariant"] is not None:
+                raise TritonError("lock_invariant: 只能写一行")
+            spec["lock_invariant"] = rest
         elif key in ("size", "const"):
             if "=" not in rest:
                 raise TritonError(f"{key}: 行需要写成 名字 = 表达式")

@@ -124,7 +124,7 @@ export function next(current: GateState, event: Event, maxFailures: number, now 
  * 键与 Triton 前端的 SPEC_KEYS 一致，外加文件级的 launch:；invariant / decreases 是证明提示，不算规约。
  * 新增规约键时这里要同步（tools/dsh/boogiefv-tool.ts 的系统提示里也列了一份）。
  */
-const SPEC_LINE = /^(requires|ensures|assumes|size|const|pointers|disjoint|covers|tiles|dtype|overflow|barrier|release|locks|launch)\s*:/
+const SPEC_LINE = /^(requires|ensures|assumes|size|const|pointers|disjoint|covers|tiles|dtype|overflow|barrier|release|locks|lock_invariant|launch)\s*:/
 
 export function specLines(source: string): string[] {
   const lines: string[] = []

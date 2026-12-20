@@ -93,7 +93,7 @@ def build_side_conditions(ctx, inl_paths, graph, lifted=None, waits=(), releases
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
     # 内存图只在地址依赖读入的数据、或前条件提到内存时才需要声明。
     texts = [text for path in inl_paths for a in path.accesses
-             for text in (a.index, a.mask or "") + tuple(a.path)] + ctx.requires
+             for text in (a.index, a.mask or "") + tuple(a.path)] + ctx.requires + ctx.assumes
     needs_mem = any(re.search(r"\bmemf?\d*(__old)?\b", text) for text in texts)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
     def map_decls(base, value):

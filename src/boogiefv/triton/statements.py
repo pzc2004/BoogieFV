@@ -131,8 +131,10 @@ class Statements:
         self.bounds_assert(ptr, index, mask)
         if mask is None:
             self.emit(f"{self.mem(ptr)}[{index}] := {value};")
+            self.trace.append(("store", self.mem(ptr), index, value))
         else:
             self.emit(f"if ({mask}) {{ {self.mem(ptr)}[{index}] := {value}; }}")
+            self.trace.append(("if", mask, [("store", self.mem(ptr), index, value)], []))
         if self.segmented and self.nested and mask is not None:
             # 分支或循环里的写入：frame 条件就在写入处断言（之后的语句可能改写同一张图）
             self.emit(f"assert {self.frame(acc)};")
@@ -444,6 +446,7 @@ class Statements:
             # 逐 lane 过程里获取是立即成功的：本 lane 持锁（锁的值是 1），别的 lane 排队由互斥前提保证
             self.bounds_assert(ptr, index, None)
             self.emit(f"{self.mem(ptr)}[{index}] := 1;")
+            self.lock_enter()
             return
         if self.lock_depth:
             raise TritonError("临界区里不能等待：持锁的 lane 必须能跑到释放，否则别的 lane 永远拿不到锁")
@@ -561,6 +564,7 @@ class Statements:
                 if self.lock_depth != 1 or self.nested != self.lock_nested:
                     raise TritonError("锁的获取和释放必须成对出现在同一块里（先获取后释放，中间不能隔着一个分支）")
                 self.lock_depth = 0
+                self.lock_leave()
             self.eval_call(call)   # 返回值丢弃
             return
         if fname == "tl.debug_barrier":

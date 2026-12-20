@@ -154,7 +154,9 @@ def _failed_assert(trace, env: dict):
                     for name in assigned:
                         env[name] = None
                 else:
-                    run(step[2] if cond else step[3], env)
+                    found = run(step[2] if cond else step[3], env)
+                    if found:
+                        return found      # 分支里不成立的断言也要报出来
             elif step[0] == "loop":
                 _, var, hi, step_text, body = step
                 count = 0
@@ -178,6 +180,16 @@ def _failed_assert(trace, env: dict):
                     if incr is not None:
                         run([incr], env)
                     count += 1
+            elif step[0] == "store":
+                # 写入 int 内存图：重放要读到本 lane 写过的值（f32 图的值认不出来，不更新）
+                _, mem, index_text, value_text = step
+                if not mem.startswith("memf"):
+                    model = _array_model(env.get(mem))
+                    index, value = _eval_int(index_text, env), _eval_int(value_text, env)
+                    if model is not None and index is not None and value is not None:
+                        default, entries = model
+                        entries[index] = value
+                        env[mem] = {"else": default, **entries}
             elif step[0] == "assert" and _eval_bool(step[2], env) is False:
                 return step[1], step[3]
         return None

@@ -50,6 +50,11 @@ class Translator(Expressions, Builtins, Statements):
         self.locks = set(locks or ())          # locks: 声明的锁指针
         self.lock_depth = 0                    # 当前是否持有锁（0 / 1）
         self.lock_nested = 0                   # 获取锁时所处的分支层数
+        self.lock_invariant = ""               # lock_invariant: 行翻译成的 Boogie++ 文本（内存图名是 mem / memf）
+        self.lock_protected = set()            # lock_invariant: 里读到的指针：只能在临界区里访问
+        self.lock_mem = {}                     # 持锁期间：受保护的指针 -> 它专用的内存图
+        self.lock_invariant_now = ""           # 当前这次持锁用的不变式文本（内存图名换成专用的那张）
+        self.lock_count = 0                    # 已经获取过几次锁（每次换一张新的内存图）
         # ---- 模式 ----
         self.inline = inline                   # 内联重放：不产生语句，只记录展开后的表达式
         self.inline_view = False               # 临时用内联方式再算一遍表达式
@@ -161,9 +166,40 @@ class Translator(Expressions, Builtins, Statements):
         return "memf" if self.dtypes.get(ptr) == "f32" else "mem"
 
     def mem(self, ptr):
-        """当前段的内存图：内核里有 barrier 时各段各用一张（mem0 / mem1 …），否则就是 mem。"""
+        """当前段的内存图：内核里有 barrier 时各段各用一张（mem0 / mem1 …），否则就是 mem。
+
+        持锁期间，受保护的指针用 lock_invariant: 专用的内存图（见 lock_enter）。
+        """
+        if ptr in self.lock_mem:
+            return self.lock_mem[ptr]
         base = self._base(ptr)
         return f"{base}{self.seg}" if self.segmented else base
+
+    def lock_enter(self):
+        """获取锁之后：受保护的数据换成任意满足不变式的状态，并假设不变式。
+
+        别的 lane 在持锁期间改过这些数据，逐 lane 过程里看不到它们的写入。用一张新的内存图
+        表示"任意满足不变式的状态"，临界区里对受保护指针的读写都落在它上面；这样每个临界区
+        都是从任意满足不变式的状态出发验证的，而不是从入口时的内存出发。
+        """
+        suffix = "" if self.lock_count == 0 else str(self.lock_count)
+        self.lock_count += 1
+        maps = {ptr: f"__lock{'memf' if self.dtypes.get(ptr) == 'f32' else 'mem'}{suffix}"
+                for ptr in sorted(self.lock_protected)}
+        self.lock_mem = maps
+        for name in sorted(set(maps.values())):
+            self.emit(f"var {name}: [int]{'f32' if 'memf' in name else 'int'};")
+        if self.lock_invariant:
+            text = re.sub(r"\bmemf\b", f"__lockmemf{suffix}", self.lock_invariant)
+            self.lock_invariant_now = re.sub(r"\bmem\b", f"__lockmem{suffix}", text)
+            self.emit(f"assume {self.lock_invariant_now};")
+
+    def lock_leave(self):
+        """释放锁之前：断言不变式（下一个持锁者才能假设它）。"""
+        if self.lock_invariant:
+            self.emit(f"assert {self.lock_invariant_now};")
+            self.trace.append(("assert", "锁不变式", self.lock_invariant_now, self.src_line))
+        self.lock_mem = {}
 
     def old_mem(self, ptr):
         """当前段开始时的内存（frame 条件用）。"""
