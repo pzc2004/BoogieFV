@@ -90,6 +90,8 @@ class Statements:
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
         ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
+        if ptr in self.locks:
+            raise TritonError(f"锁指针 {ptr} 不能用 tl.store 写：释放锁写成 tl.atomic_xchg(锁, 0, sem=\"release\")")
         value_node = call.args[1]
         value, value_shape = self.eval_arith(value_node)
         if self.dtypes.get(ptr) == "f32" and not self.is_float(value_node):
@@ -110,6 +112,13 @@ class Statements:
                      tuple(self.path_conds), offset, frozenset(support), seg=self.seg)
         acc.value = value
         acc.in_loop = bool(self.loop_names or self.loop_vars)
+        acc.mask_node = self.keyword(call, "mask")
+        acc.cs = self.lock_depth > 0
+        self.store_paths[id(acc)] = list(self.path_stores)
+        if not self.inline:
+            self.store_states[id(acc)] = (dict(self.inv_defs), set(self.inv_bad), set(self.locals),
+                                          set(self.loop_vars))
+            self.store_positions[id(acc)] = self.base + len(self.stmts)   # 整段代码里的位置
         support |= self.access_support(acc)
         acc.support = frozenset(support)
         self.accesses.append(acc)
@@ -132,6 +141,7 @@ class Statements:
     def block_stmts(self, stmts, close=None):
         """翻译一块语句。close 给出时，块结束时把块里临时用的内存图并回这张图。"""
         saved, saved_trace, saved_base = self.stmts, self.trace, self.base
+        saved_depth = self.lock_depth
         self.stmts, self.trace = [], []
         self.base = saved_base + len(saved)
         self.nested += 1
@@ -143,6 +153,8 @@ class Statements:
         finally:
             self.nested -= 1
             self.base = saved_base
+        if self.lock_depth != saved_depth:
+            raise TritonError("锁的获取和释放必须成对出现在同一块里")
         block, block_trace = self.stmts, self.trace
         self.stmts, self.trace = saved, saved_trace
         return block, block_trace
@@ -263,7 +275,7 @@ class Statements:
         if isinstance(node, ast.While):
             return self._stmt_while(node)
         if isinstance(node, ast.If):
-            return self._stmt_if(node)
+            return self._stmt_if(node, saved_depth=self.lock_depth)
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             return self._stmt_call(node.value)
         if isinstance(node, ast.Pass):
@@ -365,8 +377,37 @@ class Statements:
             return None if inner is None else (-inner if isinstance(node.op, ast.USub) else inner)
         return None
 
+    def atomic_sem_scope(self, call):
+        """原子操作的 sem / scope：合法取值见 Triton 文档；缺省按 acq_rel / gpu。"""
+        def text(name, default):
+            node = self.keyword(call, name)
+            if node is None:
+                return default
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                raise TritonError(f"{_func_name(call.func)} 的 {name}= 必须是字符串常量")
+            return node.value
+        sem, scope = text("sem", "acq_rel"), text("scope", "gpu")
+        if sem not in ("relaxed", "acquire", "release", "acq_rel"):
+            raise TritonError(f"sem= 只能是 relaxed / acquire / release / acq_rel，遇到 {sem!r}")
+        if scope not in ("cta", "gpu", "sys"):
+            raise TritonError(f"scope= 只能是 cta / gpu / sys，遇到 {scope!r}")
+        return sem, scope
+
+    def atomic_ordering(self, call) -> bool:
+        """原子操作带不带 release 语义（跨程序的顺序要 scope 为 gpu 或 sys）。"""
+        sem, scope = self.atomic_sem_scope(call)
+        return sem in ("release", "acq_rel") and scope in ("gpu", "sys")
+
+    def _lock_of(self, call):
+        """这次原子操作是不是作用在 locks: 声明的锁上；是就返回锁指针的名字。"""
+        if not self.locks or not call.args or self.keyword(call, "mask"):
+            return None
+        ptr = self.base_pointer(call.args[0])
+        return ptr if ptr in self.locks else None
+
     def _stmt_while(self, node):
-        """while tl.load(指针 + 偏移) == 常量: pass —— 自旋等待标志（见 wait）。"""
+        """自旋等待标志：while tl.load(指针 + 偏移) == 常量: pass，
+        或带 acquire 语义的原子读 while tl.atomic_add(指针 + 偏移, 0, sem="acquire") == 常量: pass。"""
         if self.freeze_at_load:
             self.frozen = True   # 等待也是读内存：规约的前条件只能引用它之前定义的变量
             return
@@ -377,12 +418,57 @@ class Statements:
                 and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
             raise TritonError("自旋等待的条件只支持 tl.load(...) == 常量 和 tl.load(...) != 常量")
         call, const_node = test.left, test.comparators[0]
-        if not (isinstance(call, ast.Call) and _func_name(call.func) == "tl.load"
-                and len(call.args) == 1 and not call.keywords):
-            raise TritonError("自旋等待的条件只支持 tl.load(指针 + 偏移) 与整数常量比较（不带掩码）")
         const = Statements._wait_value(const_node)
         if const is None:
             raise TritonError("自旋等待比较的值必须是整数常量")
+        fname = _func_name(call.func) if isinstance(call, ast.Call) else ""
+        if fname == "tl.atomic_cas" and len(call.args) == 3 and self._lock_of(call) is not None:
+            # 获取锁：比较值 0、新值 1，旧值不是 0 就重试
+            if not isinstance(test.ops[0], ast.NotEq) or const != 0 \
+                    or Statements._wait_value(call.args[1]) != 0 \
+                    or Statements._wait_value(call.args[2]) != 1:
+                raise TritonError("获取锁要写成 while tl.atomic_cas(锁, 0, 1, sem=\"acquire\") != 0: pass")
+            sem, scope = self.atomic_sem_scope(call)
+            if sem not in ("acquire", "acq_rel") or scope not in ("gpu", "sys"):
+                raise TritonError("获取锁的原子操作要带 acquire 语义且跨程序：sem=\"acquire\"，scope 为 gpu 或 sys")
+            if self.lock_depth:
+                raise TritonError("临界区里不能再获取锁（暂只支持一把锁）")
+            if self.loop_names or self.loop_vars:
+                raise TritonError("锁不能写在 for 循环里")
+            ptr, index, _shape, offset = self.pointer_expr(call.args[0])
+            if offset:
+                raise TritonError("锁的地址不能带偏移：整个内核用同一把锁")
+            self.lock_depth, self.lock_nested = 1, self.nested
+            if self.inline:
+                return
+            # 逐 lane 过程里获取是立即成功的：本 lane 持锁（锁的值是 1），别的 lane 排队由互斥前提保证
+            self.bounds_assert(ptr, index, None)
+            self.emit(f"{self.mem(ptr)}[{index}] := 1;")
+            return
+        if self.lock_depth:
+            raise TritonError("临界区里不能等待：持锁的 lane 必须能跑到释放，否则别的 lane 永远拿不到锁")
+        ordering = False
+        if fname == "tl.load" and len(call.args) == 1 and not call.keywords:
+            pass
+        elif fname in ("tl.atomic_add", "tl.atomic_cas") and not self.keyword(call, "mask"):
+            # 原子读：加 0、或比较值等于新值的比较交换（都不改内存），要带 acquire 语义
+            sem, scope = self.atomic_sem_scope(call)
+            if sem not in ("acquire", "acq_rel") or scope not in ("gpu", "sys"):
+                raise TritonError("自旋等待用的原子读要带 acquire 语义且跨程序："
+                                  "sem=\"acquire\"（或 acq_rel），scope 为 gpu 或 sys")
+            if fname == "tl.atomic_add":
+                if len(call.args) != 2 or Statements._wait_value(call.args[1]) != 0:
+                    raise TritonError("自旋等待用 tl.atomic_add(标志, 0, sem=\"acquire\")：第二个参数必须是 0")
+            else:
+                if len(call.args) != 3 or Statements._wait_value(call.args[1]) != const \
+                        or Statements._wait_value(call.args[2]) != const:
+                    raise TritonError("自旋等待用 tl.atomic_cas(标志, c, c, sem=\"acquire\")："
+                                      "比较值和新值都必须是等待条件里的常量")
+            ordering = True
+        else:
+            raise TritonError("自旋等待的条件只支持 tl.load(指针 + 偏移)、"
+                              "tl.atomic_add(指针 + 偏移, 0, sem=\"acquire\")、"
+                              "tl.atomic_cas(指针 + 偏移, c, c, sem=\"acquire\") 与整数常量比较")
         if self.loop_names or self.loop_vars:
             raise TritonError("自旋等待不能写在 for 循环里")
         for text in self.branch_conds:
@@ -392,18 +478,23 @@ class Statements:
         if self.dtypes.get(ptr) == "f32":
             raise TritonError(f"标志指针 {ptr} 不能是 f32")
         op = "==" if isinstance(test.ops[0], ast.Eq) else "!="
-        self.waits.append(Wait(ptr, index, offset, op, const, self.src_line,
-                               tuple(self.path_conds)))
+        wait = Wait(ptr, index, offset, op, const, self.src_line, tuple(self.path_conds),
+                    len(self.accesses), ordering)
+        self.waits.append(wait)
         self.flag_ptrs.add(ptr)
         if self.inline:
             return
-        # 逐 lane 过程里不展开自旋：等待之后标志的取值满足退出条件（死锁检查保证这个 lane
-        # 确实等得到，见 side_conditions._deadlock）
+        # 逐 lane 过程里不展开自旋：标志由别的 lane 置位，这里把它的值换成一个任意值并要求它
+        # 满足退出条件（死锁检查保证这个 lane 确实等得到，见 side_conditions._deadlock）。
+        # 不能直接 assume 原内存图上的值：那会与入口时的值矛盾，等待之后的代码全成空真。
         self.bounds_assert(ptr, index, None)
-        exit_text = f"{self.mem(ptr)}[{index}]" + (f" != {const}" if op == "==" else f" == {const}")
-        self.emit(f"assume {exit_text};")
+        fresh = self.fresh()
+        self.declare(fresh)
+        self.emit(f"{self.mem(ptr)}[{index}] := {fresh};")
+        self.emit(f"assume {fresh}" + (f" != {const}" if op == "==" else f" == {const}") + ";")
+        self.wait_positions[id(wait)] = self.base + len(self.stmts)   # 整段代码里的位置
 
-    def _stmt_if(self, node):
+    def _stmt_if(self, node, saved_depth=0):
         """if：逐 lane 过程里翻译成 if / else；内联重放时按 decisions 走其中一条路径。"""
         if self.inline:
             if self.freeze_at_load:
@@ -430,6 +521,8 @@ class Statements:
             finally:
                 self.nested -= 1
                 self.branch_conds.pop()
+            if self.lock_depth != saved_depth:
+                raise TritonError("锁的获取和释放必须成对出现在同一块里")
             return
         cond = self.boolean(node.test)
         saved, mark = self.seg, len(self.path_stores)
@@ -457,6 +550,17 @@ class Statements:
             self.store(call)
             return
         if fname in ATOMIC_CALLS:
+            if self._lock_of(call) is not None:
+                # 释放锁
+                if fname != "tl.atomic_xchg" or len(call.args) != 2 \
+                        or Statements._wait_value(call.args[1]) != 0:
+                    raise TritonError("释放锁要写成 tl.atomic_xchg(锁, 0, sem=\"release\")")
+                sem, scope = self.atomic_sem_scope(call)
+                if sem not in ("release", "acq_rel") or scope not in ("gpu", "sys"):
+                    raise TritonError("释放锁的原子操作要带 release 语义且跨程序：sem=\"release\"，scope 为 gpu 或 sys")
+                if self.lock_depth != 1 or self.nested != self.lock_nested:
+                    raise TritonError("锁的获取和释放必须成对出现在同一块里（先获取后释放，中间不能隔着一个分支）")
+                self.lock_depth = 0
             self.eval_call(call)   # 返回值丢弃
             return
         if fname == "tl.debug_barrier":

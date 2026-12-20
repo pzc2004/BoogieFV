@@ -17,7 +17,8 @@ from ..vcgen import VC
 from ..verify import Report, verify_source
 from .atomic import _atomic_procedure, _check_atomic_functional, _is_atomic_balance
 from .context import kernel_context, probe_grid
-from .flags import check_flags
+from .flags import _access_guard, check_flags, setup_release
+from .locks import check_locks
 from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram, f32_sum_decls
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
@@ -39,6 +40,7 @@ class LaneProcedure:
     atomic_lines: set = None     # 原子加的读-改-写语句在生成代码里的行号
     lifted: list = None           # 每个 barrier 的不变式抬升信息（没有 barrier 时为 None）
     lifting: list = None          # 抬升过程：[(过程名, 文本, 对应的内核源码行号)]
+    release_lifting: list = None  # release: 不变式的抬升过程，同上
 
 
 def translate_triton(source: str, overflow: str = None) -> TritonProgram:
@@ -55,8 +57,23 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             raise TritonError("需要恰好一个 @triton.jit 内核；多个内核时要在文件开头的 docstring 里"
                               "用 launch: 声明启动顺序")
         return _translate_kernel(kernels[0], parse_spec(ast.get_docstring(kernels[0])), overflow)
-    programs = {k.name: _translate_kernel(k, parse_spec(ast.get_docstring(k)), overflow)
-                for k in kernels}
+    listed = {name for phase in module_spec["launch"] for name in phase}
+    unlisted = sorted(k.name for k in kernels if k.name not in listed)
+    if unlisted:
+        raise TritonError(f"launch: 没有声明这些内核的启动顺序：{', '.join(unlisted)}")
+    programs, prior = {}, []   # prior：更早阶段的内核里的置位
+    for phase in module_spec["launch"]:
+        for name in phase:
+            kernel = next((k for k in kernels if k.name == name), None)
+            if kernel is None:
+                raise TritonError(f"launch: 引用了没有定义的内核 {name}")
+            # alias: 里与本内核的指针成对的那些指针是标志指针（别的内核在等它们）
+            prefix = f"{name}."
+            aliased = {item.split(".", 1)[1] for pair in module_spec["alias"] for item in pair
+                       if item.startswith(prefix)}
+            programs[name] = _translate_kernel(kernel, parse_spec(ast.get_docstring(kernel)), overflow,
+                                              prior, module_spec["alias"], aliased)
+            prior += programs[name].releases
     schedule_notes = _check_schedule(programs, module_spec)
     first = next(iter(programs.values()))
     return TritonProgram(
@@ -70,6 +87,7 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
         overflows={k: v for prog in programs.values() for k, v in prog.overflows.items()},
         grids={k: v for prog in programs.values() for k, v in prog.grids.items()},
         atomic_lines={k: v for prog in programs.values() for k, v in prog.atomic_lines.items()},
+        labels={k: v for prog in programs.values() for k, v in prog.labels.items()},
         graphs={k: v for prog in programs.values() for k, v in prog.graphs.items()},
         signature={name: programs[name].signature[name] for name in programs},
     )
@@ -105,11 +123,12 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
     missing = set(programs) - seen
     if missing:
         raise TritonError(f"launch: 没有声明这些内核的启动顺序：{', '.join(sorted(missing))}")
-    for pair in module_spec["disjoint"]:
-        for item in pair:
-            kernel, _, ptr = item.partition(".")
-            if kernel not in programs or ptr not in programs[kernel].reads | programs[kernel].writes:
-                raise TritonError(f"disjoint: {item} 不是某个内核访问过的指针参数")
+    for key in ("disjoint", "alias"):
+        for pair in module_spec[key]:
+            for item in pair:
+                kernel, _, ptr = item.partition(".")
+                if kernel not in programs or ptr not in programs[kernel].reads | programs[kernel].writes:
+                    raise TritonError(f"{key}: {item} 不是某个内核访问过的指针参数")
     declared = {frozenset(pair) for pair in module_spec["disjoint"]}
     concurrent = [phase for phase in module_spec["launch"] if len(phase) > 1]
     for phase in concurrent:
@@ -130,13 +149,15 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
     return ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
 
 
-def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram:
+def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(), aliases=(),
+                       flag_ptrs=()) -> TritonProgram:
     """翻译一个内核：逐 lane 过程 + 旁条件（+ 原子加的顺序化过程），以及备注。"""
     ctx = kernel_context(kernel, spec, overflow)
     probe = probe_grid(ctx)
-    lane, stores = _build_lane(ctx, probe)
     inl_paths = _replay_paths(ctx)
-    waits, releases = check_flags(ctx, inl_paths)
+    waits, releases = check_flags(ctx, inl_paths, flag_ptrs)
+    check_locks(ctx, inl_paths)
+    lane, stores = _build_lane(ctx, probe, post=lambda body: setup_release(ctx, body, waits, releases))
     graph = Graph.build(inl_paths, spec["barrier"])
     lane_name = f"{kernel.name}_lane"
     procedures = [(lane_name, lane.text)]
@@ -146,13 +167,17 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         procedures.append((atomic_name, atomic_text))
         line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
     side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted,
-                                                               waits, releases)
+                                                               waits, releases, prior_releases, aliases)
     procedures += side_procedures
     line_maps.update(side_lines)
     for name, text, line in lane.lifting or []:
         procedures.append((name, text))
         line_maps[name] = _all_lines(text, line)
         labels[name] = "barrier 不变式的抬升：见证 lane 的逐 lane 结论推出本程序 tile 里每个地址都成立"
+    for name, text, line in lane.release_lifting or []:
+        procedures.append((name, text))
+        line_maps[name] = _all_lines(text, line)
+        labels[name] = "release 不变式的抬升：见证 lane 在置位处的逐 lane 结论推出它写的每个地址上成立"
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
     inl_loads = [a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")]
     notes = _build_notes(ctx, lane.body, inl_stores, inl_loads, lane.functional)
@@ -163,9 +188,10 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                     + ("标志指针的访问不在其中。" if lane.body.flag_ptrs else ""))
     if waits:
         notes.append("自旋等待（while tl.load(标志) == 常量: pass）：死锁检查证明每个等待标志的 lane 都有"
-                     "一个排名更小的 lane 先把它等的地址置成能退出等待的值，所以不存在死锁；标志指针的"
-                     "访问不参与地址互不相同的旁条件。通过标志传递的数据不在验证范围内：等待之后读别的"
-                     " lane 写过的地址，仍按与它无序处理。")
+                     "一个排名更小的 lane 先把它等的地址置成能退出等待的值（或由更早阶段的内核置位），"
+                     "所以不存在死锁；标志指针的访问不参与地址互不相同的旁条件。"
+                     + ("通过标志传递的数据由 release: 行给出。" if spec["release"] else
+                        "通过标志传递的数据不在验证范围内：等待之后读别的 lane 写过的地址，仍按与它无序处理。"))
     store_line = stores[0].line if stores else 0
     return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=lane.body.trace,
                          store_line=store_line, overflow=ctx.overflow,
@@ -176,14 +202,20 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
                          overflows={lane_name: ctx.overflow}, grids={lane_name: dict(ctx.grid)},
                          atomic_lines={lane_name: lane.atomic_lines or set()},
                          labels=labels, atomic_reads={lane_name: list(lane.body.atomic_reads)},
+                         releases=[{"kernel": kernel.name, "ptr": a.ptr, "access": a, "form": form,
+                                    "block": str(ctx.grid["__lane0"]), "guard": _access_guard(ctx, a)}
+                                   for a, form, _ordering in releases],
                          graphs={kernel.name: graph},
                          signature={kernel.name: [[p, "ptr" if p in ctx.pointers else
                                                   "constexpr" if p in ctx.consts else "scalar"]
                                                  for p in ctx.params]})
 
 
-def _build_lane(ctx, probe):
-    """逐 lane 过程：翻译内核体、检查 ensures、拼出过程文本。返回 (LaneProcedure, 写入列表)。"""
+def _build_lane(ctx, probe, post=None):
+    """逐 lane 过程：翻译内核体、检查 ensures、拼出过程文本。返回 (LaneProcedure, 写入列表)。
+
+    post 在拼过程之前对翻译器做一次补充（release: 的断言与等待之后的前提）。
+    """
     kernel, spec = ctx.kernel, ctx.spec
     # 只读视图：ensures 里读"没被写、且与所有被写指针声明了不重叠"的指针时，读写之前的内存
     # （f32 指针总是这样读；int 指针只在用 sum(p, a, b) 时这样读）。视图与内存相等这件事
@@ -203,7 +235,7 @@ def _build_lane(ctx, probe):
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
                       preconditions=pre_texts, disjoint_facts=ctx.disjoint_facts, dtypes=ctx.dtypes,
                       segmented=segmented, barrier_specs=spec["barrier"],
-                      barrier_ids=ctx.barrier_ids)
+                      barrier_ids=ctx.barrier_ids, locks=ctx.locks)
     body.setup(ctx.params)
     if segmented:
         body.view_ptrs = probe_views      # barrier: 不变式在翻译内核体的过程中就要用到
@@ -219,6 +251,7 @@ def _build_lane(ctx, probe):
     body.spec_mode = True
     ensures = [body.boolean(_parse_expr(text)) for text in spec["ensures"]]
     body.spec_mode = False
+    release_lifting = post(body) if post else []
 
     grid_names = list(ctx.grid)
     bound_params = ["n_programs0", "n_programs1"]   # 两个轴的启动程序数总是声明，规约里可以直接引用
@@ -294,7 +327,7 @@ def _build_lane(ctx, probe):
         relative = sum(text.count("\n") + 1 for text, _ in body.stmts[:k]) + 1
         atomic_lines.add(relative + offset)
     lane = LaneProcedure(decls + "\n".join(main), line_map, body, functional, ensures,
-                         atomic_lines, lifted, lifting)
+                         atomic_lines, lifted, lifting, release_lifting)
     return lane, stores
 
 
@@ -360,7 +393,7 @@ def _replay_paths(ctx) -> list:
     for decisions in _path_decisions(ctx.kernel.body):
         path = Translator(ctx.pointers, ctx.consts, ctx.sizes, inline=True, two_d=ctx.two_d,
                           decisions=decisions, dtypes=ctx.dtypes, segmented=ctx.segmented,
-                          barrier_ids=ctx.barrier_ids)
+                          barrier_ids=ctx.barrier_ids, locks=ctx.locks)
         path.setup(ctx.params)
         for stmt in ctx.kernel.body:
             path.stmt(stmt)
@@ -437,6 +470,13 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
     if body.used_tile_fns:
         notes.append("tl.cumsum / tl.sort / tl.flip 的结果按未解释函数建模（每个调用点一个）："
                      "模型不断言数值，只验证内存安全、竞争与覆盖性。")
+    if ctx.locks:
+        notes.append("locks: 声明的锁由人保证互斥（同一时刻至多一个 lane 持有）；验证器检查的是用法："
+                     "获取和释放成对出现在同一块里、临界区里不再等待、锁指针只用于获取和释放。"
+                     "临界区里的访存之间有序，不要求地址互不相同；临界区里读别的 lane 写的数据不在验证范围内。")
+    if spec["release"]:
+        notes.append("release: 行按 release/acquire 语义建模：置位是 tl.atomic_xchg(..., sem=\"release\")、"
+                     "等待是带 sem=\"acquire\" 的原子读，置位之前的写入对等待之后的读取可见。")
     if ctx.segmented:
         notes.append("tl.debug_barrier 把内核切成几段：每段各用一张内存图，旁条件只比较同一段内的访存；"
                      "barrier: 行是这一段结束时逐 lane 的结论，验证器把它抬升成对覆盖范围内所有地址"

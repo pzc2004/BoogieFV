@@ -30,7 +30,7 @@ class Translator(Expressions, Builtins, Statements):
                  freeze_at_load=False, decisions=None, overflow=None,
                  invariants=None, single_loop=True, preconditions=None,
                  disjoint_facts=None, dtypes=None, float_check=False,
-                 segmented=False, barrier_specs=None, barrier_ids=None):
+                 segmented=False, barrier_specs=None, barrier_ids=None, locks=()):
         # ---- 配置：内核的参数、规约行与检查开关 ----
         self.pointers = pointers
         self.consts = consts
@@ -47,6 +47,9 @@ class Translator(Expressions, Builtins, Statements):
         self.segmented = segmented             # 内核里有 tl.debug_barrier：各段用各自的内存图 mem0 / mem1 …
         self.barrier_specs = barrier_specs     # barrier: 行（每个 barrier 一行）；None 表示不翻译不变式
         self.barrier_ids = barrier_ids or {}   # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
+        self.locks = set(locks or ())          # locks: 声明的锁指针
+        self.lock_depth = 0                    # 当前是否持有锁（0 / 1）
+        self.lock_nested = 0                   # 获取锁时所处的分支层数
         # ---- 模式 ----
         self.inline = inline                   # 内联重放：不产生语句，只记录展开后的表达式
         self.inline_view = False               # 临时用内联方式再算一遍表达式
@@ -72,6 +75,10 @@ class Translator(Expressions, Builtins, Statements):
         self.grid = {}        # 网格变量名 -> 上界文本（__pid{k} / __lane{k}）
         self.accesses = []    # 访存记录
         self.waits = []       # 自旋等待记录（Wait）
+        self.wait_positions = {}   # id(等待) -> 逐 lane 过程里它之后的位置（release: 的前提插在这里）
+        self.store_states = {}     # id(写入) -> 写入处的局部变量快照（release: 不变式用）
+        self.store_positions = {}  # id(写入) -> 逐 lane 过程里写入语句的位置
+        self.store_paths = {}      # id(写入) -> 这条路径上它之前的写入
         self.flag_ptrs = set()   # 被自旋等待读过的指针：标志指针，只用于等待与置位
         # ---- barrier 分段 ----
         self.seg = 0                           # 当前是第几段

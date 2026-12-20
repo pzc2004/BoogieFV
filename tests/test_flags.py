@@ -1,7 +1,15 @@
-"""自旋等待与标志：死锁检查（每个等待标志的 lane 都有一个排名更小的 lane 先置位）。"""
+"""自旋等待与标志：死锁检查（每个等待标志的 lane 都有一个排名更小的 lane 先置位）与 release: 数据传递。"""
+import pathlib
 import unittest
 
 from boogiefv.triton import TritonError, translate_triton, verify_triton
+
+EXAMPLES = pathlib.Path(__file__).parent.parent / "examples" / "triton"
+
+
+def source(name):
+    return (EXAMPLES / name).read_text(encoding="utf-8")
+
 
 HEAD = ("import triton\nimport triton.language as tl\n\n\n"
         "@triton.jit\n"
@@ -104,7 +112,8 @@ class TestDeadlock(unittest.TestCase):
         """逐 lane 过程里等待之后标志满足退出条件，不展开成循环（具体重放不会卡住）。"""
         program = translate_triton(kernel())
         lane = next(text for name, text in program.procedures if name.endswith("_lane"))
-        self.assertIn("assume mem[(flag_ptr + pid + (-1))] != 0;", lane)
+        self.assertIn("mem[(flag_ptr + pid + (-1))] := __t", lane)
+        self.assertIn("!= 0;", lane)
         self.assertNotIn("while", lane)
 
 
@@ -155,3 +164,204 @@ class TestFlagForms(unittest.TestCase):
                   "    if pid_m > 0:\n        while tl.load(flag_ptr + pid_m - 1) == 0:\n            pass\n"
                   + BODY + "    tl.store(flag_ptr + pid_m, 1)\n")
         self.assertRejected(source, "一维 grid")
+
+
+PUBLISH_DOC = ("    requires: pid <= 0 or read(flag_ptr, pid - 1) == 0\n"
+               "    release: not mask or read(data_ptr, offsets) == read(x_ptr, offsets) * 2\n"
+               "    ensures: pid != 0 or not mask or read(out_ptr, offsets) == read(x_ptr, offsets) * 4\n"
+               "    ensures: pid <= 0 or not mask or read(out_ptr, offsets) == read(x_ptr, offsets - BLOCK) * 4\n")
+PUBLISH_REQUIRES = "    requires: pid <= 0 or read(flag_ptr, pid - 1) == 0\n"
+
+
+def publish(doc=PUBLISH_DOC, requires=PUBLISH_REQUIRES):
+    """发布-等待：每个程序把自己的结果写进 data_ptr 并置位，后一个程序等它的标志再读那一段。"""
+    return ("import triton\nimport triton.language as tl\n\n\n"
+            "@triton.jit\n"
+            "def publish_kernel(flag_ptr, x_ptr, data_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):\n"
+            '    """triton-fv\n'
+            "    const: BLOCK = 4\n"
+            "    size: flag_ptr = 64\n"
+            "    size: x_ptr = n_elements\n"
+            "    size: data_ptr = n_elements\n"
+            "    size: out_ptr = n_elements\n"
+            "    disjoint: flag_ptr x_ptr out_ptr\n"
+            "    disjoint: flag_ptr data_ptr\n"
+            "    disjoint: flag_ptr x_ptr\n"
+            "    disjoint: x_ptr data_ptr\n"
+            "    disjoint: data_ptr out_ptr\n"
+            "    disjoint: x_ptr out_ptr\n"
+            "    assumes: n_elements >= 0\n"
+            "    assumes: n_elements <= n_programs0 * 4\n"
+            "    assumes: n_programs0 <= 16\n"
+            + requires + doc + '    """\n'
+            "    pid = tl.program_id(axis=0)\n"
+            "    offsets = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offsets < n_elements\n"
+            "    x = tl.load(x_ptr + offsets, mask=mask)\n"
+            "    tl.store(data_ptr + offsets, x * 2, mask=mask)\n"
+            '    tl.atomic_xchg(flag_ptr + pid, 1, sem="release")\n'
+            "    if pid > 0:\n"
+            '        while tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire") == 0:\n'
+            "            pass\n"
+            "        d = tl.load(data_ptr + offsets - BLOCK, mask=mask)\n"
+            "        tl.store(out_ptr + offsets, d * 2, mask=mask)\n"
+            "    else:\n"
+            "        tl.store(out_ptr + offsets, x * 4, mask=mask)\n")
+
+
+class TestRelease(unittest.TestCase):
+    def test_data_published_before_the_flag_is_visible_after_the_wait(self):
+        report, program = verify_triton(publish())
+        self.assertEqual(report.status, "PASS", failed(report))
+        names = [name for name, _ in program.procedures]
+        self.assertIn("publish_kernel_release0", names)
+        self.assertIn("publish_kernel_flaginit_1", names)
+
+    def test_wrong_release_invariant(self):
+        doc = PUBLISH_DOC.replace("read(x_ptr, offsets) * 2", "read(x_ptr, offsets) * 3")
+        report, _ = verify_triton(publish(doc))
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("publish_kernel_lane" in text for text in failed(report)))
+
+    def test_without_release_line_the_data_is_not_known(self):
+        """没有 release: 行时等待之后读到的数据是任意的，后条件证不出来（不能靠空真的路径蒙混过去）。"""
+        doc = "".join(line + "\n" for line in PUBLISH_DOC.splitlines() if "release:" not in line)
+        report, _ = verify_triton(publish(doc))
+        self.assertEqual(report.status, "FAIL")
+
+    def test_flag_must_be_unset_at_entry(self):
+        """入口时标志可能已经置位：等待可能立即退出，数据不来自内核里的置位。"""
+        doc = "".join(line + "\n" for line in PUBLISH_DOC.splitlines() if "requires:" not in line)
+        report, _ = verify_triton(publish(doc, requires=""))
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("入口检查" in text for text in failed(report)))
+
+    def test_release_line_count_must_match(self):
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(publish(PUBLISH_DOC + "    release: read(data_ptr, offsets) == 0\n"))
+        self.assertIn("release:", str(caught.exception))
+
+    def test_release_must_describe_what_the_lane_wrote(self):
+        doc = PUBLISH_DOC.replace("read(data_ptr, offsets) == read(x_ptr, offsets) * 2",
+                                  "read(out_ptr, offsets) == read(x_ptr, offsets) * 2")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(publish(doc))
+        self.assertIn("release:", str(caught.exception))
+
+    def test_example(self):
+        report, _ = verify_triton(source("flag_publish.py"))
+        self.assertEqual(report.status, "PASS", failed(report))
+
+    def test_plain_load_and_store_cannot_carry_data(self):
+        """普通的 tl.load / tl.store 没有顺序保证：用了 release: 就必须换成带语义的原子操作。"""
+        plain = publish().replace('tl.atomic_xchg(flag_ptr + pid, 1, sem="release")',
+                                  "tl.store(flag_ptr + pid, 1)")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(plain)
+        self.assertIn("sem=", str(caught.exception))
+        plain = publish().replace('tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire")',
+                                  "tl.load(flag_ptr + pid - 1)")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(plain)
+        self.assertIn("acquire", str(caught.exception))
+
+    def test_relaxed_or_block_local_atomics_are_rejected(self):
+        for sem, scope in (("relaxed", "gpu"), ("acquire", "cta"), ("release", "gpu")):
+            text = publish().replace('tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire")',
+                                     f'tl.atomic_add(flag_ptr + pid - 1, 0, sem="{sem}", scope="{scope}")')
+            with self.assertRaises(TritonError):
+                translate_triton(text)
+        bad = publish().replace('sem="acquire"', 'sem="consume"')
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(bad)
+        self.assertIn("sem=", str(caught.exception))
+
+    def test_compare_and_swap_wait(self):
+        text = publish().replace('tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire")',
+                                 'tl.atomic_cas(flag_ptr + pid - 1, 0, 0, sem="acquire")')
+        report, _ = verify_triton(text)
+        self.assertEqual(report.status, "PASS", failed(report))
+        wrong = publish().replace('tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire")',
+                                  'tl.atomic_cas(flag_ptr + pid - 1, 0, 1, sem="acquire")')
+        with self.assertRaises(TritonError):
+            translate_triton(wrong)
+
+
+def two_kernels(alias=True, producer_value=1):
+    """两个内核按 launch: 先后启动：producer 置标志，consumer 等它的标志（alias: 声明是同一块缓冲区）。"""
+    return ('"""triton-fv\nlaunch: producer; consumer\n'
+            + ("alias: consumer.flag_ptr producer.flag_ptr\n" if alias else "")
+            + '"""\nimport triton\nimport triton.language as tl\n\n\n'
+            "@triton.jit\n"
+            "def producer(flag_ptr, x_ptr, data_ptr, n_elements, BLOCK: tl.constexpr):\n"
+            '    """triton-fv\n'
+            "    const: BLOCK = 4\n"
+            "    size: flag_ptr = 64\n"
+            "    size: x_ptr = n_elements\n"
+            "    size: data_ptr = n_elements\n"
+            "    disjoint: flag_ptr x_ptr data_ptr\n"
+            "    disjoint: flag_ptr data_ptr\n"
+            "    disjoint: x_ptr data_ptr\n"
+            "    assumes: n_elements >= 0\n"
+            "    assumes: n_elements <= n_programs0 * 4\n"
+            "    assumes: n_programs0 <= 16\n"
+            '    """\n'
+            "    pid = tl.program_id(axis=0)\n"
+            "    offsets = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offsets < n_elements\n"
+            "    x = tl.load(x_ptr + offsets, mask=mask)\n"
+            "    tl.store(data_ptr + offsets, x * 2, mask=mask)\n"
+            f'    tl.atomic_xchg(flag_ptr + pid, {producer_value}, sem="release")\n'
+            "\n\n"
+            "@triton.jit\n"
+            "def consumer(flag_ptr, data_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):\n"
+            '    """triton-fv\n'
+            "    const: BLOCK = 4\n"
+            "    size: flag_ptr = 64\n"
+            "    size: data_ptr = n_elements\n"
+            "    size: out_ptr = n_elements\n"
+            "    disjoint: flag_ptr data_ptr out_ptr\n"
+            "    disjoint: flag_ptr out_ptr\n"
+            "    disjoint: data_ptr out_ptr\n"
+            "    assumes: n_elements >= 0\n"
+            "    assumes: n_elements <= n_programs0 * 4\n"
+            "    assumes: n_programs0 <= 16\n"
+            '    """\n'
+            "    pid = tl.program_id(axis=0)\n"
+            "    offsets = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offsets < n_elements\n"
+            "    if pid > 0:\n"
+            '        while tl.atomic_add(flag_ptr + pid - 1, 0, sem="acquire") == 0:\n'
+            "            pass\n"
+            "    d = tl.load(data_ptr + offsets, mask=mask)\n"
+            "    tl.store(out_ptr + offsets, d + 1, mask=mask)\n")
+
+
+class TestAcrossKernels(unittest.TestCase):
+    def test_wait_satisfied_by_an_earlier_kernel(self):
+        report, program = verify_triton(two_kernels())
+        self.assertEqual(report.status, "PASS", failed(report))
+        self.assertIn("consumer_wait_1", [name for name, _ in program.procedures])
+
+    def test_without_alias_the_buffers_are_unrelated(self):
+        report, _ = verify_triton(two_kernels(alias=False))
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("死锁检查" in text for text in failed(report)))
+
+    def test_earlier_kernel_sets_a_value_that_does_not_end_the_wait(self):
+        report, _ = verify_triton(two_kernels(producer_value=0))
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("死锁检查" in text for text in failed(report)))
+
+    def test_producer_may_only_set_flags(self):
+        """被 alias: 声明成标志的指针，在置位的那个内核里只能用来置位。"""
+        text = two_kernels().replace("    tl.atomic_xchg(flag_ptr + pid, 1, sem=\"release\")\n",
+                                     "    y = tl.load(flag_ptr + pid)\n"
+                                     "    tl.atomic_xchg(flag_ptr + pid, 1, sem=\"release\")\n")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(text)
+        self.assertIn("标志指针", str(caught.exception))
+
+    def test_example(self):
+        report, _ = verify_triton(source("flag_two_kernels.py"))
+        self.assertEqual(report.status, "PASS", failed(report))

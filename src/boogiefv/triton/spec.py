@@ -8,8 +8,9 @@ def parse_module_spec(doc: str) -> dict:
 
     launch: a; b c; d   分号分隔阶段，阶段之间顺序执行；同一阶段里的内核并发执行。
     disjoint: a.out_ptr b.x_ptr   缓冲区写成 <内核名>.<指针参数>。
+    alias: a.flag_ptr b.flag_ptr   这两个指针参数是同一块缓冲区（后一个内核等前一个内核置的标志）。
     """
-    spec = {"launch": [], "disjoint": []}
+    spec = {"launch": [], "disjoint": [], "alias": []}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -21,20 +22,20 @@ def parse_module_spec(doc: str) -> dict:
                 names = phase.replace(",", " ").split()
                 if names:
                     spec["launch"].append(names)
-        elif key == "disjoint":
+        elif key in ("disjoint", "alias"):
             names = rest.replace(",", " ").split()
             if len(names) < 2:
-                raise TritonError("disjoint: 至少列出两个缓冲区（写成 <内核名>.<指针参数>）")
+                raise TritonError(f"{key}: 至少列出两个缓冲区（写成 <内核名>.<指针参数>）")
             for i in range(len(names)):
                 for j in range(i + 1, len(names)):
-                    spec["disjoint"].append(sorted((names[i], names[j])))
+                    spec[key].append(sorted((names[i], names[j])))
     return spec
 
 
 def parse_spec(doc: str) -> dict:
     spec = {"requires": [], "ensures": [], "assumes": [], "size": {}, "const": {},
             "pointers": None, "covers": {}, "tiles": {}, "overflow": None, "invariant": [],
-            "disjoint": [], "dtype": {}, "barrier": []}
+            "disjoint": [], "dtype": {}, "barrier": [], "release": [], "locks": []}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -50,7 +51,9 @@ def parse_spec(doc: str) -> dict:
             continue
         if key not in SPEC_KEYS:
             continue
-        if key in ("requires", "ensures", "assumes", "barrier"):
+        if key == "locks":
+            spec["locks"] = rest.replace(",", " ").split()
+        elif key in ("requires", "ensures", "assumes", "barrier", "release"):
             spec[key].append(rest)
         elif key in ("size", "const"):
             if "=" not in rest:

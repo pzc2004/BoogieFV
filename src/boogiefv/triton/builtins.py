@@ -221,8 +221,11 @@ class Builtins:
         else:
             other, other_shape = self.zero(ty), ()
         shape = _broadcast(index_shape, other_shape)
-        self.accesses.append(Access("load", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset, seg=self.seg))
+        if ptr in self.locks:
+            raise TritonError(f"锁指针 {ptr} 不能直接读：它在临界区里由持锁的 lane 保护")
+        acc = Access("load", ptr, index, mask, self.src_line, tuple(self.path_conds), offset, seg=self.seg)
+        acc.cs = self.lock_depth > 0
+        self.accesses.append(acc)
         if self.inline:
             # 内联重放里读到的值就是 mem[地址]；写过之后再读的值算不出来
             return (self.zero(ty) if self.inline_stores else f"{self.mem(ptr)}[{index}]"), shape
@@ -301,8 +304,23 @@ class Builtins:
             compare, compare_shape = self.eval_arith(node.args[2])
             shape = _broadcast(compare_shape, shape)
         mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
-        self.accesses.append(Access("atomic", ptr, index, mask, self.src_line,
-                                    tuple(self.path_conds), offset, None, value, self.seg, op))
+        acc = Access("atomic", ptr, index, mask, self.src_line,
+                     tuple(self.path_conds), offset, None, value, self.seg, op)
+        acc.ordering = self.atomic_ordering(node)
+        acc.in_loop = bool(self.loop_names or self.loop_vars)
+        # 与普通写入一样记下它依赖哪些网格变量：地址、值、掩码都与 lane 无关时，同一个程序的各个 lane
+        # 做的是同一个原子操作（交换同一个值、比较交换同一对值），按良性冗余处理
+        support = self.expr_support(value, node.args[1]) | self.access_support(acc)
+        if op == "cas":
+            support |= self.expr_support(compare, node.args[2])
+        acc.support = frozenset(support)
+        acc.cs = self.lock_depth > 0
+        self.store_paths[id(acc)] = list(self.path_stores)
+        if not self.inline and not self.inline_view:
+            self.store_states[id(acc)] = (dict(self.inv_defs), set(self.inv_bad), set(self.locals),
+                                          set(self.loop_vars))
+            self.store_positions[id(acc)] = self.base + len(self.stmts)
+        self.accesses.append(acc)
         if self.inline or self.inline_view:
             self.inline_stores += 1
             return self.zero(ty), shape

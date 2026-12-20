@@ -31,6 +31,7 @@ class KernelContext:
     segmented: bool = False                        # 内核里有 tl.debug_barrier：按段验证
     segments: int = 1                              # 内存图的张数（逐 lane 过程翻译完才知道）
     barrier_ids: dict = field(default_factory=dict)  # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
+    locks: set = field(default_factory=set)          # locks: 声明的锁指针（至多一把）
 
     def scalar_decl(self, name):
         """过程参数里的声明：指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量。"""
@@ -132,6 +133,11 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     if len(loops) > 1 and any(name is None for name, _ in spec["invariant"]):
         raise TritonError("内核有多个循环时，invariant 要写成 invariant <循环变量>: <表达式>")
 
+    for ptr in spec["locks"]:
+        if ptr not in pointers:
+            raise TritonError(f"locks: 指向的不是指针参数 {ptr}")
+    if len(spec["locks"]) > 1:
+        raise TritonError("locks: 暂只支持一把锁")
     overflow = spec["overflow"] or overflow
     if overflow is not None and overflow not in OVERFLOW_RANGES and overflow != "f32":
         raise TritonError(f"overflow: 只支持 int32 / int64 / f32，遇到 {overflow!r}")
@@ -142,7 +148,7 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
         assumes=assumes, requires=requires, covers=covers,
         declared={frozenset(pair) for pair in spec["disjoint"]},
         overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1,
-        barrier_ids=barrier_ids)
+        barrier_ids=barrier_ids, locks=set(spec["locks"]))
 
 
 def probe_grid(ctx: KernelContext) -> Translator:
@@ -155,7 +161,7 @@ def probe_grid(ctx: KernelContext) -> Translator:
     loops = [n for n in ast.walk(kernel) if isinstance(n, ast.For)]
     probe = Translator(ctx.pointers, ctx.consts, ctx.sizes, two_d=ctx.two_d, dtypes=ctx.dtypes,
                        invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                       segmented=ctx.segmented, barrier_ids=ctx.barrier_ids)
+                       segmented=ctx.segmented, barrier_ids=ctx.barrier_ids, locks=ctx.locks)
     probe.setup(ctx.params)
     for stmt in kernel.body:
         probe.stmt(stmt)

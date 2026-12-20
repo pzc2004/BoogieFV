@@ -63,7 +63,7 @@ export const Config: Schema<Config> = Schema.object({
 const FRONTENDS = ['triton', 'python', 'boogie']
 
 const SYSTEM_PROMPT = `BoogieFV 交付闸门：处理带 triton-fv docstring 规约的 Triton 内核时遵守。
-1. 写新内核或改规约行（requires: / ensures: / assumes: / size: / const: / pointers: / disjoint: / covers: / tiles: / dtype: / overflow: / barrier: / launch:）等于引入新要求：先把规约写好，停下，把规约行原样给人看，每条附一句自然语言说明（工具给的说明照抄，表达式再用日常语言讲一遍），请人确认理解无误后由人敲 /boogiefv-lock 锁定；请人锁定时，把完整的命令（带绝对路径）放在代码块里给人复制，并说明直接敲 /boogiefv-lock（不带路径）锁的就是刚展示的这个文件。没有锁时 boogiefv_verify 只返回 UNLOCKED，不做验证。
+1. 写新内核或改规约行（requires: / ensures: / assumes: / size: / const: / pointers: / disjoint: / covers: / tiles: / dtype: / overflow: / barrier: / release: / locks: / launch:）等于引入新要求：先把规约写好，停下，把规约行原样给人看，每条附一句自然语言说明（工具给的说明照抄，表达式再用日常语言讲一遍），请人确认理解无误后由人敲 /boogiefv-lock 锁定；请人锁定时，把完整的命令（带绝对路径）放在代码块里给人复制，并说明直接敲 /boogiefv-lock（不带路径）锁的就是刚展示的这个文件。没有锁时 boogiefv_verify 只返回 UNLOCKED，不做验证。
 2. 人问起规约或状态时，调 boogiefv_status，把结果原样给人看，不要只报结论。
 3. 锁定后只能改内核体和 invariant: / decreases: 行；每次改动后调 boogiefv_verify。改了规约行会得到 SPEC_CHANGED，这时停下请人重新确认。人敲 /boogiefv-lock 之后你会收到一条“规约已由人确认并锁定”的消息，那是继续干活的信号，不用等人再说“继续”。
 4. 验证 PASS 后调 boogiefv_deliver 交付；它会自己重验，没通过就拒绝。

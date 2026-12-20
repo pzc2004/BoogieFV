@@ -22,6 +22,9 @@ class Access:
     seg: int = 0                # 第几段（barrier 之间的代码是同一段，tl.debug_barrier 之后加一）
     op: str = ""                # 原子操作的名字（add / max / min）；非原子操作为空
     in_loop: bool = False       # 这次写入是否在 for 循环里
+    mask_node: object = None    # 掩码的语法树（逐 lane 翻译时记下；release: 抬升时按不变式的规则展开）
+    ordering: bool = False      # 原子操作带不带 release 语义（sem=release / acq_rel，scope=gpu / sys）
+    cs: bool = False            # 这次访存是否在临界区里（获取锁之后、释放锁之前）
 
 
 @dataclass
@@ -34,6 +37,8 @@ class Wait:
     value: int            # 循环条件里的整数常量
     line: int = 0
     path: tuple = ()      # 到达这次等待要经过的分支条件
+    position: int = 0     # 这条路径上它之前有几次访存（内联重放里用）
+    ordering: bool = False  # 是不是带 acquire 语义的原子读（普通的 tl.load 没有顺序保证）
 
 
 @dataclass
@@ -57,10 +62,11 @@ class TritonProgram:
     graphs: dict = field(default_factory=dict)         # 内核名 -> 先后顺序图（concurrency.Graph）
     labels: dict = field(default_factory=dict)         # 旁条件过程名 -> 它检查的是什么（写进验证报告）
     atomic_reads: dict = field(default_factory=dict)   # 逐 lane 过程名 -> [(旧值变量, 内存图, 地址文本)]
+    releases: list = field(default_factory=list)       # 本内核里的置位（更晚阶段的内核等它）：见 frontend._translate_kernel
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
-             "overflow", "invariant", "disjoint", "dtype", "barrier"}
+             "overflow", "invariant", "disjoint", "dtype", "barrier", "release", "locks"}
 
 
 OVERFLOW_RANGES = {"int32": (-2147483648, 2147483648),
