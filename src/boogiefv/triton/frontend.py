@@ -462,9 +462,11 @@ def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
             raise TritonError("P2P（symmetric:）暂不支持与 tl.debug_barrier 同用")
         for j in range(ctx.peers):
             if j != ctx.rank:
-                decl += [f"__peer{j}: [int]int"]
+                decl += [f"__peer{j}: [int]int", f"__peer{j}__old: [int]int"]
+                pre += [f"__peer{j} == __peer{j}__old"]
                 if ctx.floats:
-                    decl += [f"__peerf{j}: [int]f32"]
+                    decl += [f"__peerf{j}: [int]f32", f"__peerf{j}__old: [int]f32"]
+                    pre += [f"__peerf{j} == __peerf{j}__old"]
     if ranks is not None:      # 模块里有 ranks:：每个内核的过程都带上 rank 数（规约里可以引用 n_ranks）
         decl += ["n_ranks: int"]
         pre += [f"1 <= n_ranks && n_ranks <= {ranks}"]

@@ -60,6 +60,7 @@ class Translator(Expressions, Builtins, Statements):
         self.peers = peers                     # P2P：rank 的总数
         self.symmetric = set(symmetric or ())  # symmetric: 声明的对称缓冲区
         self._inv_peers = {}                   # 翻译不变式时 id(read 调用) -> 读的是哪个 rank 的内存
+        self._inv_entry = set()                # 翻译不变式时这些 id(read 调用) 读入口时的内存
         # ---- 模式 ----
         self.inline = inline                   # 内联重放：不产生语句，只记录展开后的表达式
         self.inline_view = False               # 临时用内联方式再算一遍表达式
@@ -340,27 +341,28 @@ class Translator(Expressions, Builtins, Statements):
             out[name] = (text, kind, shape)
         return out
 
-    def invariant(self, node, state=None, binding=None, views=True, offsets=None, peers=None):
+    def invariant(self, node, state=None, binding=None, views=True, offsets=None, peers=None, entry=()):
         """把一行 barrier:（或其中的一部分）翻译成 Boogie++ 文本。
 
         state 是某个 barrier 处的局部变量快照 (inv_defs, inv_bad, locals)；binding 把 tile
         变量换成给定的坐标；offsets 把某次 read(p, e) 的偏移 e 换成给定的地址文本（抬升成
-        "在这个地址上成立"时用）；views=False 时 read() 不走只读视图。
+        "在这个地址上成立"时用）；views=False 时 read() 不走只读视图；entry 里的 read 读入口时的内存。
         """
         defs = dict(self.pure_defs(state, binding))
         defs.update(binding or {})
         saved = (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_offsets,
-                 self._inv_loop_vars, self._inv_peers)
+                 self._inv_loop_vars, self._inv_peers, self._inv_entry)
         self.spec_mode = self.inv_mode = True
         self._inv_defs, self.inv_views = defs, views
         self._inv_offsets = offsets or {}
         self._inv_peers = peers or {}
+        self._inv_entry = set(entry)
         self._inv_loop_vars = set(state[3]) if state and len(state) > 3 else set()
         try:
             return self.boolean(_parse_expr(node) if isinstance(node, str) else node)
         finally:
             (self.spec_mode, self.inv_mode, self._inv_defs, self.inv_views, self._inv_offsets,
-             self._inv_loop_vars, self._inv_peers) = saved
+             self._inv_loop_vars, self._inv_peers, self._inv_entry) = saved
 
     def inv_arith(self, node, state=None):
         """不变式里一个算术表达式的文本（与 invariant 用同一套规则）。"""

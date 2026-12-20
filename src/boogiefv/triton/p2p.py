@@ -190,7 +190,9 @@ def finish(preps, ranks: int, spec: dict) -> list:
                     # 信号方写到等待方的数据（它的 __peer{等待方}）在等待方的 mem 里；
                     # 信号方自己的本地内存在等待方那里是 __peer{信号方}
                     ren = {"mem": f"__peer{r}", "memf": f"__peerf{r}",
-                           f"__peer{w_rank}": "mem", f"__peerf{w_rank}": "memf"}
+                           "mem__old": f"__peer{r}__old", "memf__old": f"__peerf{r}__old",
+                           f"__peer{w_rank}": "mem", f"__peerf{w_rank}": "memf",
+                           f"__peer{w_rank}__old": "mem__old", f"__peerf{w_rank}__old": "memf__old"}
                     facts.append(_subst_names(
                         f"({exact} && {in_range} && ({guard}) && {' && '.join(premises)})", ren))
                     stmts += [(text, own.line) for text in decls + setup]
@@ -252,32 +254,61 @@ def finish(preps, ranks: int, spec: dict) -> list:
                                          f"（否则等待可能立即退出，release: 的数据不来自别的 rank 的置位）")
 
     # ---- 6. 跨 rank 的读写独立：没有隔着标志的 put / get 与本地读写要证地址不同 ----
-    # 只在有 release: 行时豁免：那时入口检查保证等待只能由内核里的置位满足
+    # 只在有 release: 行时豁免：那时入口检查保证等待只能由内核里的置位满足。
+    # 跨 rank 的先后有传递性：rank s 在置位 j 之前的访存先于 rank w 在等待 k 之后的访存，
+    # 记作 (s, j) ∈ B[w, k]。直接配对的置位与等待算一步；同一个 rank 里程序顺序在前的置位、
+    # 以及在置位之前那些等待的 B 也算进来（环形 all-reduce 的第 0 轮写入先于后面各轮的 put，
+    # 靠的就是这条链）。
     exempt = set()
     if texts:
-        for prep in preps:
-            w_rank = prep.ctx.rank
-            for k, w in enumerate(prep.waits):
-                for (r, j) in candidates[(w_rank, k)]:
-                    if (r, j) not in safe_r:
+        pos_set = {(prep.ctx.rank, j): prep.lane.body.store_positions[id(_lane_store(prep, a))]
+                   for prep in preps for j, (a, _form, _ordering) in enumerate(prep.releases)}
+        pos_wait = {(prep.ctx.rank, k): prep.lane.body.wait_positions[id(_lane_wait(prep, w))]
+                    for prep in preps for k, w in enumerate(prep.waits)}
+        B = {(prep.ctx.rank, k): set() for prep in preps for k in range(len(prep.waits))}
+        changed = True
+        while changed:
+            changed = False
+            for (w, k), reached in B.items():
+                # 已到达的也要再过一遍：别的 rank 的等待之后可能刚算出新的项
+                todo = list(reached) + [c for c in candidates[(w, k)] if c in safe_r and c not in reached]
+                done = set()
+                while todo:
+                    (s, j) = todo.pop()
+                    if (s, j) in done:
                         continue
-                    src, a = preps[r], preps[r].releases[j][0]
-                    for path_r in src.inl_paths:
+                    done.add((s, j))
+                    if (s, j) not in reached:
+                        reached.add((s, j))
+                        changed = True
+                    for jj in range(len(preps[s].releases)):      # rank s 里更早的置位
+                        if pos_set[(s, jj)] < pos_set[(s, j)] and (s, jj) not in reached:
+                            todo.append((s, jj))
+                    for kk in range(len(preps[s].waits)):         # rank s 里置位之前的等待
+                        if pos_wait[(s, kk)] <= pos_set[(s, j)]:
+                            todo += [c for c in B[(s, kk)] if c not in reached]
+        for prep in preps:
+            w = prep.ctx.rank
+            for k, w_obj in enumerate(prep.waits):
+                for (s, j) in B[(w, k)]:
+                    a = preps[s].releases[j][0]
+                    for path_s in preps[s].inl_paths:
                         # 同一条置位语句在各条路径上各有一个访存记录
-                        for pos, x in enumerate(path_r.accesses):
+                        for pos, x in enumerate(path_s.accesses):
                             if _same_access(x, a):
                                 break
                         else:
                             continue
-                        for x in path_r.accesses[:pos]:      # 置位之前信号方的访存
+                        for x in path_s.accesses[:pos]:      # 置位之前信号方的访存
                             for path_w in prep.inl_paths:
                                 for v in path_w.waits:
-                                    if not _same_wait(v, w):
+                                    if not _same_wait(v, w_obj):
                                         continue
                                     for y in path_w.accesses[v.position:]:   # 等待之后等待方的访存
-                                        if x.peer != y.peer:   # 一个读对方的内存、一个写自己的
-                                            exempt.add((id(x), id(y)))
-                                            exempt.add((id(y), id(x)))
+                                        if x.peer is None and y.peer is None:
+                                            continue   # 各自写自己的内存
+                                        exempt.add((id(x), id(y)))
+                                        exempt.add((id(y), id(x)))
     for prep in preps:
         r, ctx, extra = prep.ctx.rank, prep.ctx, out[prep.ctx.rank]
         scalars = ", ".join([ctx.scalar_decl(p) for p in ctx.scalars + ["n_programs0", "n_programs1"]])
@@ -319,5 +350,6 @@ def finish(preps, ranks: int, spec: dict) -> list:
                "__peer{信号方}）；入口时等待的标志必须还没被置位（用 requires: 说明）。"
                if texts else "没有 release: 行：等待可能在入口时就退出，不检查死锁，"
                "等待之后读别的 rank 写的数据按无序处理。")
-            + "没有隔着标志的跨 rank 读写要证地址不同；写到别的 rank 的地址不参与覆盖性检查。")
+            + "没有隔着标志（直接配对，或经由别的 rank 的置位与等待传递）的跨 rank 读写要证地址不同；"
+              "写到别的 rank 的地址不参与覆盖性检查。")
     return out

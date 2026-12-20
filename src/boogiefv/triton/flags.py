@@ -93,7 +93,9 @@ def _lane_guard(ctx, body, state, s) -> str:
         index = body.inv_arith(_parse_expr(s.index), state)
         parts.append(f"0 <= {index} - {s.ptr} && {index} - {s.ptr} < {size}")
     text = " && ".join(f"({part})" for part in parts) if parts else "true"
-    allowed = set(ctx.params) | set(ctx.consts) | set(ctx.grid) | {"n_programs0", "n_programs1", "true", "false"}
+    # ite / div / mod 是 Boogie++ 的运算符（rank 算出来的下标展开后就是它们），不算局部变量
+    allowed = (set(ctx.params) | set(ctx.consts) | set(ctx.grid)
+               | {"n_programs0", "n_programs1", "true", "false", "ite", "div", "mod"})
     left = {n for n in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)
             if n not in allowed and not re.fullmatch(r"memf?\d*(__old)?", n)}
     if left:
@@ -119,12 +121,17 @@ def lift_release(ctx, body, a, text, j):
     # 整行只解析一次：invariant() 收到的是同一棵语法树，offsets / peers 才能按 read 调用的节点对上
     node = _parse_expr(text)
     lifted = {}
+    entry = set()
     for call in ast.walk(node):
         if not (isinstance(call, ast.Call) and _func_name(call.func) == "read"):
             continue
         ptr, offset = call.args[0], call.args[1]
         if not (isinstance(ptr, ast.Name) and ptr.id in written):
-            continue   # 读的是本 lane 没写过的指针：值与置位之前相同，不抬升
+            # 读的是本 lane 没写过的指针：值与入口时相同。单内核里不抬升；P2P 里信号方的入口内存
+            # 对等待方是 __peer{信号方}__old，事实要带过去
+            if ctx.peers is not None:
+                entry.add(id(call))
+            continue
         e_text = body.inv_arith(offset, state)
         own = [s for s in stores if s.ptr == ptr.id and _same_expr(offset_text(s), e_text)]
         if not own:
@@ -138,7 +145,7 @@ def lift_release(ctx, body, a, text, j):
     peers = {id(call): own[-1].peer for call, own in lifted.values()
              if getattr(own[-1], "peer", None) is not None}
     lanes, sizes = _lane_axes(ctx)
-    lane_text = body.invariant(node, state, views=False, peers=peers)
+    lane_text = body.invariant(node, state, views=False, peers=peers, entry=entry)
     items = []
     for combo in itertools.product(*(range(n) for n in sizes)):
         subst = {lane: str(c) for lane, c in zip(lanes, combo)}
@@ -147,11 +154,11 @@ def lift_release(ctx, body, a, text, j):
             for s in own:
                 coord = _substitute(offset_text(s), subst)
                 goal = _substitute(body.invariant(node, state, views=False, offsets={id(call): coord},
-                                                  peers=peers), subst)
+                                                  peers=peers, entry=entry), subst)
                 items.append({"lane": lane_concl, "goal": goal, "lanes": subst,
                               "guard": _substitute(_lane_guard(ctx, body, state, s), subst)})
     return {"release": j, "line": a.line, "lanes": items, "peers": sorted(set(peers.values())),
-            "assert": body.invariant(node, state, views=False, peers=peers)}
+            "assert": body.invariant(node, state, views=False, peers=peers, entry=entry)}
 
 
 def release_lifting_procedure(ctx, info):
@@ -161,13 +168,25 @@ def release_lifting_procedure(ctx, info):
     decl += ["n_programs0: int", "n_programs1: int", "mem: [int]int", "mem__old: [int]int"]
     if ctx.floats:
         decl += ["memf: [int]f32", "memf__old: [int]f32"]
-    for j in info.get("peers", ()):      # P2P：写到别的 rank 的数据在那个 rank 的内存图里
-        decl += [f"__peer{j}: [int]int"]
-        if ctx.floats:
-            decl += [f"__peerf{j}: [int]f32"]
+    peer_facts = []
+    if ctx.peers is not None:            # P2P：别的 rank 的内存与它入口时的内存
+        for j in range(ctx.peers):
+            if j == ctx.rank:
+                continue
+            decl += [f"__peer{j}: [int]int", f"__peer{j}__old: [int]int"]
+            peer_facts.append(f"__peer{j} == __peer{j}__old")
+            if ctx.floats:
+                decl += [f"__peerf{j}: [int]f32", f"__peerf{j}__old: [int]f32"]
+                peer_facts.append(f"__peerf{j} == __peerf{j}__old")
+    else:
+        for j in info.get("peers", ()):  # 写到别的 rank 的数据在那个 rank 的内存图里（没有 P2P 上下文时）
+            decl += [f"__peer{j}: [int]int"]
+            if ctx.floats:
+                decl += [f"__peerf{j}: [int]f32"]
     ranges = " && ".join(f"0 <= {name} && {name} < {ctx.grid[name]}" for name in pids)
     lines = [f"procedure {ctx.kernel.name}_release{info['release']}({', '.join(decl)})",
              f"  requires {ranges};"]
+    lines += [f"  requires {c};" for c in peer_facts]
     lines += [f"  requires {c};" for c in ctx.assumes + ctx.disjoint_facts]
     lines.append("{")
     for item in info["lanes"]:

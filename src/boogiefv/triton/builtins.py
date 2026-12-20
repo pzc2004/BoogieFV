@@ -43,6 +43,29 @@ class Builtins:
             return self.mem(ptr)
         return f"__peerf{peer}" if self.dtypes.get(ptr) == "f32" else f"__peer{peer}"
 
+    def peer_old(self, ptr, peer):
+        """别的 rank 的内存在入口时的图名（__peer{j}__old）。"""
+        return f"{self.peer_mem(ptr, peer)}__old"
+
+    def symm_base(self, call):
+        """triton_dist.symm_at(p, j)：返回 (指针参数名, rank j)；j 必须是编译期常量。"""
+        if len(call.args) != 2 or call.keywords:
+            raise TritonError("symm_at 需要 (指针参数, rank) 两个参数")
+        if not (isinstance(call.args[0], ast.Name) and call.args[0].id in self.pointers):
+            raise TritonError("symm_at 的第一个参数必须是指针参数")
+        ptr = call.args[0].id
+        if self.peers is None:
+            raise TritonError("symm_at 只能用在文件开头的 docstring 里写了 symmetric: 的文件里")
+        if ptr not in self.symmetric:
+            raise TritonError(f"{ptr} 不是对称缓冲区：要在文件开头的 docstring 里用 symmetric: 声明")
+        from .replay import _eval_int      # 借用反例重放的求值器：rank 表达式必须是编译期常量
+        # 逐 lane 翻译时 rank 是局部变量，按不变式的规则展开成定义式再求值
+        peer = _eval_int(self.inv_arith(call.args[1]), {})
+        if peer is None or not (0 <= peer < self.peers):
+            raise TritonError("symm_at 的 rank 必须是 0 到 rank 数之间的整数常量"
+                              "（rank() / num_ranks() 的整数运算）")
+        return ptr, peer
+
     def pointer_expr(self, node):
         """把 p + off1 + off2 ... 形式的指针表达式拆成 (指针参数, 绝对地址文本, 形状, 偏移)。"""
         return self.pointer_expr_peer(node)[:4]
@@ -69,22 +92,7 @@ class Builtins:
             raise TritonError(f"指针表达式必须写成 <指针参数> + <偏移>（可多项相加），遇到 {ast.dump(node)}")
         peer = None
         if is_symm(bases[0]):
-            call = bases[0]
-            if len(call.args) != 2 or call.keywords:
-                raise TritonError("symm_at 需要 (指针参数, rank) 两个参数")
-            if not (isinstance(call.args[0], ast.Name) and call.args[0].id in self.pointers):
-                raise TritonError("symm_at 的第一个参数必须是指针参数")
-            ptr = call.args[0].id
-            if self.peers is None:
-                raise TritonError("symm_at 只能用在文件开头的 docstring 里写了 symmetric: 的文件里")
-            if ptr not in self.symmetric:
-                raise TritonError(f"{ptr} 不是对称缓冲区：要在文件开头的 docstring 里用 symmetric: 声明")
-            from .replay import _eval_int      # 借用反例重放的求值器：rank 表达式必须是编译期常量
-            # 逐 lane 翻译时 rank 是局部变量，按不变式的规则展开成定义式再求值
-            peer = _eval_int(self.inv_arith(call.args[1]), {})
-            if peer is None or not (0 <= peer < self.peers):
-                raise TritonError("symm_at 的 rank 必须是 0 到 rank 数之间的整数常量"
-                                  "（rank() / num_ranks() 的整数运算）")
+            ptr, peer = self.symm_base(bases[0])
             if peer == self.rank:
                 raise TritonError("symm_at 指向本 rank 自己：直接用本地指针")
         else:
@@ -227,15 +235,28 @@ class Builtins:
         if len(node.args) != 2:
             raise TritonError(f"{fname} 需要 (指针, 偏移) 两个参数")
         ptr = node.args[0]
-        if not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
+        peer = None
+        if isinstance(ptr, ast.Call) and _func_name(ptr.func) == "triton_dist.symm_at":
+            # 读别的 rank 的对称缓冲区：read(triton_dist.symm_at(p, j), off)；j 是本 rank 时就是本地
+            ptr, peer = self.symm_base(ptr)
+            if peer == self.rank:
+                peer = None
+        elif not (isinstance(ptr, ast.Name) and ptr.id in self.pointers):
             raise TritonError(f"{fname} 的第一个参数必须是指针参数")
+        if isinstance(ptr, ast.Name):
+            ptr = ptr.id
         offset = self._inv_offsets.get(id(node)) if self.inv_mode else None
-        index = f"({ptr.id} + {offset if offset is not None else self.arith(node.args[1])})"
-        mem = self.mem(ptr.id) if fname == "read" else self.entry_mem(ptr.id)
-        if fname == "read" and ptr.id in self.view_ptrs and self.inv_views:
+        index = f"({ptr} + {offset if offset is not None else self.arith(node.args[1])})"
+        if peer is not None:
+            mem = self.peer_mem(ptr, peer) if fname == "read" else self.peer_old(ptr, peer)
+            return f"{mem}[{index}]", ()
+        mem = self.mem(ptr) if fname == "read" else self.entry_mem(ptr)
+        if fname == "read" and ptr in self.view_ptrs and self.inv_views:
             mem = f"{mem}_r"   # 只读视图：等于这一段开始时的内存，见 frontend._build_lane
         if fname == "read" and self.inv_mode and self._inv_peers.get(id(node)) is not None:
-            mem = self.peer_mem(ptr.id, self._inv_peers[id(node)])   # release: 说的是写到别的 rank 的数据
+            mem = self.peer_mem(ptr, self._inv_peers[id(node)])   # release: 说的是写到别的 rank 的数据
+        if fname == "read" and self.inv_mode and id(node) in self._inv_entry:
+            mem = self.entry_mem(ptr)   # 读的是本 lane 没写过的指针：值就是入口时的值
         return f"{mem}[{index}]", ()
 
     def _call_load(self, node):
