@@ -89,7 +89,7 @@ class Statements:
             return
         if len(call.args) < 2:
             raise TritonError("tl.store 需要 (指针, 值)")
-        ptr, index, index_shape, offset = self.pointer_expr(call.args[0])
+        ptr, index, index_shape, offset, peer = self.pointer_expr_peer(call.args[0])
         if ptr in self.locks:
             raise TritonError(f"锁指针 {ptr} 不能用 tl.store 写：释放锁写成 tl.atomic_xchg(锁, 0, sem=\"release\")")
         value_node = call.args[1]
@@ -114,6 +114,7 @@ class Statements:
         acc.in_loop = bool(self.loop_names or self.loop_vars)
         acc.mask_node = self.keyword(call, "mask")
         acc.cs = self.lock_depth > 0
+        acc.peer = peer
         self.store_paths[id(acc)] = list(self.path_stores)
         if not self.inline:
             self.store_states[id(acc)] = (dict(self.inv_defs), set(self.inv_bad), set(self.locals),
@@ -130,11 +131,11 @@ class Statements:
             return
         self.bounds_assert(ptr, index, mask)
         if mask is None:
-            self.emit(f"{self.mem(ptr)}[{index}] := {value};")
-            self.trace.append(("store", self.mem(ptr), index, value))
+            self.emit(f"{self.peer_mem(ptr, peer)}[{index}] := {value};")
+            self.trace.append(("store", self.peer_mem(ptr, peer), index, value))
         else:
-            self.emit(f"if ({mask}) {{ {self.mem(ptr)}[{index}] := {value}; }}")
-            self.trace.append(("if", mask, [("store", self.mem(ptr), index, value)], []))
+            self.emit(f"if ({mask}) {{ {self.peer_mem(ptr, peer)}[{index}] := {value}; }}")
+            self.trace.append(("if", mask, [("store", self.peer_mem(ptr, peer), index, value)], []))
         if self.segmented and self.nested and mask is not None:
             # 分支或循环里的写入：frame 条件就在写入处断言（之后的语句可能改写同一张图）
             self.emit(f"assert {self.frame(acc)};")
@@ -437,7 +438,9 @@ class Statements:
                 raise TritonError("临界区里不能再获取锁（暂只支持一把锁）")
             if self.loop_names or self.loop_vars:
                 raise TritonError("锁不能写在 for 循环里")
-            ptr, index, _shape, offset = self.pointer_expr(call.args[0])
+            ptr, index, _shape, offset, peer = self.pointer_expr_peer(call.args[0])
+            if peer is not None:
+                raise TritonError("锁不能是别的 rank 的")
             if offset:
                 raise TritonError("锁的地址不能带偏移：整个内核用同一把锁")
             self.lock_depth, self.lock_nested = 1, self.nested
@@ -450,7 +453,7 @@ class Statements:
             return
         if self.lock_depth:
             raise TritonError("临界区里不能等待：持锁的 lane 必须能跑到释放，否则别的 lane 永远拿不到锁")
-        ordering = False
+        ordering, wait_scope = False, "gpu"
         if fname == "tl.load" and len(call.args) == 1 and not call.keywords:
             pass
         elif fname in ("tl.atomic_add", "tl.atomic_cas") and not self.keyword(call, "mask"):
@@ -467,7 +470,7 @@ class Statements:
                         or Statements._wait_value(call.args[2]) != const:
                     raise TritonError("自旋等待用 tl.atomic_cas(标志, c, c, sem=\"acquire\")："
                                       "比较值和新值都必须是等待条件里的常量")
-            ordering = True
+            ordering, wait_scope = True, scope
         else:
             raise TritonError("自旋等待的条件只支持 tl.load(指针 + 偏移)、"
                               "tl.atomic_add(指针 + 偏移, 0, sem=\"acquire\")、"
@@ -477,12 +480,14 @@ class Statements:
         for text in self.branch_conds:
             if not self.uniform(text, lanes=True):
                 raise TritonError("自旋等待所在分支的条件不能依赖读进来的值")
-        ptr, index, _shape, offset = self.pointer_expr(call.args[0])
+        ptr, index, _shape, offset, peer = self.pointer_expr_peer(call.args[0])
+        if peer is not None:
+            raise TritonError("自旋等待只能读本 rank 的标志：要等别的 rank 置的标志，读本 rank 的对称缓冲区")
         if self.dtypes.get(ptr) == "f32":
             raise TritonError(f"标志指针 {ptr} 不能是 f32")
         op = "==" if isinstance(test.ops[0], ast.Eq) else "!="
         wait = Wait(ptr, index, offset, op, const, self.src_line, tuple(self.path_conds),
-                    len(self.accesses), ordering)
+                    len(self.accesses), ordering, wait_scope)
         self.waits.append(wait)
         self.flag_ptrs.add(ptr)
         if self.inline:

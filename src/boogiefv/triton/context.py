@@ -34,6 +34,9 @@ class KernelContext:
     barrier_ids: dict = field(default_factory=dict)  # id(tl.debug_barrier() 调用节点) -> 第几个 barrier
     locks: set = field(default_factory=set)          # locks: 声明的锁指针（至多一把）
     lock_protected: set = field(default_factory=set)  # lock_invariant: 里读到的指针：只能在临界区里访问
+    rank: object = None                            # P2P：本内核实例是哪个 rank（编译期常量）
+    peers: object = None                           # P2P：一共几个 rank
+    symmetric: set = field(default_factory=set)    # symmetric: 声明的对称缓冲区（每个 rank 上都有一份）
 
     def scalar_decl(self, name):
         """过程参数里的声明：指针参数总是 int（地址）；dtype: 标量 = f32 声明浮点标量。"""
@@ -53,8 +56,12 @@ class KernelContext:
                 + (["mem_r == mem"] if any(self.dtypes.get(p) != "f32" for p in ptrs) else []))
 
 
-def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
-    """读参数与规约行，翻译 size / assumes / requires / covers，检查各行引用的名字。"""
+def kernel_context(kernel, spec: dict, overflow: str = None, rank=None, peers=None,
+                   symmetric=()) -> KernelContext:
+    """读参数与规约行，翻译 size / assumes / requires / covers，检查各行引用的名字。
+
+    rank / peers / symmetric 是 P2P 的信息（见 p2p.py）：规约行里也可以用 triton_dist.rank()。
+    """
     two_d = _uses_two_d(kernel)
     calls = _barrier_calls(kernel)
     barriers = len(calls)
@@ -84,7 +91,8 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     floats = sorted(ptr for ptr in pointers if dtypes.get(ptr) == "f32")
 
     # 初始环境：只有参数和常量，用来翻译 requires / assumes / size / covers
-    init = Translator(pointers, consts, {}, two_d=two_d, dtypes=dtypes, segmented=segmented)
+    init = Translator(pointers, consts, {}, two_d=two_d, dtypes=dtypes, segmented=segmented,
+                      rank=rank, peers=peers, symmetric=symmetric)
     init.setup(params)
     init.spec_mode = True
     sizes = {ptr: init.arith(_parse_expr(text)) for ptr, text in spec["size"].items()}
@@ -105,7 +113,8 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
     requires = []
     if spec["requires"]:
         pre = Translator(pointers, consts, {}, inline=True, two_d=two_d, freeze_at_load=True,
-                         dtypes=dtypes, segmented=segmented, barrier_ids=barrier_ids)
+                         dtypes=dtypes, segmented=segmented, barrier_ids=barrier_ids,
+                         rank=rank, peers=peers, symmetric=symmetric)
         pre.setup(params)
         for stmt in kernel.body:
             pre.stmt(stmt)
@@ -165,7 +174,8 @@ def kernel_context(kernel, spec: dict, overflow: str = None) -> KernelContext:
         assumes=assumes, requires=requires, covers=covers,
         declared={frozenset(pair) for pair in spec["disjoint"]},
         overflow=overflow, fresh=fresh, segmented=segmented, segments=barriers + 1,
-        barrier_ids=barrier_ids, locks=set(spec["locks"]), lock_protected=protected)
+        barrier_ids=barrier_ids, locks=set(spec["locks"]), lock_protected=protected,
+        rank=rank, peers=peers, symmetric=set(symmetric))
 
 
 def probe_grid(ctx: KernelContext) -> Translator:
@@ -178,7 +188,8 @@ def probe_grid(ctx: KernelContext) -> Translator:
     loops = [n for n in ast.walk(kernel) if isinstance(n, ast.For)]
     probe = Translator(ctx.pointers, ctx.consts, ctx.sizes, two_d=ctx.two_d, dtypes=ctx.dtypes,
                        invariants=spec["invariant"], single_loop=len(loops) <= 1,
-                       segmented=ctx.segmented, barrier_ids=ctx.barrier_ids, locks=ctx.locks)
+                       segmented=ctx.segmented, barrier_ids=ctx.barrier_ids, locks=ctx.locks,
+                       rank=ctx.rank, peers=ctx.peers, symmetric=ctx.symmetric)
     probe.setup(ctx.params)
     for stmt in kernel.body:
         probe.stmt(stmt)

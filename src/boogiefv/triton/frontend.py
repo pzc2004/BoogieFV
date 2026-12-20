@@ -10,8 +10,10 @@
 """
 
 import ast
+import copy
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 from ..speclock import SpecLockError, source_hash, triton_spec_hash
 from ..vcgen import VC
 from ..verify import Report, verify_source
@@ -23,6 +25,7 @@ from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram, f32_s
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
 from .spec import parse_module_spec, parse_spec
+from . import p2p
 from .collectives import (check_collectives, facts as collective_facts,
                           written as collective_written)
 from .concurrency import (Graph, lift_barrier_invariants, lifting_procedure, phase_decls,
@@ -43,6 +46,10 @@ class LaneProcedure:
     lifted: list = None           # 每个 barrier 的不变式抬升信息（没有 barrier 时为 None）
     lifting: list = None          # 抬升过程：[(过程名, 文本, 对应的内核源码行号)]
     release_lifting: list = None  # release: 不变式的抬升过程，同上
+    decls: str = ""               # 函数与未解释函数的声明（过程文本的前半）
+    head: list = None             # 过程头到 "{" 为止的行
+    tail: list = None             # "}" 及之后的行
+    shift: int = 0                # 函数体第一行在过程文本里的行偏移
 
 
 def translate_triton(source: str, overflow: str = None) -> TritonProgram:
@@ -98,6 +105,14 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             prefix = f"{name}."
             aliased = {item.split(".", 1)[1] for pair in module_spec["alias"] for item in pair
                        if item.startswith(prefix)}
+            if module_spec["symmetric"] and p2p.uses_p2p(kernel):
+                if collectives:
+                    raise TritonError("P2P 内核（triton_dist.*）与集合通信算子暂不支持写在同一个文件里")
+                if ranks is None:
+                    raise TritonError("用了 triton_dist.* 的内核要在文件开头的 docstring 里写 ranks: <rank 数>")
+                programs[name] = _translate_p2p(kernel, parse_spec(ast.get_docstring(kernel)), overflow,
+                                                ranks, module_spec["symmetric"])
+                continue
             programs[name] = _translate_kernel(kernel, parse_spec(ast.get_docstring(kernel)), overflow,
                                               prior, module_spec["alias"], aliased, ranks,
                                               [item for item in earlier if item["phase"] < index],
@@ -221,13 +236,13 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
     return notes + ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
 
 
-def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(), aliases=(),
-                       flag_ptrs=(), ranks=None, earlier=(), carry=False) -> TritonProgram:
-    """翻译一个内核：逐 lane 过程 + 旁条件（+ 原子加的顺序化过程），以及备注。"""
+def _prepare_kernel(kernel, spec: dict, overflow: str = None, flag_ptrs=(), ranks=None, earlier=(),
+                    rank=None, peers=None, symmetric=()):
+    """翻译一个内核的第一阶段：逐 lane 过程与内联重放（还没有旁条件）。"""
     if ranks is None and any("n_ranks" in text for key in ("ensures", "requires", "assumes")
                              for text in spec[key]):
         raise TritonError("规约里的 n_ranks 需要在文件开头的 docstring 里写 ranks: <rank 数上界>")
-    ctx = kernel_context(kernel, spec, overflow)
+    ctx = kernel_context(kernel, spec, overflow, rank=rank, peers=peers, symmetric=symmetric)
     probe = probe_grid(ctx)
     inl_paths = _replay_paths(ctx)
     waits, releases = check_flags(ctx, inl_paths, flag_ptrs)
@@ -236,9 +251,23 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
     if earlier:
         reads = {a.ptr for a in probe.accesses if a.kind in ("load", "atomic")}
         entry = collective_facts(ctx, ranks, earlier, reads)
-    lane, stores = _build_lane(ctx, probe, post=lambda body: setup_release(ctx, body, waits, releases),
-                               ranks=ranks, entry=entry)
+    # P2P 内核的 release: 跨 rank 处理（p2p.finish），不走单内核的那一套
+    post = None if peers is not None else (lambda body: setup_release(ctx, body, waits, releases))
+    lane, stores = _build_lane(ctx, probe, post=post, ranks=ranks, entry=entry)
     graph = Graph.build(inl_paths, spec["barrier"])
+    return SimpleNamespace(kernel=kernel, spec=spec, ctx=ctx, inl_paths=inl_paths, waits=waits,
+                           releases=releases, lane=lane, stores=stores, graph=graph)
+
+
+def _assemble_kernel(prep, prior_releases=(), aliases=(), carry=False, flags=True, extra=None) -> TritonProgram:
+    """翻译一个内核的第二阶段：旁条件、备注与 TritonProgram。
+
+    flags=False 时不生成单内核的标志检查（P2P 内核的跨 rank 部分在 extra 里）；extra 是 p2p.finish
+    给这个实例的附加过程、标签与备注。
+    """
+    kernel, spec, ctx, lane = prep.kernel, prep.spec, prep.ctx, prep.lane
+    inl_paths, waits, releases, stores, graph = (prep.inl_paths, prep.waits, prep.releases,
+                                                 prep.stores, prep.graph)
     lane_name = f"{kernel.name}_lane"
     carry_texts = []
     if carry:      # 之后紧跟着集合通信算子：后条件里的局部变量换成它们的定义式（网格变量），才能带给下一个内核
@@ -254,8 +283,11 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
         atomic_name, atomic_text, atomic_line = _build_atomic(ctx, lane, inl_paths)
         procedures.append((atomic_name, atomic_text))
         line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
-    side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted,
-                                                               waits, releases, prior_releases, aliases)
+    if flags:
+        side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted,
+                                                                   waits, releases, prior_releases, aliases)
+    else:
+        side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted)
     procedures += side_procedures
     line_maps.update(side_lines)
     for name, text, line in lane.lifting or []:
@@ -266,6 +298,10 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
         procedures.append((name, text))
         line_maps[name] = _all_lines(text, line)
         labels[name] = "release 不变式的抬升：见证 lane 在置位处的逐 lane 结论推出它写的每个地址上成立"
+    for name, text, line in (extra or {}).get("procedures", ()):
+        procedures.append((name, text))
+        line_maps[name] = _all_lines(text, line)
+    labels.update((extra or {}).get("labels", {}))
     inl_stores = [a for path in inl_paths for a in path.accesses if a.kind in ("store", "atomic")]
     inl_loads = [a for path in inl_paths for a in path.accesses if a.kind in ("load", "atomic")]
     notes = _build_notes(ctx, lane.body, inl_stores, inl_loads, lane.functional)
@@ -274,12 +310,13 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
                     f"（程序顺序与 block 级同步）；图上无序的冲突访问对 {len(pairs)} 对，逐对生成"
                     f"地址互不相同的证明义务；同种原子操作之间的命中不算冲突。"
                     + ("标志指针的访问不在其中。" if lane.body.flag_ptrs else ""))
-    if waits:
+    if waits and flags:
         notes.append("自旋等待（while tl.load(标志) == 常量: pass）：死锁检查证明每个等待标志的 lane 都有"
                      "一个排名更小的 lane 先把它等的地址置成能退出等待的值（或由更早阶段的内核置位），"
                      "所以不存在死锁；标志指针的访问不参与地址互不相同的旁条件。"
                      + ("通过标志传递的数据由 release: 行给出。" if spec["release"] else
                         "通过标志传递的数据不在验证范围内：等待之后读别的 lane 写过的地址，仍按与它无序处理。"))
+    notes += (extra or {}).get("notes", ())
     store_line = stores[0].line if stores else 0
     return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=lane.body.trace,
                          store_line=store_line, overflow=ctx.overflow,
@@ -292,11 +329,43 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
                          labels=labels, atomic_reads={lane_name: list(lane.body.atomic_reads)},
                          releases=[{"kernel": kernel.name, "ptr": a.ptr, "access": a, "form": form,
                                     "block": str(ctx.grid["__lane0"]), "guard": _access_guard(ctx, a)}
-                                   for a, form, _ordering in releases],
+                                   for a, form, _ordering in releases] if flags else [],
                          graphs={kernel.name: graph}, ensures_texts=carry_texts, grid=dict(ctx.grid),
                          signature={kernel.name: [[p, "ptr" if p in ctx.pointers else
                                                   "constexpr" if p in ctx.consts else "scalar"]
                                                  for p in ctx.params]})
+
+
+def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(), aliases=(),
+                      flag_ptrs=(), ranks=None, earlier=(), carry=False) -> TritonProgram:
+    """翻译一个内核：逐 lane 过程 + 旁条件（+ 原子加的顺序化过程），以及备注。"""
+    prep = _prepare_kernel(kernel, spec, overflow, flag_ptrs, ranks, earlier)
+    return _assemble_kernel(prep, prior_releases, aliases, carry)
+
+
+def _translate_p2p(kernel, spec: dict, overflow: str, ranks: int, symmetric) -> TritonProgram:
+    """用了 triton_dist.* 的内核：按 rank 各翻译一份，再做跨 rank 的部分（p2p.finish）。"""
+    preps = []
+    for r in range(ranks):
+        inst = copy.copy(kernel)
+        inst.name = f"{kernel.name}_r{r}"
+        preps.append(_prepare_kernel(inst, spec, overflow, rank=r, peers=ranks, symmetric=symmetric))
+    extras = p2p.finish(preps, ranks, spec)
+    progs = []
+    for prep, extra in zip(preps, extras):
+        _relane(prep.lane)
+        progs.append(_assemble_kernel(prep, flags=False, extra=extra))
+    merge = lambda key: {k: v for prog in progs for k, v in getattr(prog, key).items()}
+    union = lambda key: set().union(*(getattr(prog, key) for prog in progs))
+    first = progs[0]
+    return TritonProgram(kernel.name, [item for prog in progs for item in prog.procedures], first.notes,
+                         spec, lines=merge("lines"), trace=first.trace, store_line=first.store_line,
+                         overflow=first.overflow, reads=union("reads"), writes=union("writes"),
+                         traces=merge("traces"), store_lines=merge("store_lines"), overflows=merge("overflows"),
+                         grids=merge("grids"), atomic_lines=merge("atomic_lines"),
+                         signature={kernel.name: next(iter(first.signature.values()))},
+                         graphs=merge("graphs"), labels=merge("labels"), atomic_reads=merge("atomic_reads"),
+                         releases=[], ensures_texts=first.ensures_texts, grid=first.grid)
 
 
 def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
@@ -325,7 +394,8 @@ def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
                       invariants=spec["invariant"], single_loop=len(loops) <= 1,
                       preconditions=pre_texts, disjoint_facts=ctx.disjoint_facts, dtypes=ctx.dtypes,
                       segmented=segmented, barrier_specs=spec["barrier"],
-                      barrier_ids=ctx.barrier_ids, locks=ctx.locks)
+                      barrier_ids=ctx.barrier_ids, locks=ctx.locks,
+                      rank=ctx.rank, peers=ctx.peers, symmetric=ctx.symmetric)
     body.setup(ctx.params)
     body.lock_protected = ctx.lock_protected
     if spec["lock_invariant"]:
@@ -387,6 +457,14 @@ def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
         lifting = [(name, text, body.barrier_lines[info["barrier"]])
                    for info in lifted if info["ptrs"]
                    for name, text in [lifting_procedure(ctx, info)]]
+    if ctx.peers is not None:  # P2P：本 rank 之外每个 rank 的内存各是一张图
+        if segmented:
+            raise TritonError("P2P（symmetric:）暂不支持与 tl.debug_barrier 同用")
+        for j in range(ctx.peers):
+            if j != ctx.rank:
+                decl += [f"__peer{j}: [int]int"]
+                if ctx.floats:
+                    decl += [f"__peerf{j}: [int]f32"]
     if ranks is not None:      # 模块里有 ranks:：每个内核的过程都带上 rank 数（规约里可以引用 n_ranks）
         decl += ["n_ranks: int"]
         pre += [f"1 <= n_ranks && n_ranks <= {ranks}"]
@@ -436,8 +514,16 @@ def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
         relative = sum(text.count("\n") + 1 for text, _ in body.stmts[:k]) + 1
         atomic_lines.add(relative + offset)
     lane = LaneProcedure(decls + "\n".join(main), line_map, body, functional, ensures,
-                         atomic_lines, lifted, lifting, release_lifting)
+                         atomic_lines, lifted, lifting, release_lifting, decls, main[:-2], main[-1:], shift)
     return lane, stores
+
+
+def _relane(lane):
+    """逐 lane 过程拼好之后又往函数体里插了语句（P2P 的断言与假设）：重新拼出文本与行号映射。"""
+    body_text, body_lines = _render(lane.body.stmts)
+    main = lane.head + [body_text] + lane.tail
+    lane.text = lane.decls + "\n".join(main)
+    lane.line_map = {n + len(main) - 2 + lane.shift: src for n, src in body_lines.items()}
 
 
 def _f32_sum_arrays(lines):
@@ -506,7 +592,8 @@ def _replay_paths(ctx) -> list:
     for decisions in _path_decisions(ctx.kernel.body):
         path = Translator(ctx.pointers, ctx.consts, ctx.sizes, inline=True, two_d=ctx.two_d,
                           decisions=decisions, dtypes=ctx.dtypes, segmented=ctx.segmented,
-                          barrier_ids=ctx.barrier_ids, locks=ctx.locks)
+                          barrier_ids=ctx.barrier_ids, locks=ctx.locks,
+                          rank=ctx.rank, peers=ctx.peers, symmetric=ctx.symmetric)
         path.setup(ctx.params)
         for stmt in ctx.kernel.body:
             path.stmt(stmt)

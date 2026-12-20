@@ -14,7 +14,7 @@ def parse_module_spec(doc: str) -> dict:
     ranks: 4                      集合通信的 rank 数上界：验证覆盖 1 到上界之间的任何 rank 数。
     collective: allreduce all_reduce(buf, add)   集合通信算子：<名字> <种类>(<参数>, …)
     """
-    spec = {"launch": [], "disjoint": [], "alias": [], "ranks": None, "collectives": {}}
+    spec = {"launch": [], "disjoint": [], "alias": [], "ranks": None, "collectives": {}, "symmetric": []}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
@@ -35,6 +35,8 @@ def parse_module_spec(doc: str) -> dict:
                 raise TritonError(f"collective: {name} 声明了两次")
             spec["collectives"][name] = {"kind": m.group(2),
                                          "args": [a.strip() for a in m.group(3).split(",") if a.strip()]}
+        elif key == "symmetric":
+            spec["symmetric"] = rest.replace(",", " ").split()
         elif key == "launch":
             for phase in rest.split(";"):
                 names = phase.replace(",", " ").split()

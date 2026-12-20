@@ -1,7 +1,7 @@
 """失败定位：把反例代入逐 lane 过程的执行轨迹具体算一遍，找出第一条不成立的断言。"""
 
 from fractions import Fraction
-from ..ast_nodes import (And, BinOp, BitsEq, BoolLit, Cmp, FloatLit, FloatPred, Imp, Not, Num, Or,
+from ..ast_nodes import (And, BinOp, BitsEq, BoolLit, Cmp, FloatLit, FloatPred, Imp, Ite, Not, Num, Or,
                          Select, Var)
 from ..boogie_parser import BoogieParser
 from ..parser import ParseError
@@ -15,6 +15,8 @@ def _array_model(model, conv=int):
     反例里的数组是 solver 给出的结构化字典 {"else": 默认值, "下标": 值, ...}；
     嵌套 map 等认不出来的形式是截断的文本，按未知处理。conv 把元素值换成 Python 值。
     """
+    if model is None:           # 反例里没有这张图（比如旁条件过程里根本没有它）
+        return None
     try:
         if isinstance(model, dict):
             if "else" not in model:
@@ -51,6 +53,11 @@ def _value(e, env: dict):
             return None
         default, entries = model
         return entries.get(index, default)
+    if isinstance(e, Ite):        # // 与 % 展开成的 ite(…)，常量表达式求值时要能算
+        cond = _truth(e.cond, env)
+        if cond is None:
+            return None
+        return _value(e.then if cond else e.else_, env)
     if isinstance(e, BinOp):
         a, b = _value(e.left, env), _value(e.right, env)
         if a is None or b is None:

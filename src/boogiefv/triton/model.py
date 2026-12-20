@@ -25,6 +25,8 @@ class Access:
     mask_node: object = None    # 掩码的语法树（逐 lane 翻译时记下；release: 抬升时按不变式的规则展开）
     ordering: bool = False      # 原子操作带不带 release 语义（sem=release / acq_rel，scope=gpu / sys）
     cs: bool = False            # 这次访存是否在临界区里（获取锁之后、释放锁之前）
+    peer: object = None         # 访问的是哪个 rank 的内存（symm_at 的目标）；None 是本 rank
+    scope: str = "gpu"          # 原子操作的 scope（cta / gpu / sys）
 
 
 @dataclass
@@ -39,6 +41,7 @@ class Wait:
     path: tuple = ()      # 到达这次等待要经过的分支条件
     position: int = 0     # 这条路径上它之前有几次访存（内联重放里用）
     ordering: bool = False  # 是不是带 acquire 语义的原子读（普通的 tl.load 没有顺序保证）
+    scope: str = "gpu"      # 原子读的 scope（cta / gpu / sys）
 
 
 @dataclass

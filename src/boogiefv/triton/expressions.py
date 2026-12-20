@@ -136,7 +136,10 @@ class Expressions:
             raise TritonError("整数不支持 /，请用 //")
         if op in ("div", "mod"):
             if not re.fullmatch(r"[1-9]\d*", right):
-                raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
+                # 编译期常量（constexpr 参数、值固定的局部变量）按定义式展开后还是常量
+                right = self.inv_arith(node.right)
+                if not re.fullmatch(r"[1-9]\d*", right):
+                    raise TritonError(f"{op} 的除数必须是正整数常量，遇到 {right}")
             result = self._int_divmod(node.left, left, right, op)
         else:
             result = f"({left} {op} {right})"

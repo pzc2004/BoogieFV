@@ -37,8 +37,19 @@ class Builtins:
         bases = [t.id for t in terms if isinstance(t, ast.Name) and t.id in self.pointers]
         return bases[0] if len(bases) == 1 else None
 
+    def peer_mem(self, ptr, peer):
+        """访问别的 rank 的内存时用的内存图名（本地访问就是 mem / memf）。"""
+        if peer is None:
+            return self.mem(ptr)
+        return f"__peerf{peer}" if self.dtypes.get(ptr) == "f32" else f"__peer{peer}"
+
     def pointer_expr(self, node):
-        """把 p + off1 + off2 ... 形式的指针表达式拆成 (指针参数, 绝对地址文本, 形状)。"""
+        """把 p + off1 + off2 ... 形式的指针表达式拆成 (指针参数, 绝对地址文本, 形状, 偏移)。"""
+        return self.pointer_expr_peer(node)[:4]
+
+    def pointer_expr_peer(self, node):
+        """同 pointer_expr，另外返回访问的是哪个 rank 的内存：本地是 None，
+        triton_dist.symm_at(p, j) + off1 + … 是 rank j（编译期常量）。"""
         node = _as_sum(node)
         terms = []
 
@@ -50,10 +61,34 @@ class Builtins:
                 terms.append(n)
 
         collect(node)
-        bases = [t for t in terms if isinstance(t, ast.Name) and t.id in self.pointers]
+        def is_symm(t):
+            return isinstance(t, ast.Call) and _func_name(t.func) == "triton_dist.symm_at"
+
+        bases = [t for t in terms if (isinstance(t, ast.Name) and t.id in self.pointers) or is_symm(t)]
         if len(bases) != 1:
             raise TritonError(f"指针表达式必须写成 <指针参数> + <偏移>（可多项相加），遇到 {ast.dump(node)}")
-        ptr = bases[0].id
+        peer = None
+        if is_symm(bases[0]):
+            call = bases[0]
+            if len(call.args) != 2 or call.keywords:
+                raise TritonError("symm_at 需要 (指针参数, rank) 两个参数")
+            if not (isinstance(call.args[0], ast.Name) and call.args[0].id in self.pointers):
+                raise TritonError("symm_at 的第一个参数必须是指针参数")
+            ptr = call.args[0].id
+            if self.peers is None:
+                raise TritonError("symm_at 只能用在文件开头的 docstring 里写了 symmetric: 的文件里")
+            if ptr not in self.symmetric:
+                raise TritonError(f"{ptr} 不是对称缓冲区：要在文件开头的 docstring 里用 symmetric: 声明")
+            from .replay import _eval_int      # 借用反例重放的求值器：rank 表达式必须是编译期常量
+            # 逐 lane 翻译时 rank 是局部变量，按不变式的规则展开成定义式再求值
+            peer = _eval_int(self.inv_arith(call.args[1]), {})
+            if peer is None or not (0 <= peer < self.peers):
+                raise TritonError("symm_at 的 rank 必须是 0 到 rank 数之间的整数常量"
+                                  "（rank() / num_ranks() 的整数运算）")
+            if peer == self.rank:
+                raise TritonError("symm_at 指向本 rank 自己：直接用本地指针")
+        else:
+            ptr = bases[0].id
         shape = ()
         parts = []
         for term in terms:
@@ -71,7 +106,7 @@ class Builtins:
             shape = _broadcast(shape, term_shape)
         offset = " + ".join(parts)
         # 偏移可以为空：tl.load(p) / tl.atomic_add(p, x) 这样直接写指针参数（所有 lane 同一个地址）
-        return ptr, (f"({ptr} + {offset})" if parts else ptr), shape, offset
+        return ptr, (f"({ptr} + {offset})" if parts else ptr), shape, offset, peer
 
     def eval_mask(self, mask_node, index_shape):
         """掩码：形状要与地址一致；内联重放时不允许依赖循环变量或循环里赋值的变量。"""
@@ -113,6 +148,8 @@ class Builtins:
     CALLS = {
         "tl.arange": "_call_arange",
         "tl.program_id": "_call_program_id",
+        "triton_dist.rank": "_call_rank",
+        "triton_dist.num_ranks": "_call_num_ranks",
         "tl.load": "_call_load",
         "tl.where": "_call_where",
         "tl.atomic_add": "_call_atomic_add",
@@ -161,6 +198,18 @@ class Builtins:
         length = self._arange_length(node)
         return self._lane(self.arange_axis, length), (length,)
 
+    def _call_rank(self, node):
+        """triton_dist.rank()：本实例是哪个 rank（编译期常量）。"""
+        if self.rank is None:
+            raise TritonError("triton_dist.rank() 只能用在文件开头的 docstring 里写了 symmetric: 的文件里")
+        return str(self.rank), ()
+
+    def _call_num_ranks(self, node):
+        """triton_dist.num_ranks()：一共有几个 rank（编译期常量）。"""
+        if self.peers is None:
+            raise TritonError("triton_dist.num_ranks() 只能用在文件开头的 docstring 里写了 symmetric: 的文件里")
+        return str(self.peers), ()
+
     def _call_program_id(self, node):
         axis = node.args[0] if node.args else self.keyword(node, "axis")
         if not (isinstance(axis, ast.Constant) and isinstance(axis.value, int)
@@ -185,6 +234,8 @@ class Builtins:
         mem = self.mem(ptr.id) if fname == "read" else self.entry_mem(ptr.id)
         if fname == "read" and ptr.id in self.view_ptrs and self.inv_views:
             mem = f"{mem}_r"   # 只读视图：等于这一段开始时的内存，见 frontend._build_lane
+        if fname == "read" and self.inv_mode and self._inv_peers.get(id(node)) is not None:
+            mem = self.peer_mem(ptr.id, self._inv_peers[id(node)])   # release: 说的是写到别的 rank 的数据
         return f"{mem}[{index}]", ()
 
     def _call_load(self, node):
@@ -195,24 +246,24 @@ class Builtins:
             self.frozen = True
             return self.zero(ty), ()
         if self.inline_view:
-            _ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
+            _ptr, _index, index_shape, _offset, _peer = self.pointer_expr_peer(node.args[0])
             return self.zero(ty), index_shape
         if self.inline and self.loop_names:
             # 循环里的读取：地址和掩码不随迭代变化时，按普通的读取进旁条件（与别的 lane 的
             # 写入比地址）；地址随迭代变化的不进旁条件，只记下读了哪个指针
             try:
-                ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+                ptr, index, index_shape, offset, peer = self.pointer_expr_peer(node.args[0])
                 mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
             except TritonError:
                 self.check_poison, self.relaxed = False, True
                 try:
-                    ptr, _index, index_shape, _offset = self.pointer_expr(node.args[0])
+                    ptr, _index, index_shape, _offset, peer = self.pointer_expr_peer(node.args[0])
                 finally:
                     self.relaxed = False
                 self.loop_loads.add(ptr)
                 return self.zero(ty), index_shape
         else:
-            ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+            ptr, index, index_shape, offset, peer = self.pointer_expr_peer(node.args[0])
             mask, _mask_shape = self.eval_mask(self.keyword(node, "mask"), index_shape)
         other_node = self.keyword(node, "other")
         if other_node is not None:
@@ -228,14 +279,15 @@ class Builtins:
             raise TritonError(f"锁指针 {ptr} 不能直接读：它在临界区里由持锁的 lane 保护")
         acc = Access("load", ptr, index, mask, self.src_line, tuple(self.path_conds), offset, seg=self.seg)
         acc.cs = self.lock_depth > 0
+        acc.peer = peer
         self.accesses.append(acc)
         if self.inline:
             # 内联重放里读到的值就是 mem[地址]；写过之后再读的值算不出来
-            return (self.zero(ty) if self.inline_stores else f"{self.mem(ptr)}[{index}]"), shape
+            return (self.zero(ty) if self.inline_stores else f"{self.peer_mem(ptr, peer)}[{index}]"), shape
         self.bounds_assert(ptr, index, mask)
         tmp = self.fresh()
         self.emit(f"var {tmp}: {ty};")
-        read = f"{self.mem(ptr)}[{index}]"
+        read = f"{self.peer_mem(ptr, peer)}[{index}]"
         if mask is None:
             self.emit(f"{tmp} := {read};")
             self.trace.append(("assign", tmp, read, ty))
@@ -292,7 +344,7 @@ class Builtins:
         if len(node.args) < (3 if op == "cas" else 2):
             raise TritonError(f"{fname} 需要 (指针, 比较值, 新值)" if op == "cas"
                               else f"{fname} 需要 (指针, 值)")
-        ptr, index, index_shape, offset = self.pointer_expr(node.args[0])
+        ptr, index, index_shape, offset, peer = self.pointer_expr_peer(node.args[0])
         value, value_shape = self.eval_arith(node.args[1])
         ty = "f32" if self.dtypes.get(ptr) == "f32" else "int"
         if op != "add" and ty == "f32":
@@ -310,6 +362,8 @@ class Builtins:
         acc = Access("atomic", ptr, index, mask, self.src_line,
                      tuple(self.path_conds), offset, None, value, self.seg, op)
         acc.ordering = self.atomic_ordering(node)
+        acc.scope = self.atomic_sem_scope(node)[1]
+        acc.peer = peer
         acc.in_loop = bool(self.loop_names or self.loop_vars)
         # 与普通写入一样记下它依赖哪些网格变量：地址、值、掩码都与 lane 无关时，同一个程序的各个 lane
         # 做的是同一个原子操作（交换同一个值、比较交换同一对值），按良性冗余处理
@@ -330,7 +384,7 @@ class Builtins:
         self.bounds_assert(ptr, index, mask)
         tmp = self.fresh()
         self.emit(f"var {tmp}: {ty};")
-        mem = self.mem(ptr)
+        mem = self.peer_mem(ptr, peer)
         # 原子操作返回的旧值取决于各 lane 的原子操作以什么顺序串行化：验证时按无约束变量处理
         # （规约和循环不变式必须对所有可能的旧值成立）；重放时由调度器换成当时内存里的值。
         self.atomic_reads.append((tmp, mem, index))
@@ -570,7 +624,9 @@ class Builtins:
                               f"无法重新读出原来的元素")
         self.inline_view = True
         try:
-            _ptr, index, _index_shape, _offset = self.pointer_expr(arg_node)
+            _ptr, index, _index_shape, _offset, _peer = self.pointer_expr_peer(arg_node)
+            if _peer is not None:
+                raise TritonError(f"{fname} 的输入不能是别的 rank 的内存")
         finally:
             self.inline_view = False
         fresh = {old: f"__reindex{k}" for k, old in enumerate(mapping)}
@@ -708,7 +764,9 @@ class Builtins:
         replaying = self.inline or self.inline_view   # 内联重放：不产生语句，只给出依赖集合
         self.inline_view = True
         try:
-            _ptr, index, _index_shape, offset = self.pointer_expr(arg_node)
+            _ptr, index, _index_shape, offset, _peer = self.pointer_expr_peer(arg_node)
+            if _peer is not None:
+                raise TritonError(f"{fname} 的输入不能是别的 rank 的内存")
         finally:
             self.inline_view = False
         self.last_support = self.expr_support(index, arg_node) - {lane}
