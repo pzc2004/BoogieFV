@@ -214,6 +214,8 @@ def _disjoint(env, procedures, line_maps, labels):
                 continue   # 标志指针：等待与置位由死锁检查覆盖
             if a.ptr in env.locks or b.ptr in env.locks or (a.cs and b.cs):
                 continue   # 锁本身；或两次写入都在临界区里：互斥，有先后
+            if getattr(a, "peer", None) != getattr(b, "peer", None):
+                continue   # 不同 rank 的内存：地址相同也不冲突
             ea, eb = env.graph.event_of(a), env.graph.event_of(b)
             scope = env.graph.conflict_scope(ea, eb)
             if scope is None:
@@ -242,6 +244,7 @@ def _coverage(env, procedures, line_maps, stores, labels):
     """
     ctx = env.ctx
     kernel, spec, grid, sizes = ctx.kernel, ctx.spec, ctx.grid, ctx.sizes
+    stores = [a for a in stores if getattr(a, "peer", None) is None]   # 写到别的 rank 的不要求写满
     groups = {}
     for k, a in enumerate(stores, 1):
         groups.setdefault(a.ptr, []).append((k, a))
@@ -510,6 +513,8 @@ def _independence(env, procedures, line_maps, labels):
                 continue   # 标志指针：等待与置位由死锁检查覆盖
             if l.ptr in env.locks or a.ptr in env.locks or (l.cs and a.cs):
                 continue   # 锁本身；或读写都在临界区里：互斥，有先后
+            if getattr(l, "peer", None) != getattr(a, "peer", None):
+                continue   # 不同 rank 的内存：地址相同也不冲突
             el, ea = env.graph.event_of(l), env.graph.event_of(a)
             scope = env.graph.conflict_scope(el, ea)
             if scope is None:

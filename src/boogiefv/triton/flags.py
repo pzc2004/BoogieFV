@@ -23,6 +23,18 @@ def _int_literal(text: str):
     return int(t) if re.fullmatch(r"-?\d+", t) else None
 
 
+def _flag_form(ctx, text: str):
+    """标志地址的形式 (程序号系数, lane 系数, 常数项)。P2P 里地址可以是编译期常量
+    （别的 rank 算出来的下标），这时取它的值。"""
+    form = _affine_offset(text)
+    if form is None and ctx.peers is not None:
+        from .replay import _eval_int
+        value = _eval_int(text, {})
+        if value is not None:
+            form = (0, 0, value)
+    return form
+
+
 def _releases_value(w, a) -> bool:
     """置位写的值能不能让等待 w 退出。"""
     v = _int_literal(a.value)
@@ -122,8 +134,11 @@ def lift_release(ctx, body, a, text, j):
         lifted[ptr.id] = (call, own)
     if not lifted:
         raise TritonError("release: 要说明置位之前本 lane 写的内容（read 的指针在本 lane 置位之前被写过）")
+    # P2P：写到别的 rank 的地址，从那个 rank 的内存里读（同一地址写了几次时算最近那次）
+    peers = {id(call): own[-1].peer for call, own in lifted.values()
+             if getattr(own[-1], "peer", None) is not None}
     lanes, sizes = _lane_axes(ctx)
-    lane_text = body.invariant(node, state, views=False)
+    lane_text = body.invariant(node, state, views=False, peers=peers)
     items = []
     for combo in itertools.product(*(range(n) for n in sizes)):
         subst = {lane: str(c) for lane, c in zip(lanes, combo)}
@@ -131,11 +146,12 @@ def lift_release(ctx, body, a, text, j):
         for ptr, (call, own) in sorted(lifted.items()):
             for s in own:
                 coord = _substitute(offset_text(s), subst)
-                goal = _substitute(body.invariant(node, state, views=False, offsets={id(call): coord}),
-                                   subst)
+                goal = _substitute(body.invariant(node, state, views=False, offsets={id(call): coord},
+                                                  peers=peers), subst)
                 items.append({"lane": lane_concl, "goal": goal, "lanes": subst,
                               "guard": _substitute(_lane_guard(ctx, body, state, s), subst)})
-    return {"release": j, "line": a.line, "lanes": items}
+    return {"release": j, "line": a.line, "lanes": items, "peers": sorted(set(peers.values())),
+            "assert": body.invariant(node, state, views=False, peers=peers)}
 
 
 def release_lifting_procedure(ctx, info):
@@ -145,6 +161,10 @@ def release_lifting_procedure(ctx, info):
     decl += ["n_programs0: int", "n_programs1: int", "mem: [int]int", "mem__old: [int]int"]
     if ctx.floats:
         decl += ["memf: [int]f32", "memf__old: [int]f32"]
+    for j in info.get("peers", ()):      # P2P：写到别的 rank 的数据在那个 rank 的内存图里
+        decl += [f"__peer{j}: [int]int"]
+        if ctx.floats:
+            decl += [f"__peerf{j}: [int]f32"]
     ranges = " && ".join(f"0 <= {name} && {name} < {ctx.grid[name]}" for name in pids)
     lines = [f"procedure {ctx.kernel.name}_release{info['release']}({', '.join(decl)})",
              f"  requires {ranges};"]
@@ -248,7 +268,7 @@ def check_flags(ctx, inl_paths, flag_ptrs=()):
             if key in seen:
                 continue
             seen.add(key)
-            if _affine_offset(w.offset) is None:
+            if _flag_form(ctx, w.offset) is None:
                 raise TritonError(f"第 {w.line} 行等待的标志地址 {w.offset} 只支持程序号与 lane 下标的"
                                   f"整数线性组合（<程序号> * <常数> + <lane 下标> + <常数>）")
             waits.append(w)
@@ -272,7 +292,7 @@ def check_flags(ctx, inl_paths, flag_ptrs=()):
                 raise TritonError(f"第 {a.line} 行对标志指针 {a.ptr} 的写入不能带掩码，也不能写在循环里")
             if _int_literal(a.value) is None:
                 raise TritonError(f"第 {a.line} 行对标志指针 {a.ptr} 的写入值必须是整数常量")
-            form = _affine_offset(a.offset)
+            form = _flag_form(ctx, a.offset)
             if form is None or form[1] not in (0, 1):
                 raise TritonError(f"第 {a.line} 行置位的标志地址 {a.offset} 只支持 <程序号> * <常数> + <常数>，"
                                   f"或再加一个 <lane 下标>")

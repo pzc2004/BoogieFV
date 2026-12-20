@@ -272,11 +272,25 @@ def phase_premises(ctx, info, written, k) -> list:
 # ---- 阶段之间的事实：barrier: 不变式的抬升 ----
 
 def _same_expr(a: str, b: str) -> bool:
-    """两段 Boogie++ 算术文本是不是同一个表达式（按语法树比较，不看括号怎么加）。"""
+    """两段 Boogie++ 算术文本是不是同一个表达式（按语法树比较，不看括号怎么加；加法不看成加的顺序）。"""
+    from ..ast_nodes import BinOp
     from ..boogie_parser import BoogieParser
     from ..parser import ParseError
+
+    def canon(node):
+        """把加法拍平并按写法排序：a + b 与 b + a、a + (b + c) 与 (a + b) + c 是同一个表达式。"""
+        if isinstance(node, BinOp):
+            left, right = canon(node.left), canon(node.right)
+            if node.op == "+":
+                terms = []
+                for side in (left, right):
+                    terms += side[1] if side[0] == "+" else [side]
+                return ("+", tuple(sorted(terms, key=repr)))
+            return ("op", node.op, left, right)
+        return ("node", node)
+
     try:
-        return BoogieParser(a).parse_aexpr() == BoogieParser(b).parse_aexpr()
+        return canon(BoogieParser(a).parse_aexpr()) == canon(BoogieParser(b).parse_aexpr())
     except ParseError:
         return a == b
 
