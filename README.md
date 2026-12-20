@@ -156,7 +156,7 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 
 自旋等待与死锁检查：`while tl.load(标志 + 偏移) == 常量: pass`（或 `!=`）是自旋等待，`tl.store(标志 + 偏移, 整数常量)` 是置位；被等待读过的指针是标志指针，只能用于这两种访问。死锁检查为每个等待的 lane 证明：有一个排名更小（程序号 × 块长 + lane 下标）的 lane 先把它等的地址置成能退出等待的值，或者入口时标志已经能退出等待；按排名归纳，所以不存在死锁。标志指针不参与地址互不相同的旁条件。例：`flag_chain.py`（通过）、`flag_chain_cycle.py`（互相等待，死锁）、`flag_nobody.py`（等一个没人置位的标志）。
 
-通过标志传数据要写 `release:` 行（每处置位一行），说明置位之前本 lane 写的内容满足什么；等待之后这些内容对等待方可见。这时置位必须是 `tl.atomic_xchg(标志, 值, sem="release")`，等待必须是带 `sem="acquire"` 的原子读，并且入口时标志还没被置位（用 `requires:` 给）。例：`flag_publish.py`。
+通过标志传数据要写 `release:` 行（每处置位一行），说明置位之前本 lane 写的内容满足什么；等待之后这些内容对等待方可见。没有 `release:` 行时等待可能在入口时就退出，等待之后读别的 lane 写过的地址按无序处理，要证地址不同。这时置位必须是 `tl.atomic_xchg(标志, 值, sem="release")`，等待必须是带 `sem="acquire"` 的原子读，并且入口时标志还没被置位（用 `requires:` 给）。例：`flag_publish.py`。
 
 多个内核之间用标志同步：文件开头的 docstring 写 `launch: a; b` 和 `alias: b.flag_ptr a.flag_ptr`（两个指针参数是同一块缓冲区），后一个内核的等待可以由前一个内核的置位满足。例：`flag_two_kernels.py`。
 
@@ -165,6 +165,8 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 锁保护的数据可以写 `lock_invariant: <表达式>`。入口时它成立（与 `locks:` 的互斥一样由人保证）；每次获取锁时受保护的数据换成任意满足它的状态，释放锁之前断言它，所以每个临界区都是从任意满足不变式的状态出发验证的。不变式里 `read` 的指针只能在临界区里访问，也不能出现在 `ensures` 里。只认对单个临界区成立的不变式，计数器的上界这类要靠逐 lane 的辅助变量。
 
 集合通信算子当契约：文件开头的 docstring 写 `ranks: <上界>`、`collective: <名字> <种类>(<参数>, …)`，`launch:` 的阶段里放算子的名字。算子之后，缓冲区在每个 rank 上等于各 rank 算子前的值按契约归约，下一个内核在入口假设它；算子之前那个内核的 `ensures` 对每个 rank 都成立，经算子带给之后的内核。`n_ranks` 是符号量，验证覆盖 1 到上界之间的任何 rank 数。支持 `all_reduce`、`broadcast`、`all_gather`、`reduce_scatter`，缓冲区限 int。算子的实现（NCCL）不在验证范围内。算子可以与内核在同一个阶段（不同的流上并发）；并发的内核不能访问算子写入的缓冲区，只读算子只读的缓冲区可以。
+
+P2P（对称内存）：文件开头的 docstring 写 `ranks: <rank 数>` 和 `symmetric: <指针> …`，内核里用 `triton_dist.rank()` / `num_ranks()` / `symm_at(指针, rank)`。这样的内核按 rank 各翻译一份：本 rank 的内存是 `mem`，别的 rank 的内存是 `__peer{j}`。跨 rank 的先后只来自标志上的 release/acquire：置位写成 `tl.atomic_xchg(triton_dist.symm_at(flag_ptr, j) + 下标, 值, sem="release", scope="sys")`，等待写成 `while tl.atomic_add(flag_ptr + 下标, 0, sem="acquire", scope="sys") == 值: pass`。验证器查三件事：等待 → 置位 → 置位之前的等待不成环（先等后置位会被拒收）；`release:` 行说的是置位之前本 rank 写的数据满足什么，等待之后对等待方成立（信号方写到等待方的数据在等待方的 `mem` 里，信号方自己的内存在等待方那里是 `__peer{信号方}`），入口时等待的标志必须还没被置位（用 `requires:` 给）；没有隔着标志的跨 rank 读写（一方的 put / get、另一方的本地读写）要证地址不同。没有 `release:` 行时等待可能在入口时就退出，不查死锁，等待之后的跨 rank 读写按无序处理。`ranks:` 在这里是确切的 rank 数；P2P 内核与集合通信算子不能写在同一个文件里。例：`p2p_ring.py`。
 
 这些暂只支持一维 grid，自旋等待不能与 `tl.debug_barrier` 同用；同一个文件里各内核的启动规模按同一组 `n_programs` 建模。
 
@@ -364,7 +366,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **501 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 37 个内核文件里 29 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
+现有 **525 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 38 个内核文件里 30 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
