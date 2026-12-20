@@ -353,17 +353,16 @@ class Builtins:
             raise TritonError("sum 的第一个参数必须是指针参数")
         if self.is_float(node.args[1]) or self.is_float(node.args[2]):
             raise TritonError("sum 的下界和上界必须是整数")
-        if self.dtypes.get(ptr.id) == "f32":
-            raise TritonError("sum(p, a, b) 暂不支持 f32 指针：浮点求和在浮点理论下求解器判不了")
         # 下界、上界是相对指针的偏移，与 read(p, off) 一致
         lo = f"({ptr.id} + {self.arith(node.args[1])})"
         hi = f"({ptr.id} + {self.arith(node.args[2])})"
         mem = self.mem(ptr.id)
         if ptr.id in self.view_ptrs:
             mem = f"{mem}_r"   # 只读视图：等于写之前的内存
-        self.used_sums.add("int")
+        ty = "f32" if self.dtypes.get(ptr.id) == "f32" else "int"
+        self.used_sums.add(ty)
         self.sum_ptrs.add(ptr.id)
-        return f"{SUM_NAMES['int'][0]}({mem}, {lo}, {hi})", ()
+        return f"{SUM_NAMES[ty][0]}({mem}, {lo}, {hi})", ()
 
     def _call_atomic_sum(self, node):
         """规约里的 atomic_sum(p, i)：命中 p + i 的原子加的贡献之和（见 atomic.py）。"""
@@ -669,8 +668,8 @@ class Builtins:
         axis = axis_node.value
         if not isinstance(src, ast.Name):
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
-        if self.is_float(src):
-            raise TritonError(f"{fname} 暂不支持浮点 tile：带量词的不变式或公理在浮点理论下求解器判不了")
+        if self.is_float(src) and fname != "tl.sum":
+            raise TritonError(f"{fname} 暂不支持浮点 tile：带量词的不变式在浮点理论下求解器判不了")
         if src.id not in self.loads:
             raise TritonError(f"{fname} 的参数必须直接是 tl.load 的结果（先赋给变量）")
         ptr, arg_node, mask_node, x_shape = self.loads[src.id]
@@ -766,6 +765,8 @@ class Builtins:
         self.used_sums.add(ty)
         self.sum_ptrs.add(ptr)
         bridge = f"{sum1_name}({mem}, {at0}, {at0} + {k}) == {sum_name}({mem}, {at0}, {at0} + {k})"
+        if ty == "f32":
+            bridge = f"samebits({bridge.replace(' == ', ', ')})"
         self.bridges.append(bridge)
         self.emit(f"var {res}: {ty};")
         self.emit(f"var {k}: int;")
@@ -791,8 +792,9 @@ class Builtins:
             self.trace.append(("assert", ptr, cond, self.src_line))
         self.emit(f"  {tmp} := {mem}[{at(k)}];")
         self.trace.append(("assign", tmp, f"{mem}[{at(k)}]", ty))
-        self.emit(f"  {res} := {res} + {tmp};")
-        self.trace.append(("assign", res, f"{res} + {tmp}", ty))
+        added = f"__fadd({res}, {tmp})" if ty == "f32" else f"{res} + {tmp}"
+        self.emit(f"  {res} := {added};")
+        self.trace.append(("assign", res, added, ty))
         self.emit(f"  {k} := {k} + 1;")
         self.emit("}")
         body_trace = self.trace[start:]

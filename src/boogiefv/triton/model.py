@@ -85,15 +85,38 @@ MATH_FUNCS = ("exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "erf", "sin", "c
 SUM_NAMES = {"int": ("__sumi", "__sumi1"), "f32": ("__sumf", "__sumf1")}
 
 
+_F32_SUM_FUNCS = ("function __fadd(a: f32, b: f32): f32;\n"
+                  "function __sumf(m: [int]f32, lo: int, hi: int): f32;\n"
+                  "function __sumf1(m: [int]f32, lo: int, hi: int): f32;\n")
+
+
 SUM_DECLS = {
     "int": ("function __sumi(m: [int]int, lo: int, hi: int): int;\n"
             "function __sumi1(m: [int]int, lo: int, hi: int): int;\n"
             "axiom forall m: [int]int, lo: int :: __sumi(m, lo, lo) == 0;\n"
             "axiom forall m: [int]int, lo: int, hi: int :: lo < hi ==>"
             " __sumi(m, lo, hi) == __sumi1(m, lo, hi - 1) + m[hi - 1];\n"),
-    "f32": ("function __sumf(m: [int]f32, lo: int, hi: int): f32;\n"
-            "function __sumf1(m: [int]f32, lo: int, hi: int): f32;\n"
-            "axiom forall m: [int]f32, lo: int :: __sumf(m, lo, lo) == 0.0;\n"
+    # f32 的求和按未解释函数 __fadd 建模：它对任何二元函数都成立，IEEE 加法是其中一例，
+    # 所以不需要求解器去推理浮点舍入；相等用 samebits（逐位相同），NaN 也不会出岔子
+    "f32": (_F32_SUM_FUNCS +
+            "axiom forall m: [int]f32, lo: int :: samebits(__sumf(m, lo, lo), 0.0);\n"
             "axiom forall m: [int]f32, lo: int, hi: int :: lo < hi ==>"
-            " __sumf(m, lo, hi) == __sumf1(m, lo, hi - 1) + m[hi - 1];\n"),
+            " samebits(__sumf(m, lo, hi), __fadd(__sumf1(m, lo, hi - 1), m[hi - 1]));\n"),
 }
+
+_F32_SUM_AXIOM = ("assume forall lo: int :: samebits(__sumf({m}, lo, lo), 0.0);\n"
+                  "assume forall lo: int, hi: int :: lo < hi ==>"
+                  " samebits(__sumf({m}, lo, hi), __fadd(__sumf1({m}, lo, hi - 1), {m}[hi - 1]));\n")
+
+
+def f32_sum_decls(arrays=None):
+    """f32 求和的函数声明，以及公理（过程体开头的 assume）。返回 (声明, assume 列表)。
+
+    arrays 是程序里实际当第一个参数用的内存图名字：公理逐个内存图给出，不对"所有内存图"量化——
+    带内存图量词的公理会让 Z3 在证伪错误的和时超时（实测 15 秒仍未出结果），逐个给出后同样的
+    反例 0.01 秒就找到。内存图是过程参数，公理里不能引用，所以写成过程体开头的 assume。
+    arrays 为 None（第一个参数不是简单名字）时退回对所有内存图量化的全局公理。
+    """
+    if arrays is None:
+        return SUM_DECLS["f32"], []
+    return _F32_SUM_FUNCS, [_F32_SUM_AXIOM.format(m=name) for name in sorted(arrays)]

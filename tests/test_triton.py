@@ -606,15 +606,82 @@ class TestTritonSum(unittest.TestCase):
         report, _ = verify_triton(text)
         self.assertNotEqual(report.status, "PASS")
 
-    def test_float_sum_rejected(self):
-        # 浮点求和：公理里带 fp.add，Z3 在浮点理论下判不了，直接拒绝
+    def test_float_sum_needs_a_float_result(self):
+        # f32 的和与 int 的 read 不能直接比较：类型不一致
         text = source("row_sum.py").replace(
             "    size: x_ptr = 1024\n", "    dtype: x_ptr = f32\n    size: x_ptr = 1024\n")
         with self.assertRaises(TritonError):
             verify_triton(text)
+
+
+class TestTritonFloatSum(unittest.TestCase):
+    """f32 的 tl.sum：加法按未解释函数建模（只固定求和顺序），结果用 samebits 比较。"""
+
+    def kernel(self, ensures, block_n=4, load="    x = tl.load(x_ptr + offs_m * STRIDE + offs_n)\n"):
+        return ("import triton\nimport triton.language as tl\n\n\n"
+                "@triton.jit\n"
+                "def row_sum_f32(x_ptr, out_ptr, M, BLOCK_M: tl.constexpr,"
+                " BLOCK_N: tl.constexpr, STRIDE: tl.constexpr):\n"
+                '    """triton-fv\n'
+                "    const: BLOCK_M = 4\n"
+                f"    const: BLOCK_N = {block_n}\n"
+                "    const: STRIDE = 8\n"
+                "    size: x_ptr = 64\n"
+                "    size: out_ptr = 64\n"
+                "    dtype: x_ptr = f32\n"
+                "    dtype: out_ptr = f32\n"
+                "    disjoint: x_ptr out_ptr\n"
+                "    assumes: M == n_programs0 * 4\n"
+                "    assumes: M <= 8\n"
+                "    covers: out_ptr = r * 8 where 0 <= r and r < M\n"
+                "    tiles: r = rows\n"
+                f"    ensures: {ensures}\n"
+                '    """\n'
+                "    pid = tl.program_id(axis=0)\n"
+                "    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]\n"
+                "    offs_n = tl.arange(0, BLOCK_N)[None, :]\n"
+                "    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)\n"
+                "    mask = rows < M\n"
+                + load +
+                "    s = tl.sum(x, axis=1)\n"
+                "    tl.store(out_ptr + rows * STRIDE, s, mask=mask)\n")
+
+    def test_row_sum_f32_passes(self):
+        ensures = ("not mask or samebits(read(out_ptr, rows * 8),"
+                   " sum(x_ptr, rows * 8, rows * 8 + 4))")
+        report, program = verify_triton(self.kernel(ensures))
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("samebits" in note for note in program.notes))
+
+    def test_wrong_range_fails(self):
+        # 少算一列：后条件说的和与算出来的不是同一个
+        ensures = ("not mask or samebits(read(out_ptr, rows * 8),"
+                   " sum(x_ptr, rows * 8, rows * 8 + 3))")
+        report, _ = verify_triton(self.kernel(ensures))
+        self.assertEqual(report.status, "FAIL")
+        failed = [r for r in report.results if r.status == "invalid"]
+        self.assertIn("row_sum_f32_lane", failed[0].vc.description)
+        self.assertTrue(failed[0].counterexample)
+
+    def test_equality_spec_fails(self):
+        # == 遇 NaN 为假：输入里有 NaN 时不成立（要用 samebits）
+        ensures = "not mask or read(out_ptr, rows * 8) == sum(x_ptr, rows * 8, rows * 8 + 4)"
+        report, _ = verify_triton(self.kernel(ensures))
+        self.assertEqual(report.status, "FAIL")
+
+    def test_masked_input_rejected(self):
+        ensures = ("not mask or samebits(read(out_ptr, rows * 8),"
+                   " sum(x_ptr, rows * 8, rows * 8 + 4))")
+        load = "    x = tl.load(x_ptr + offs_m * STRIDE + offs_n, mask=offs_m < M)\n"
         with self.assertRaises(TritonError):
-            verify_triton(source("blocksum.py").replace(
-                "    size: x_ptr = n_elements\n", "    dtype: x_ptr = f32\n    size: x_ptr = n_elements\n"))
+            verify_triton(self.kernel(ensures, load=load))
+
+    def test_max_on_float_rejected(self):
+        ensures = "not mask or read(out_ptr, rows * 8) == 0.0"
+        text = self.kernel(ensures).replace("s = tl.sum(x, axis=1)", "s = tl.max(x, axis=1)")
+        with self.assertRaises(TritonError):
+            verify_triton(text)
+
 
     def test_rejected(self):
         base = source("blocksum.py")

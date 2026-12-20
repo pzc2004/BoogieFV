@@ -18,7 +18,7 @@ from ..verify import Report, verify_source
 from .atomic import _atomic_procedure, _check_atomic_functional, _is_atomic_balance
 from .context import kernel_context, probe_grid
 from .flags import check_flags
-from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram
+from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram, f32_sum_decls
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
 from .spec import parse_module_spec, parse_spec
@@ -267,13 +267,25 @@ def _build_lane(ctx, probe):
     main.append(body_text)
     main.append("}")
     # main 此时是 [过程头, 规约…, "{", 函数体, "}"]，函数体第一行的行号是 len(main) - 2；
-    # 前面还有 tl.sum 用到的未解释函数声明时再往后挪
-    decls = "".join(SUM_DECLS[ty] for ty in sorted(body.used_sums))
+    # 前面还有 tl.sum 用到的未解释函数声明和 f32 求和的公理（assume）时再往后挪
+    decls, sum_assumes = "", []
+    for ty in sorted(body.used_sums):
+        if ty == "f32":
+            text, assumes = f32_sum_decls(_f32_sum_arrays(main))
+            decls += text
+            sum_assumes += assumes
+        else:
+            decls += SUM_DECLS[ty]
+    if sum_assumes:      # 公理写成过程体开头的 assume：内存图是过程参数，axiom 里引用不到
+        block = "\n".join(f"  {line}" for text in sum_assumes for line in text.splitlines())
+        main.insert(-2, block)
     decls += "".join(f"function __f_{name}(x: f32): f32;\n" for name in sorted(body.used_math))
     decls += "".join(f"function {fn}(i: int, j: int): {ty};\n" for fn, ty in sorted(body.used_dots.items()))
     decls += "".join(f"function {fn}({', '.join(f'i{k}: int' for k in range(arity))}): {ty};\n"
                      for fn, (ty, arity) in sorted(body.used_tile_fns.items()))
     shift = decls.count("\n") + 1 if decls else 0
+    if sum_assumes:
+        shift += block.count("\n") + 1
     line_map = {n + len(main) - 2 + shift: src for n, src in body_lines.items()}
     # 原子加的读-改-写在生成代码里的行号：具体执行时这些访存不能被别的 lane 插进来
     offset = len(main) - 2 + shift
@@ -284,6 +296,31 @@ def _build_lane(ctx, probe):
     lane = LaneProcedure(decls + "\n".join(main), line_map, body, functional, ensures,
                          atomic_lines, lifted, lifting)
     return lane, stores
+
+
+def _f32_sum_arrays(lines):
+    """生成的代码里 __sumf / __sumf1 的第一个参数（内存图名字）。
+
+    都是简单名字就返回这些名字；有一个不是（比如带 store 的表达式）就返回 None，公理退回通用形式。
+    """
+    names = set()
+    text = "\n".join(lines)
+    for m in re.finditer(r"\b__sumf1?\(", text):
+        depth, j = 1, m.end()
+        while depth and j < len(text):
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        inner, depth, arg = text[m.end():j - 1], 0, ""
+        for ch in inner:
+            if ch == "," and depth == 0:
+                break
+            depth += {"(": 1, ")": -1}.get(ch, 0)
+            arg += ch
+        arg = arg.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", arg):
+            return None
+        names.add(arg)
+    return names or None
 
 
 def _setup_atomic(ctx, body, atomic_ptrs) -> bool:
@@ -389,7 +426,8 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
                      "tl.maximum / tl.minimum 按 maxNum / minNum（只有一个操作数是 NaN 时返回另一个）。")
     if body.used_sums:
         notes.append("sum(p, a, b) 表示 p[a] + … + p[b-1]，按 lane 从小到大依次相加；"
-                     "tl.sum 的输入 tile 在地址里必须步长为 1，只支持 int 指针。")
+                     "tl.sum 的输入 tile 在地址里必须步长为 1。f32 指针也可以：加法按未解释函数建模"
+                     "（只固定求和的顺序，不推理舍入），结果要用 samebits 比较。")
     if body.used_math:
         notes.append("tl.exp / tl.log / tl.sqrt 等数学函数按未解释函数建模（没有公理）："
                      "只验证内存安全、竞争与覆盖性，不断言这些函数结果的数值，也不检查它们的结果是否有限。")
