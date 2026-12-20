@@ -168,6 +168,8 @@ docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢
 
 P2P（对称内存）：文件开头的 docstring 写 `ranks: <rank 数>` 和 `symmetric: <指针> …`，内核里用 `triton_dist.rank()` / `num_ranks()` / `symm_at(指针, rank)`。这样的内核按 rank 各翻译一份：本 rank 的内存是 `mem`，别的 rank 的内存是 `__peer{j}`。跨 rank 的先后只来自标志上的 release/acquire：置位写成 `tl.atomic_xchg(triton_dist.symm_at(flag_ptr, j) + 下标, 值, sem="release", scope="sys")`，等待写成 `while tl.atomic_add(flag_ptr + 下标, 0, sem="acquire", scope="sys") == 值: pass`。验证器查三件事：等待 → 置位 → 置位之前的等待不成环（先等后置位会被拒收）；`release:` 行说的是置位之前本 rank 写的数据满足什么，等待之后对等待方成立（信号方写到等待方的数据在等待方的 `mem` 里，信号方自己的内存在等待方那里是 `__peer{信号方}`），入口时等待的标志必须还没被置位（用 `requires:` 给）；没有隔着标志的跨 rank 读写（一方的 put / get、另一方的本地读写）要证地址不同。没有 `release:` 行时等待可能在入口时就退出，不查死锁，等待之后的跨 rank 读写按无序处理。`ranks:` 在这里是确切的 rank 数；P2P 内核与集合通信算子不能写在同一个文件里。例：`p2p_ring.py`。
 
+融合算子：一个内核里的多轮环形 all-reduce（头 n-1 轮 reduce-scatter，后 n-1 轮 all-gather）。每一轮的 `release:` 行说明这一轮发出去的块满足什么，可以引用别的 rank 入口时的内存（`old_read(triton_dist.symm_at(in_ptr, j), off)`）。跨 rank 的先后有传递性：置位之前的访存先于等待之后的访存，中间隔着别的 rank 的置位与等待也算（环形 all-reduce 里第 0 轮的写入先于后面各轮的 put，靠的就是这条链）。后条件是 all-reduce 的契约：每个 rank 的输出等于所有 rank 的输入之和。例：`p2p_ring_allreduce.py`（3 个 rank、4 轮）。
+
 这些暂只支持一维 grid，自旋等待不能与 `tl.debug_barrier` 同用；同一个文件里各内核的启动规模按同一组 `n_programs` 建模。
 
 失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。反例里的数组是结构化的值（`{else 0, [3] = 5}`）。
@@ -366,7 +368,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **525 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 38 个内核文件里 30 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
+现有 **538 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 39 个内核文件里 31 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
