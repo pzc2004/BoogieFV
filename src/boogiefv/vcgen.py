@@ -21,14 +21,14 @@ ensures 里的 old(e) 指过程入口时的值：被调用过程自己的 VC 在
 替换是避免变量捕获的；havoc 与调用引入的新名字按"当前公式里还没出现"确定性地选取，
 不依赖任何全局计数器，因此同一输入总是得到同一条 VC。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .ast_nodes import (And, Assert, Assign, Assume, Barrier, BExpr, BinOp, BoolAssign, BoolLit, BoolVar,
                         BitsEq, Call, Cmp, FloatLit, FloatPred, FuncApp, Havoc, If, Imp, Ite, Not,
                         Num, Old, Or,
                         Program,
                         Quantifier,
-                        Select, Skip, Store, Var, VarDecl, While, fresh_name, names_bexpr,
+                        Select, Skip, Store, Var, VarDecl, While, free_vars, fresh_name, names_bexpr,
                         names_expr, subst, subst_bool, subst_expr)
 
 
@@ -49,6 +49,7 @@ class Context:
     procs: dict
     proc: object = None       # 正在生成 VC 的过程
     recursive: dict = None    # 过程名 -> 它里面属于递归（直接或间接）的调用
+    ghosts: set = field(default_factory=set)   # 上下文传播时给"旧值"起的新名字（见 _path_after）
 
 
 def recursive_calls(procs: dict) -> dict:
@@ -88,15 +89,113 @@ def _and(*parts):
     return out
 
 
+def _modified(stmts: list, procs: dict) -> set:
+    """语句表里可能被改动的变量名：赋值、havoc、调用修改的全局变量与接收返回值的变量，嵌套的块也算。"""
+    out = set()
+    for stmt in stmts:
+        if isinstance(stmt, (Assign, BoolAssign, Havoc)):
+            out.add(stmt.var)
+        elif isinstance(stmt, If):
+            out |= _modified(stmt.then_body, procs) | _modified(stmt.else_body, procs)
+        elif isinstance(stmt, While):
+            out |= _modified(stmt.body, procs)
+        elif isinstance(stmt, Call):
+            callee = procs.get(stmt.name)
+            out |= set(callee.modifies) if callee is not None else set()
+            out |= set(stmt.returns)
+    return out
+
+
+def _drop(path: BExpr, names: set) -> BExpr:
+    """path 里去掉提到 names 中任何变量的合取项；全都提到了就返回 None。"""
+    if path is None or not (free_vars(path) & names):
+        return path
+    if isinstance(path, And):
+        return _and(_drop(path.left, names), _drop(path.right, names))
+    return None
+
+
+def _path_after(stmt, path: BExpr, decls: dict, ghosts: set, procs: dict) -> BExpr:
+    """执行完 stmt 之后，path 里还成立的部分，加上 stmt 本身带来的新事实。
+
+    循环 VC 的前提必须是"到达这个循环时"成立的事实。分支条件、外层循环的不变式在分支或
+    循环体里的赋值之后就可能不再成立，所以上下文要跟着语句往前推：
+      - 赋值：上下文里关于被赋值变量的结论说的是旧值，把旧值改名叫 x__was（一个不冲突的
+        新名字），再记下 x == 赋值表达式（其中的 x 同样换成旧值）；
+      - havoc、bool 赋值、被调用过程改动的变量：丢掉关于它们的结论；
+      - assume / assert：并上自己的条件；
+      - 循环之后：并上不变式与循环条件的否定（丢掉循环体里改动过的变量的结论）；
+      - if 之后：两个分支推出来的上下文相同就保留，不同就只留没被改动变量的结论。
+    """
+    if isinstance(stmt, (Skip, VarDecl, Barrier)):
+        return path
+    if isinstance(stmt, Assign):
+        if path is None or stmt.var not in free_vars(path):
+            return path
+        # 新名字避开程序里声明的名字和上下文里已有的名字。上下文传播自己起的名字（ghosts）
+        # 不避开：同一条路径在不同遍里（主遍与 decreases 那一遍）要推出同样的上下文
+        old = fresh_name(f"{stmt.var}__was",
+                         (set(decls) - ghosts) | names_bexpr(path) | names_expr(stmt.expr))
+        decls[old] = decls.get(stmt.var, "int")
+        ghosts.add(old)
+        return _and(subst(path, stmt.var, Var(old)),
+                    Cmp("==", Var(stmt.var), subst_expr(stmt.expr, stmt.var, Var(old))))
+    if isinstance(stmt, (BoolAssign, Havoc)):
+        return _drop(path, {stmt.var})
+    if isinstance(stmt, (Assert, Assume)):
+        return _and(path, stmt.cond)
+    if isinstance(stmt, If):
+        then_path = _path_stmts(stmt.then_body, path, decls, ghosts, procs)
+        else_path = _path_stmts(stmt.else_body, path, decls, ghosts, procs)
+        if then_path == else_path:
+            return then_path
+        return _drop(path, _modified(stmt.then_body, procs) | _modified(stmt.else_body, procs))
+    if isinstance(stmt, While):
+        return _and(_drop(path, _modified(stmt.body, procs)), stmt.inv, Not(stmt.cond))
+    if isinstance(stmt, Call):
+        callee = procs.get(stmt.name)
+        if callee is None:
+            return None
+        post = callee.ensures
+        if post is not None:
+            for (pname, pty), arg in zip(callee.params, stmt.args):
+                post = subst_bool(post, pname, arg) if pty == "bool" else subst(post, pname, arg)
+            for var, (rname, _pty) in zip(stmt.returns, callee.returns):
+                post = subst(post, rname, Var(var))
+        return _and(_drop(path, set(callee.modifies) | set(stmt.returns)), post)
+    return None
+
+
+def _path_stmts(stmts: list, path: BExpr, decls: dict, ghosts: set, procs: dict) -> BExpr:
+    """把上下文推过一整段语句，返回这段语句执行完之后成立的上下文。"""
+    for stmt in stmts:
+        path = _path_after(stmt, path, decls, ghosts, procs)
+    return path
+
+
+def _paths(stmts: list, path: BExpr, decls: dict, ghosts: set, procs: dict) -> list:
+    """这段语句里每条语句开始时成立的上下文（按程序顺序推）。"""
+    out = []
+    for stmt in stmts:
+        out.append(path)
+        path = _path_after(stmt, path, decls, ghosts, procs)
+    return out
+
+
 def wp_stmts(stmts: list, post: BExpr, vcs: list, ctx: Context, path: BExpr = None) -> BExpr:
     """从后往前计算语句序列的 wp，途中收集循环的附加 VC。
 
-    path 是这一段语句所处的上下文（外层循环的不变式与条件、外层分支的条件），只用作
-    循环 VC 的前提，见 wp 里 While 的说明。
+    path 是这一段语句开始时成立的上下文（外层循环的不变式与条件、外层分支的条件、这段语句里
+    之前的 assume），只用作循环 VC 的前提，见 wp 里 While 的说明。每条语句拿到的上下文按
+    程序顺序推到了它自己的位置（见 _path_after）。
     """
+    if any(isinstance(stmt, (While, If, Call)) for stmt in stmts):
+        contexts = _paths(stmts, path, ctx.decls, ctx.ghosts, ctx.procs)
+    else:
+        contexts = [path] * len(stmts)      # 没有循环、分支、调用：用不到上下文
     result = post
-    for stmt in reversed(stmts):
-        result = wp(stmt, result, vcs, ctx, path)
+    for stmt, here in zip(reversed(stmts), reversed(contexts)):
+        result = wp(stmt, result, vcs, ctx, here)
     return result
 
 
@@ -145,9 +244,10 @@ def _variant_vcs(stmt: While, vcs: list, ctx: Context, start: BExpr) -> None:
 
     start 是进入循环体时的上下文（外层上下文 ∧ inv ∧ 循环条件）。
     下降条件按"这一轮开始时的 e"来写：引入新变量 v0，assume v0 == e，再对循环体算
-    wp(e < v0)。循环体里嵌着的循环在"下降"这个后条件下的附加 VC 也要收进来：后条件里
-    出现 v0 的（内层循环的退出 VC）前提要带上 v0 == e；与已有 VC 相同的（内层循环的
-    保持 VC、它自己的 decreases）不重复收。其中没写 decreases 的内层循环只按部分正确性处理。
+    wp(e < v0)。循环体里嵌着的循环在"下降"这个后条件下的附加 VC 也要收进来：内层循环的
+    退出 VC 里后条件出现 v0 的收下（它与主遍里那条后条件不同）；内层循环的保持 VC、它自己
+    的 decreases 在这里只是多带一条前提 v0 == e，主遍里已有，不重复收。其中没写 decreases
+    的内层循环只按部分正确性处理。
     """
     avoid = set(ctx.decls) | names_bexpr(start) | names_expr(stmt.variant)
     before = fresh_name("__variant", avoid)
@@ -160,10 +260,7 @@ def _variant_vcs(stmt: While, vcs: list, ctx: Context, start: BExpr) -> None:
     vcs.append(VC("variant", "循环度量在循环体执行后严格下降（decreases）",
                   Imp(start, decreased), stmt.line))
     for vc in extra:
-        if before in names_bexpr(vc.formula):
-            vc = VC(vc.kind, vc.description,
-                    Imp(Cmp("==", Var(before), stmt.variant), vc.formula), vc.line)
-        if vc not in vcs:
+        if vc.kind == "exit" and before in names_bexpr(vc.formula.right):
             vcs.append(vc)
 
 
@@ -455,6 +552,9 @@ def vacuity_checks(program: Program) -> list:
     同一个循环里粗一级的检查不可满足时（不变式自相矛盾、循环不可达），不再报细一级的。
     """
     axioms = [axiom.formula for axiom in program.axioms]
+    procs = {p.name: p for p in program.procedures}
+    decls = dict(program.decls)       # 上下文里给旧值起的新名字也记在这里
+    ghosts = set()
     out = []
     named = len(program.procedures) > 1
     for proc in program.procedures:
@@ -463,18 +563,19 @@ def vacuity_checks(program: Program) -> list:
             out.append(VacuityCheck(VC("vacuity", prefix + "过程的前条件自相矛盾（任何输入都不满足它）",
                                        _and(*axioms, proc.requires), proc.line), -1, 0))
         # 循环的可达性从过程的前条件出发判断：n >= 0 的过程里，if (n < 0) 分支里的循环不可达
-        _loop_vacuity(proc.body, _and(*axioms, proc.requires), out, prefix, len(out))
+        _loop_vacuity(proc.body, _and(*axioms, proc.requires), out, prefix, len(out), decls, ghosts, procs)
     for check in out:
-        check.vc.decls = program.decls
+        check.vc.decls = decls
         check.vc.functions = dict(program.functions)
     return out
 
 
-def _loop_vacuity(stmts: list, path: BExpr, out: list, prefix: str, group: int) -> None:
-    for stmt in stmts:
+def _loop_vacuity(stmts: list, path: BExpr, out: list, prefix: str, group: int,
+                  decls: dict, ghosts: set, procs: dict) -> None:
+    for stmt, path in zip(stmts, _paths(stmts, path, decls, ghosts, procs)):
         if isinstance(stmt, If):
-            _loop_vacuity(stmt.then_body, _and(path, stmt.cond), out, prefix, group)
-            _loop_vacuity(stmt.else_body, _and(path, Not(stmt.cond)), out, prefix, group)
+            _loop_vacuity(stmt.then_body, _and(path, stmt.cond), out, prefix, group, decls, ghosts, procs)
+            _loop_vacuity(stmt.else_body, _and(path, Not(stmt.cond)), out, prefix, group, decls, ghosts, procs)
         elif isinstance(stmt, While):
             where = f"第 {stmt.line} 行的循环" if stmt.line else "循环"
             group = len(out)
@@ -489,9 +590,7 @@ def _loop_vacuity(stmts: list, path: BExpr, out: list, prefix: str, group: int) 
             out.append(VacuityCheck(VC("vacuity", prefix + f"{where}：循环不会退出"
                                        "（不变式与循环条件的否定矛盾），循环之后的后条件是空的",
                                        _and(path, And(stmt.inv, Not(stmt.cond))), stmt.line), group, 2))
-            _loop_vacuity(stmt.body, _and(path, And(stmt.inv, stmt.cond)), out, prefix, group)
-        elif isinstance(stmt, Assume):
-            path = _and(path, stmt.cond)
+            _loop_vacuity(stmt.body, _and(path, And(stmt.inv, stmt.cond)), out, prefix, group, decls, ghosts, procs)
 
 
 def generate_vcs(program: Program) -> list:

@@ -1103,6 +1103,209 @@ class TestHavoc(unittest.TestCase):
         self.assertEqual(verify_source(text.replace("y == y", "y >= 0")).status, "FAIL")
 
 
+class TestLoopContext(unittest.TestCase):
+    """循环 VC 的前提是"到达这个循环时"成立的事实：分支条件、外层循环的不变式在赋值、
+    havoc、调用之后可能不再成立，不能再拿来当循环 VC 的前提（否则错误的程序会被证过）。"""
+
+    def check(self, src, expect):
+        report = verify_source(src, 5000)
+        self.assertEqual(report.status, expect, [(r.status, r.vc.description) for r in report.results])
+        return report
+
+    def test_stale_branch_condition_is_not_reused(self):
+        # x == 0 时：x := 1，i := 5，循环把 k 加到 10。退出时 i == 5，ensures i == 0 不成立
+        self.check("""
+procedure p(x: int, i: int, k: int)
+  requires i == 0 && k == 0;
+  ensures i == 0;
+{
+  if (x == 0) {
+    x := 1;
+    i := 5;
+    while (k < 10)
+      invariant k <= 10 && (x == 1 || i == 0);
+    { k := k + 1; }
+  }
+}
+""", "FAIL")
+
+    def test_stale_outer_invariant_is_not_reused(self):
+        # 外层不变式 y == 0 在内层循环之前被 y := 1 破坏，之后又恢复
+        self.check("""
+procedure q(i: int, j: int, y: int)
+  requires i == 0 && j == 0 && y == 0;
+  ensures j == 0;
+{
+  while (i < 10)
+    invariant i >= 0 && i <= 10 && y == 0 && j == 0;
+  {
+    y := 1;
+    while (j < 10)
+      invariant y == 0 || j == 0;
+    { j := j + 1; }
+    y := 0;
+    i := i + 1;
+  }
+}
+""", "FAIL")
+
+    def test_stale_outer_condition_is_not_reused(self):
+        self.check("""
+procedure r(i: int, j: int)
+  requires i == 0 && j == 0;
+  ensures j == 0;
+{
+  while (i < 10)
+    invariant i >= 0 && j == 0;
+  {
+    i := 20;
+    while (j < 10)
+      invariant i < 10 || j == 0;
+    { j := j + 1; }
+    i := i + 1;
+  }
+}
+""", "FAIL")
+
+    def test_havoc_drops_facts_about_the_variable(self):
+        self.check("""
+procedure h(x: int, k: int)
+  requires k == 0;
+  ensures k == 0;
+{
+  if (x == 0) {
+    havoc x;
+    while (k < 10)
+      invariant x != 1 || k == 0;
+    { k := k + 1; }
+  }
+}
+""", "FAIL")
+
+    def test_call_drops_facts_about_modified_globals(self):
+        self.check("""
+var g: int;
+procedure setg() modifies g; ensures g == 1; { g := 1; }
+procedure c(k: int)
+  requires k == 0 && g == 0;
+  ensures k == 0;
+{
+  if (g == 0) {
+    call setg();
+    while (k < 10)
+      invariant g != 1 || k == 0;
+    { k := k + 1; }
+  }
+}
+""", "FAIL")
+
+    def test_assume_before_loop_is_a_premise(self):
+        self.check("""
+procedure a(x: int, n: int)
+  requires n >= 0;
+  ensures x > 0;
+{
+  assume x > 0;
+  var i: int;
+  i := 0;
+  while (i < n)
+    invariant i <= n;
+  { i := i + 1; }
+}
+""", "PASS")
+
+    def test_assert_before_loop_is_a_premise(self):
+        self.check("""
+procedure f(x: int, n: int)
+  requires n >= 0 && x > 0;
+  ensures x > 0;
+{
+  assert x > 0;
+  var i: int;
+  i := 0;
+  while (i < n)
+    invariant i <= n;
+  { i := i + 1; }
+}
+""", "PASS")
+
+    def test_facts_about_the_old_value_are_kept_under_a_new_name(self):
+        # 内层循环的退出 VC 要用 i <= n：它来自外层的 i < n 加上 i := i + 1
+        self.check("""
+procedure b(n: int)
+  requires n >= 2;
+  ensures true;
+{
+  var i: int; var j: int;
+  i := 0;
+  while (i < n)
+    invariant 0 <= i && i < n;
+  {
+    i := i + 1;
+    j := 0;
+    while (j < 10)
+      invariant 0 <= j && j <= 10 && i <= n;
+    { j := j + 1; }
+    i := i - 1;
+  }
+}
+""", "PASS")
+
+    def test_if_with_identical_branches_keeps_facts(self):
+        self.check("""
+procedure d(c: bool, x: int, k: int, n: int)
+  requires k == 0 && x == 0 && n == 1;
+  ensures true;
+{
+  while (k < n)
+    invariant k <= n && x == 0;
+  {
+    if (c) { x := 0; } else { x := 0; }
+    while (k < 10)
+      invariant x == 0 || k == 0;
+    { k := k + 1; }
+    k := n;
+  }
+}
+""", "PASS")
+
+    def test_if_with_different_branches_drops_facts(self):
+        self.check("""
+procedure e(c: bool, x: int, k: int, n: int)
+  requires k == 0 && x == 0 && n == 1;
+  ensures true;
+{
+  while (k < n)
+    invariant k <= n && x == 0;
+  {
+    if (c) { x := 1; } else { x := 0; }
+    while (k < 10)
+      invariant x == 0 || k == 0;
+    { k := k + 1; }
+    k := n;
+  }
+}
+""", "FAIL")
+
+    def test_exit_facts_of_an_earlier_loop_are_premises(self):
+        self.check("""
+procedure g(n: int)
+  requires n >= 1;
+  ensures true;
+{
+  var i: int; var j: int;
+  i := 0;
+  while (i < n)
+    invariant i <= n;
+  { i := i + 1; }
+  j := 0;
+  while (j < 10)
+    invariant i >= n;
+  { j := j + 1; }
+}
+""", "PASS")
+
+
 class TestSolverIsolation(unittest.TestCase):
     def test_solving_a_vc_leaves_the_main_z3_context_untouched(self):
         """Z3 的求解时间随上下文里已有表达式的编号变化（tile_max 的退出 VC 在某些偏移下超过 10 秒），
