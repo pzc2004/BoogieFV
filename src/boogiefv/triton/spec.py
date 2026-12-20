@@ -1,5 +1,7 @@
 """docstring 里的规约行解析（requires / ensures / size / covers / tiles / dtype …）。"""
 
+import re
+
 from .model import SPEC_KEYS, TritonError
 
 
@@ -9,15 +11,31 @@ def parse_module_spec(doc: str) -> dict:
     launch: a; b c; d   分号分隔阶段，阶段之间顺序执行；同一阶段里的内核并发执行。
     disjoint: a.out_ptr b.x_ptr   缓冲区写成 <内核名>.<指针参数>。
     alias: a.flag_ptr b.flag_ptr   这两个指针参数是同一块缓冲区（后一个内核等前一个内核置的标志）。
+    ranks: 4                      集合通信的 rank 数上界：验证覆盖 1 到上界之间的任何 rank 数。
+    collective: allreduce all_reduce(buf, add)   集合通信算子：<名字> <种类>(<参数>, …)
     """
-    spec = {"launch": [], "disjoint": [], "alias": []}
+    spec = {"launch": [], "disjoint": [], "alias": [], "ranks": None, "collectives": {}}
     for raw in (doc or "").splitlines():
         line = raw.strip()
         if ":" not in line:
             continue
         key, rest = line.split(":", 1)
         key, rest = key.strip(), rest.strip()
-        if key == "launch":
+        if key == "ranks":
+            if not re.fullmatch(r"\d+", rest):
+                raise TritonError("ranks: 需要写成 ranks: <rank 数上界>")
+            spec["ranks"] = int(rest)
+        elif key == "collective":
+            m = re.fullmatch(r"(\w+)\s+(\w+)\s*\((.*)\)", rest)
+            if not m:
+                raise TritonError("collective: 需要写成 <名字> <种类>(<参数>, …)，"
+                                  "例如 allreduce all_reduce(buf, add)")
+            name = m.group(1)
+            if name in spec["collectives"]:
+                raise TritonError(f"collective: {name} 声明了两次")
+            spec["collectives"][name] = {"kind": m.group(2),
+                                         "args": [a.strip() for a in m.group(3).split(",") if a.strip()]}
+        elif key == "launch":
             for phase in rest.split(";"):
                 names = phase.replace(",", " ").split()
                 if names:

@@ -147,7 +147,7 @@ class Translator(Expressions, Builtins, Statements):
             self.inline_env[name] = (text, ())
         # 前端引入的符号量：程序号、lane 下标、启动的程序数
         for name in ("__pid0", "__pid1", "__lane0", "__lane1",
-                     "n_programs0", "n_programs1"):
+                     "n_programs0", "n_programs1", "n_ranks"):
             self.env.setdefault(name, (name, "int", ()))
 
     def emit(self, line):

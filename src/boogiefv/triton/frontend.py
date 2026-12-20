@@ -23,6 +23,8 @@ from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram, f32_s
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
 from .spec import parse_module_spec, parse_spec
+from .collectives import (check_collectives, facts as collective_facts,
+                          written as collective_written)
 from .concurrency import (Graph, lift_barrier_invariants, lifting_procedure, phase_decls,
                           phase_premises, phase_requires)
 from .syntax import _all_lines, _func_name, _parse_expr, _path_decisions, _render, find_kernels
@@ -53,6 +55,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     kernels = find_kernels(tree)
     module_spec = parse_module_spec(ast.get_docstring(tree))
     if not module_spec["launch"]:
+        if module_spec["collectives"]:
+            raise TritonError("有 collective: 行时要用 launch: 声明每个 rank 上的启动顺序")
         if len(kernels) != 1:
             raise TritonError("需要恰好一个 @triton.jit 内核；多个内核时要在文件开头的 docstring 里"
                               "用 launch: 声明启动顺序")
@@ -61,19 +65,44 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     unlisted = sorted(k.name for k in kernels if k.name not in listed)
     if unlisted:
         raise TritonError(f"launch: 没有声明这些内核的启动顺序：{', '.join(unlisted)}")
-    programs, prior = {}, []   # prior：更早阶段的内核里的置位
-    for phase in module_spec["launch"]:
+    ranks, collectives = module_spec["ranks"], module_spec["collectives"]
+    check_collectives(module_spec)
+    by_name = {k.name: k for k in kernels}
+    # 紧挨在集合通信算子之前的内核：它的后条件要经算子传给之后的内核
+    before_collective = {module_spec["launch"][i - 1][0] for i, phase in enumerate(module_spec["launch"])
+                         if i and any(n in collectives for n in phase)}
+    # prior：更早阶段的内核里的置位；earlier：更早阶段的集合通信算子
+    programs, prior, earlier = {}, [], []
+    for index, phase in enumerate(module_spec["launch"]):
         for name in phase:
-            kernel = next((k for k in kernels if k.name == name), None)
+            if name in collectives:
+                if len(phase) > 1:
+                    raise TritonError(f"集合通信算子 {name} 要独占一个阶段")
+                prev = [n for n in module_spec["launch"][index - 1] if n in programs] if index else []
+                if len(prev) > 1:
+                    raise TritonError(f"集合通信算子 {name} 之前的一个阶段里只能有一个内核（暂不支持）")
+                for item in earlier:
+                    item["shadowed"] |= set(collective_written(collectives[name]))
+                pre = None
+                if prev:      # 算子之前那个内核的后条件，经算子带给之后的内核
+                    prog = programs[prev[0]]
+                    pre = {"name": prev[0], "ensures_texts": prog.ensures_texts, "grid": prog.grid,
+                           "params": [p for p, _ in prog.signature[prev[0]]], "dtypes": prog.spec["dtype"]}
+                earlier.append({"name": name, "col": collectives[name], "pre": pre, "shadowed": set()})
+                continue
+            kernel = by_name.get(name)
             if kernel is None:
-                raise TritonError(f"launch: 引用了没有定义的内核 {name}")
+                raise TritonError(f"launch: 引用了没有定义的内核或集合通信算子 {name}")
             # alias: 里与本内核的指针成对的那些指针是标志指针（别的内核在等它们）
             prefix = f"{name}."
             aliased = {item.split(".", 1)[1] for pair in module_spec["alias"] for item in pair
                        if item.startswith(prefix)}
             programs[name] = _translate_kernel(kernel, parse_spec(ast.get_docstring(kernel)), overflow,
-                                              prior, module_spec["alias"], aliased)
+                                              prior, module_spec["alias"], aliased, ranks, earlier,
+                                              carry=name in before_collective)
             prior += programs[name].releases
+            for item in earlier:
+                item["shadowed"] |= programs[name].writes
     schedule_notes = _check_schedule(programs, module_spec)
     first = next(iter(programs.values()))
     return TritonProgram(
@@ -111,18 +140,40 @@ def translate_kernels(source: str, overflow: str = None):
 
 
 def _check_schedule(programs: dict, module_spec: dict) -> list:
-    """并发阶段里的内核：一方写的缓冲区不能是另一方读或写的缓冲区，除非声明了不重叠。"""
-    seen = set()
+    """并发阶段里的内核：一方写的缓冲区不能是另一方读或写的缓冲区，除非声明了不重叠。
+
+    阶段里也可以是集合通信算子：它独占一个阶段，每个 rank 都调用它。
+    """
+    collectives = module_spec["collectives"]
+    seen, used = set(), set()
     for phase in module_spec["launch"]:
         for name in phase:
-            if name not in programs:
-                raise TritonError(f"launch: 引用了没有定义的内核 {name}")
-            if name in seen:
+            if name in collectives:
+                used.add(name)
+                if len(phase) > 1:
+                    raise TritonError(f"集合通信算子 {name} 要独占一个阶段")
+            elif name not in programs:
+                raise TritonError(f"launch: 引用了没有定义的内核或集合通信算子 {name}")
+            elif name in seen:
                 raise TritonError(f"launch: 内核 {name} 出现了多次")
-            seen.add(name)
+            else:
+                seen.add(name)
     missing = set(programs) - seen
     if missing:
         raise TritonError(f"launch: 没有声明这些内核的启动顺序：{', '.join(sorted(missing))}")
+    unused = sorted(set(collectives) - used)
+    if unused:
+        raise TritonError(f"collective: 声明的 {', '.join(unused)} 没有出现在 launch: 里")
+    notes = []
+    for phase in module_spec["launch"]:
+        for name in phase:
+            if name in collectives:
+                col = collectives[name]
+                notes.append(f"集合通信 {name}（{col['kind']}({', '.join(col['args'])})，rank 数 1 到 "
+                             f"{module_spec['ranks']}）：每个 rank 按 launch: 跑同样的序列并调用它。算子之后，"
+                             f"缓冲区在每个 rank 上等于各 rank 算子前的值按契约归约——这是 NCCL 的契约，"
+                             f"实现本身不在验证范围内；算子之前那个内核的 ensures 对每个 rank 都成立，"
+                             f"经算子带给之后的内核。")
     for key in ("disjoint", "alias"):
         for pair in module_spec[key]:
             for item in pair:
@@ -144,22 +195,41 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
                     raise TritonError(f"并发启动的 {a} 与 {b} 会互相干扰：{'；'.join(conflicts)}。"
                                       f"这些缓冲区没有用 disjoint: 声明不重叠")
     if concurrent:
-        return [f"并发阶段 {'、'.join(' '.join(phase) for phase in concurrent)} 里的内核读写不同的缓冲区"
-                f"（按 disjoint: 声明的区间不重叠）。"]
-    return ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
+        return notes + [f"并发阶段 {'、'.join(' '.join(phase) for phase in concurrent)} 里的内核读写不同的缓冲区"
+                        f"（按 disjoint: 声明的区间不重叠）。"]
+    if collectives:
+        return notes + ["每个 rank 按 launch: 声明的顺序依次启动；各 rank 的内存互不可见，"
+                        "跨 rank 的先后只来自集合通信算子。"]
+    return notes + ["所有内核按 launch: 声明的顺序依次启动，不存在内核之间的竞争。"]
 
 
 def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(), aliases=(),
-                       flag_ptrs=()) -> TritonProgram:
+                       flag_ptrs=(), ranks=None, earlier=(), carry=False) -> TritonProgram:
     """翻译一个内核：逐 lane 过程 + 旁条件（+ 原子加的顺序化过程），以及备注。"""
+    if ranks is None and any("n_ranks" in text for key in ("ensures", "requires", "assumes")
+                             for text in spec[key]):
+        raise TritonError("规约里的 n_ranks 需要在文件开头的 docstring 里写 ranks: <rank 数上界>")
     ctx = kernel_context(kernel, spec, overflow)
     probe = probe_grid(ctx)
     inl_paths = _replay_paths(ctx)
     waits, releases = check_flags(ctx, inl_paths, flag_ptrs)
     check_locks(ctx, inl_paths)
-    lane, stores = _build_lane(ctx, probe, post=lambda body: setup_release(ctx, body, waits, releases))
+    entry = None
+    if earlier:
+        reads = {a.ptr for a in probe.accesses if a.kind in ("load", "atomic")}
+        entry = collective_facts(ctx, ranks, earlier, reads)
+    lane, stores = _build_lane(ctx, probe, post=lambda body: setup_release(ctx, body, waits, releases),
+                               ranks=ranks, entry=entry)
     graph = Graph.build(inl_paths, spec["barrier"])
     lane_name = f"{kernel.name}_lane"
+    carry_texts = []
+    if carry:      # 之后紧跟着集合通信算子：后条件里的局部变量换成它们的定义式（网格变量），才能带给下一个内核
+        for text in spec["ensures"]:
+            try:
+                carry_texts.append(lane.body.invariant(text, views=False))
+            except TritonError as e:
+                raise TritonError(f"{kernel.name} 的后条件无法带到集合通信算子之后（{e}）；"
+                                  f"后条件只能用参数、网格变量和 read(...) 来写")
     procedures = [(lane_name, lane.text)]
     line_maps = {lane_name: lane.line_map}
     if lane.functional:
@@ -205,16 +275,18 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None, prior_releases=(
                          releases=[{"kernel": kernel.name, "ptr": a.ptr, "access": a, "form": form,
                                     "block": str(ctx.grid["__lane0"]), "guard": _access_guard(ctx, a)}
                                    for a, form, _ordering in releases],
-                         graphs={kernel.name: graph},
+                         graphs={kernel.name: graph}, ensures_texts=carry_texts, grid=dict(ctx.grid),
                          signature={kernel.name: [[p, "ptr" if p in ctx.pointers else
                                                   "constexpr" if p in ctx.consts else "scalar"]
                                                  for p in ctx.params]})
 
 
-def _build_lane(ctx, probe, post=None):
+def _build_lane(ctx, probe, post=None, ranks=None, entry=None):
     """逐 lane 过程：翻译内核体、检查 ensures、拼出过程文本。返回 (LaneProcedure, 写入列表)。
 
     post 在拼过程之前对翻译器做一次补充（release: 的断言与等待之后的前提）。
+    entry 是更早的集合通信算子带来的入口事实（collectives.facts）：幽灵参数 __pre 等加进过程
+    参数，契约与前一个内核的后条件作为 assume 放在过程体开头。
     """
     kernel, spec = ctx.kernel, ctx.spec
     # 只读视图：ensures 里读"没被写、且与所有被写指针声明了不重叠"的指针时，读写之前的内存
@@ -297,6 +369,20 @@ def _build_lane(ctx, probe, post=None):
         lifting = [(name, text, body.barrier_lines[info["barrier"]])
                    for info in lifted if info["ptrs"]
                    for name, text in [lifting_procedure(ctx, info)]]
+    if ranks is not None:      # 模块里有 ranks:：每个内核的过程都带上 rank 数（规约里可以引用 n_ranks）
+        decl += ["n_ranks: int"]
+        pre += [f"1 <= n_ranks && n_ranks <= {ranks}"]
+    if entry:
+        if segmented:
+            raise TritonError("集合通信算子暂不支持与 tl.debug_barrier 同用")
+        decl += ["__pre: [int][int]int"]
+        if entry["pref"]:
+            decl += ["__pref: [int][int]f32"]
+        if entry["rank"]:
+            decl += ["__rank: int"]
+            pre += ["0 <= __rank && __rank < n_ranks"]
+        for text in reversed(entry["assumes"]):
+            body.stmts.insert(0, (f"assume {text};", 0))
     main = [f"procedure {kernel.name}_lane({', '.join(decl)})"]
     main += [f"  requires {c};" for c in pre]
     main += [f"  ensures {c};" for c in ([] if functional else ensures) + frames]

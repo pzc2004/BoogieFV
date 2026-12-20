@@ -63,6 +63,8 @@ class TritonProgram:
     labels: dict = field(default_factory=dict)         # 旁条件过程名 -> 它检查的是什么（写进验证报告）
     atomic_reads: dict = field(default_factory=dict)   # 逐 lane 过程名 -> [(旧值变量, 内存图, 地址文本)]
     releases: list = field(default_factory=list)       # 本内核里的置位（更晚阶段的内核等它）：见 frontend._translate_kernel
+    ensures_texts: list = field(default_factory=list)  # 逐 lane 过程的后条件（Boogie++ 文本）：集合通信算子把它带给下一个内核
+    grid: dict = field(default_factory=dict)           # 网格变量名 -> 上界文本
 
 
 SPEC_KEYS = {"requires", "ensures", "assumes", "size", "const", "pointers", "covers", "tiles",
