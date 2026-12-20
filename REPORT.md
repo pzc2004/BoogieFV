@@ -53,6 +53,8 @@ VC 里的变量是全程量化的，反例可能落在程序不可达的状态�
 
 `boogiefv.agent_loop` 循环：验证 → 把失败项整理成 JSON 反馈 → agent 交补丁 → 比对规约 hash → 再验证。改动规约的补丁直接退回且不落盘，并把"你改了规约"作为反馈交还；累计两次被退回或轮数用尽就停下交给人。agent 可插拔：`manual`、`scripted`。
 
+DeepSeek Harness 的插件（`tools/dsh/`）把同一套流程做成强制的交付闸门：状态机是 draft → locked → verified → delivered，停下来是独立的 stopped。模型只能调 `boogiefv_verify`（没锁不验证）、`boogiefv_deliver`（自己重验，非 PASS 拒绝）和 `boogiefv_stop`；锁定和解锁是只有人能敲的命令，`tools/pre-execute` 钩子拒绝模型自己锁定、解锁或改状态文件。
+
 ### 4.5 Triton 子集前端
 
 验证一个 Triton 内核分六个阶段。前端用 Python 标准库 `ast` 解析内核，不依赖 Triton 本身。
@@ -293,6 +295,7 @@ VC 的行号映射回内核源码行。逐 lane 过程失败时，把反例代�
 | `triton/` | Triton 子集前端：`context`（规约行与网格）、`expressions` / `builtins` / `statements`（逐 lane 降级）、`concurrency`（先后顺序图）、`side_conditions`（旁条件）、`atomic`（原子加的功能规约）、`replay`（失败定位）、`frontend`（入口） |
 | `pyfront/` | 普通 Python 子集前端：`syntax`（标注、规约行、return 位置）、`translator`（函数体翻译）、`frontend`（入口与失败定位） |
 | `agent_loop.py` | 修复闭环与两种 agent 驱动 |
+| `tools/dsh/` | DeepSeek Harness 插件：交付闸门（状态机、工具、命令、钩子）与右侧栏的观测面板 |
 | `verify.py` / `__main__.py` | 流程编排、文本与 JSON 报告、命令行 |
 
 命令行：
@@ -407,6 +410,7 @@ Boogie++ 侧 16 个示例（数组填充、量词规约、off-by-one、非线性
 - **实现错误**：规约正确、内核把 `x + y` 写成 `x - y`，反馈给出失败过程、源码行和反例，agent 一轮修好并通过。
 - **规约本身有问题**：内核缺掩码，agent 补上掩码后仍失败，因为后条件要求 n 之外的 lane 也满足；agent 无权改规约，流程停下，由人改规约并重新 lock 后通过。
 - **逐 lane 没错，但 lane 之间互相覆盖**：二维内核的列偏移漏乘块长，逐 lane 过程通过，不重叠与覆盖性两条旁条件失败，反例给出互相覆盖的两个 lane 和漏写的列；agent 一轮修好并通过。
+- **dsh 交付闸门**（DeepSeek Harness，模型 minimax-deepseek-flash）：没锁的文件只返回规约行，模型等人锁定；带锁的 `vector_add_bug` 修好、验证、交付；规约自相矛盾时模型调 `boogiefv_stop` 停下、不交付；去掉系统提示后模型用 bash 自己 lock 被钩子拒绝。
 
 ### 6.6 与 TensorLean 的对比
 

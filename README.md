@@ -295,6 +295,8 @@ uv run boogiefv lock --triton examples/triton/vector_add_bug.py      # 闭环要
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 ```
 
+DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent loop，并强制交付闸门。规约没经人确认锁定就不验证；验证不通过不能交付；始终过不去就停下来等人，停下来和交付是两个独立状态。模型只能调 `boogiefv_verify` / `boogiefv_deliver` / `boogiefv_stop` / `boogiefv_status`；锁定和解锁是只有人能敲的命令 `/boogiefv-lock` 和 `/boogiefv-unlock`；钩子拒绝模型自己锁定、解锁或改状态文件。dsh 右侧栏的"BoogieFV 闸门"面板列出每个文件的状态、当前规约和说明。用法见 [tools/dsh/README.md](tools/dsh/README.md)。
+
 `--json` 时标准输出只有一个 JSON 对象，方便脚本或 agent 调用：验证结果是 `{"status": "PASS" | "FAIL" | "UNKNOWN", "spec_version", "source_version", "spec_locked", "spec_matches_lock", "unreachable", "results": [...], "warnings": [...], "notes": [...]}`（`unreachable` 是失败的反例不满足过程前条件的条数，`warnings` 是规约空洞），`lock` 是 `{"status": "LOCKED", "spec_version", "lock_file"}`，出错是 `{"status": "ERROR", "kind": "usage" | "io" | "parse" | "spec_lock" | "internal", "error"}`。退出码：0 通过，1 有反例，2 unknown 或输入错误，3 规约锁定被破坏。`lock` 子命令出现在参数里任意位置都算。
 
 ## 验证语义与边界
@@ -339,6 +341,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - Triton 子集前端（`--triton`）：逐 lane 降级 + 不重叠、覆盖、读写独立、frame 旁条件，支持一维与二维 tile；
 - 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递；
 - agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
+- DeepSeek Harness 插件（`tools/dsh/`）：交付闸门与右侧栏的观测面板；
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
 - bug 分类体系（`bugs/`）：43 个分类节点、27 个叶子、22 个样例，每个样例给出验证器的静态结论和重放结论；
 - barrier 分段（`tl.debug_barrier`）：block 级同步，只排同一个程序里的 lane；各段各用一张内存图，同一段内和跨程序的访存都要比；`barrier:` 不变式从逐 lane 的结论抬升成本程序写过的每个地址都成立的内存事实；barrier 也可以在与 lane 无关的分支和循环里；重放与穷举交错也按程序、按段推进；
@@ -346,7 +349,7 @@ uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **414 个单元测试全部通过**。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现；不支持递归。后续按设计文档继续推进。
+现有 **414 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
