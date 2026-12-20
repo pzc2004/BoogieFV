@@ -76,8 +76,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
     for index, phase in enumerate(module_spec["launch"]):
         for name in phase:
             if name in collectives:
-                if len(phase) > 1:
-                    raise TritonError(f"集合通信算子 {name} 要独占一个阶段")
+                if sum(1 for n in phase if n in collectives) > 1:
+                    raise TritonError("一个阶段里至多一个集合通信算子")
                 prev = [n for n in module_spec["launch"][index - 1] if n in programs] if index else []
                 if len(prev) > 1:
                     raise TritonError(f"集合通信算子 {name} 之前的一个阶段里只能有一个内核（暂不支持）")
@@ -88,7 +88,8 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
                     prog = programs[prev[0]]
                     pre = {"name": prev[0], "ensures_texts": prog.ensures_texts, "grid": prog.grid,
                            "params": [p for p, _ in prog.signature[prev[0]]], "dtypes": prog.spec["dtype"]}
-                earlier.append({"name": name, "col": collectives[name], "pre": pre, "shadowed": set()})
+                earlier.append({"name": name, "col": collectives[name], "pre": pre, "shadowed": set(),
+                                "phase": index})
                 continue
             kernel = by_name.get(name)
             if kernel is None:
@@ -98,11 +99,14 @@ def translate_triton(source: str, overflow: str = None) -> TritonProgram:
             aliased = {item.split(".", 1)[1] for pair in module_spec["alias"] for item in pair
                        if item.startswith(prefix)}
             programs[name] = _translate_kernel(kernel, parse_spec(ast.get_docstring(kernel)), overflow,
-                                              prior, module_spec["alias"], aliased, ranks, earlier,
+                                              prior, module_spec["alias"], aliased, ranks,
+                                              [item for item in earlier if item["phase"] < index],
                                               carry=name in before_collective)
             prior += programs[name].releases
             for item in earlier:
-                item["shadowed"] |= programs[name].writes
+                # 与算子同阶段的内核与它并发，不算"算子之后又写过"（它不能碰算子写入的缓冲区，见 _check_schedule）
+                if item["phase"] < index:
+                    item["shadowed"] |= programs[name].writes
     schedule_notes = _check_schedule(programs, module_spec)
     first = next(iter(programs.values()))
     return TritonProgram(
@@ -142,7 +146,8 @@ def translate_kernels(source: str, overflow: str = None):
 def _check_schedule(programs: dict, module_spec: dict) -> list:
     """并发阶段里的内核：一方写的缓冲区不能是另一方读或写的缓冲区，除非声明了不重叠。
 
-    阶段里也可以是集合通信算子：它独占一个阶段，每个 rank 都调用它。
+    阶段里也可以是集合通信算子：每个 rank 都调用它。同一阶段里的内核与它在不同的流上并发，
+    不能访问算子写入的缓冲区（只读算子只读的缓冲区可以）。
     """
     collectives = module_spec["collectives"]
     seen, used = set(), set()
@@ -150,8 +155,6 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
         for name in phase:
             if name in collectives:
                 used.add(name)
-                if len(phase) > 1:
-                    raise TritonError(f"集合通信算子 {name} 要独占一个阶段")
             elif name not in programs:
                 raise TritonError(f"launch: 引用了没有定义的内核或集合通信算子 {name}")
             elif name in seen:
@@ -174,6 +177,19 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
                              f"缓冲区在每个 rank 上等于各 rank 算子前的值按契约归约——这是 NCCL 的契约，"
                              f"实现本身不在验证范围内；算子之前那个内核的 ensures 对每个 rank 都成立，"
                              f"经算子带给之后的内核。")
+    for phase in module_spec["launch"]:
+        for cname in (n for n in phase if n in collectives):
+            col = collectives[cname]
+            alongside = [n for n in phase if n in programs]
+            for k in alongside:
+                for buf in collective_written(col):
+                    if buf in programs[k].reads | programs[k].writes:
+                        raise TritonError(f"与集合通信 {cname} 并发的内核 {k} 访问了它写入的缓冲区 {buf}："
+                                          f"算子与内核在不同流上并发执行，内核不能读写算子正在写的缓冲区"
+                                          f"（把 {k} 放到另一个阶段，或让它读写别的缓冲区）")
+            if alongside:
+                notes.append(f"阶段 {' '.join(phase)}：内核 {'、'.join(alongside)} 与集合通信 {cname} 并发"
+                             f"（不同的流）；内核不读写算子写入的缓冲区。")
     for key in ("disjoint", "alias"):
         for pair in module_spec[key]:
             for item in pair:
@@ -185,6 +201,8 @@ def _check_schedule(programs: dict, module_spec: dict) -> list:
     for phase in concurrent:
         for i, a in enumerate(phase):
             for b in phase[i + 1:]:
+                if a not in programs or b not in programs:
+                    continue      # 算子与内核的并发已经在上面查过
                 conflicts = []
                 for x, y in ((a, b), (b, a)):
                     for p in sorted(programs[x].writes):

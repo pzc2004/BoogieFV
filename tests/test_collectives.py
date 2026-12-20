@@ -162,8 +162,9 @@ class TestCollectivesRejected(unittest.TestCase):
             "参数个数不对": (module("ranks: 4", "collective: ar all_reduce(buf_ptr)", *base[2:]), "需要写成"),
             "算子没出现在 launch:": (module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)", "launch: fill; copy"), "没有出现"),
             "launch: 里的名字不存在": (module("ranks: 4", *base[1:2], "launch: fill; ar; copy; nope"), "没有定义"),
-            "算子与内核同一个阶段": (module("ranks: 4", *base[1:2], "launch: fill ar; copy"), "独占"),
             "算子之前有多个内核": (module("ranks: 4", *base[1:2], "launch: fill ramp; ar; copy"), "只能有一个内核"),
+            "一个阶段里两个算子": (module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)",
+                                     "collective: ar2 all_reduce(buf_ptr, add)", "launch: fill; ar ar2; copy"), "至多一个"),
             "root 超出上界": (module("ranks: 2", "collective: bc broadcast(buf_ptr, 3)", "launch: fill; bc; copy"), "root"),
             "输入输出是同一个缓冲区": (module("ranks: 4", "collective: ag all_gather(buf_ptr, buf_ptr)", "launch: fill; ag; copy"), "同一个缓冲区"),
         }
@@ -197,3 +198,63 @@ class TestCollectivesRejected(unittest.TestCase):
                       "    tl.store(buf_ptr + offs, old + 1)\n")
         mod = module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)", "launch: fill; ar; copy")
         self.rejected(mod, fill, COPY.format(goal="1"), expect="无法带到")
+
+
+class TestConcurrentWithCollective(unittest.TestCase):
+    """算子可以与内核在同一个阶段（不同的流上并发）：内核不能访问算子写入的缓冲区。"""
+
+    TOUCH = kernel("touch", ["buf_ptr", "n", "BLOCK: tl.constexpr"],
+                   "    const: BLOCK = 4\n    size: buf_ptr = 4\n",
+                   "    offs = tl.arange(0, BLOCK)\n    tl.store(buf_ptr + offs, 5)\n")
+
+    def test_kernel_touching_the_collective_buffer_is_rejected(self):
+        # 这就是真机上出问题的形状：一边在写 buf_ptr，另一边在 all_reduce(buf_ptr)
+        mod = module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)", "launch: fill; ar touch; copy")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(mod + FILL + self.TOUCH + COPY.format(goal="n_ranks"))
+        self.assertIn("并发", str(caught.exception))
+        self.assertIn("buf_ptr", str(caught.exception))
+
+    def test_kernel_on_another_buffer_passes(self):
+        touch = kernel("touch", ["other_ptr", "n", "BLOCK: tl.constexpr"],
+                       "    const: BLOCK = 4\n    size: other_ptr = 4\n",
+                       "    offs = tl.arange(0, BLOCK)\n    tl.store(other_ptr + offs, 5)\n")
+        mod = module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)", "launch: fill; ar touch; copy")
+        report, program = run(mod, FILL, touch, COPY.format(goal="n_ranks"))
+        self.assertEqual(report.status, "PASS", failed(report))
+        self.assertTrue(any("并发" in note for note in program.notes))
+
+    def test_reader_of_an_input_only_buffer_passes(self):
+        # all_gather 只读 in_ptr：与它并发的内核只读 in_ptr 不算竞争
+        fill = kernel("fill", ["in_ptr", "n", "BLOCK: tl.constexpr"],
+                      "    const: BLOCK = 4\n    size: in_ptr = 4\n    ensures: read(in_ptr, offs) == offs\n",
+                      "    offs = tl.arange(0, BLOCK)\n    tl.store(in_ptr + offs, offs)\n")
+        peek = kernel("peek", ["in_ptr", "peek_ptr", "n", "BLOCK: tl.constexpr"],
+                      "    const: BLOCK = 4\n    size: in_ptr = 4\n    size: peek_ptr = 4\n"
+                      "    disjoint: in_ptr peek_ptr\n",
+                      "    offs = tl.arange(0, BLOCK)\n    v = tl.load(in_ptr + offs)\n"
+                      "    tl.store(peek_ptr + offs, v)\n")
+        gather = kernel("gather", ["in_ptr", "out_ptr", "n", "BLOCK: tl.constexpr"],
+                        "    const: BLOCK = 4\n    size: in_ptr = 4\n    size: out_ptr = 16\n"
+                        "    disjoint: in_ptr out_ptr\n    ensures: read(out_ptr, 0) == 0\n",
+                        "    offs = tl.arange(0, BLOCK)\n    v = tl.load(out_ptr + offs)\n"
+                        "    tl.store(in_ptr + offs, v)\n")
+        mod = module("ranks: 4", "collective: ag all_gather(in_ptr, out_ptr)", "launch: fill; ag peek; gather")
+        report, _ = run(mod, fill, peek, gather)
+        self.assertEqual(report.status, "PASS", failed(report))
+        # 写 out_ptr（算子正在写的）就不行
+        peek = peek.replace("tl.load(in_ptr + offs)", "tl.load(out_ptr + offs)").replace(
+            "def peek(in_ptr, peek_ptr, n, BLOCK: tl.constexpr)", "def peek(in_ptr, out_ptr, peek_ptr, n, BLOCK: tl.constexpr)")
+        peek = peek.replace("    disjoint: in_ptr peek_ptr\n", "    disjoint: in_ptr out_ptr\n    disjoint: in_ptr peek_ptr\n"
+                            "    disjoint: out_ptr peek_ptr\n").replace("    size: peek_ptr = 4\n", "    size: peek_ptr = 4\n    size: out_ptr = 16\n")
+        with self.assertRaises(TritonError) as caught:
+            translate_triton(mod + fill + peek + gather)
+        self.assertIn("out_ptr", str(caught.exception))
+
+    def test_consumer_after_a_concurrent_phase_still_gets_the_contract(self):
+        touch = kernel("touch", ["other_ptr", "n", "BLOCK: tl.constexpr"],
+                       "    const: BLOCK = 4\n    size: other_ptr = 4\n",
+                       "    offs = tl.arange(0, BLOCK)\n    tl.store(other_ptr + offs, 5)\n")
+        mod = module("ranks: 4", "collective: ar all_reduce(buf_ptr, add)", "launch: fill; ar touch; copy")
+        report, _ = run(mod, FILL, touch, COPY.format(goal="n_ranks + 1"))
+        self.assertEqual(report.status, "FAIL")      # 契约照样到达 copy，copy 的后条件写错就不通过
