@@ -150,9 +150,19 @@ def transpose_kernel(x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.co
 
 指针的元素类型默认是 int；`dtype: <指针> = f32` 声明为 IEEE 754 单精度浮点（`dtype: <标量参数> = f32` 声明浮点标量）。f32 值支持 `+ - * /`（就近舍入，可以溢出成无穷或产生 NaN）、比较、`tl.where`、`tl.maximum` / `tl.minimum`（按 maxNum / minNum：只有一个操作数是 NaN 时返回另一个）、`tl.full`、`tl.atomic_add`；整数字面量可以直接出现在 f32 表达式里（`x * 2`），int 变量不行。浮点 tile 的 `tl.max` / `tl.min` 暂不支持。规约里 `read(p, off)` 读到的就是 f32 值，可以用 `isfinite(...)`、`isnan(...)`、`samebits(a, b)`；被掩码屏蔽的地址“没被改过”按逐位相同判断。`overflow: f32`（或 `--overflow f32`）为每个浮点运算的结果插入有限性断言。`examples/triton/clamp.py`、`add_f32.py`、`relu_f32.py` 是三个完整的例子。
 
-内建求和 `tl.sum(x, axis=d)` 与规约里的 `sum(p, a, b)`：`sum(p, a, b)` 表示 `p[a] + … + p[b-1]`（按 lane 从小到大依次相加），`tl.sum` 展开成循环，不变式直接引用未解释函数 `__sumi`。输入必须直接来自不带掩码的 `tl.load`，地址里 lane 的步长必须是 1，只支持 int 指针。公理里递归出现的位置换成另一个符号，循环体里 assume 一步展开用到的桥接等式，所以求解器只展开一步。`examples/triton/row_sum.py` 和 `blocksum.py` 是完整的例子。
+内建求和 `tl.sum(x, axis=d)` 与规约里的 `sum(p, a, b)`：`sum(p, a, b)` 表示 `p[a] + … + p[b-1]`（按 lane 从小到大依次相加），`tl.sum` 展开成循环，不变式直接引用未解释函数 `__sumi`。输入必须直接来自不带掩码的 `tl.load`，地址里 lane 的步长必须是 1。f32 指针也可以：加法按未解释函数建模（只固定求和顺序，不推理舍入），结果要用 `samebits` 比较。公理里递归出现的位置换成另一个符号，循环体里 assume 一步展开用到的桥接等式，所以求解器只展开一步。`examples/triton/row_sum.py` 和 `blocksum.py` 是完整的例子。
 
 docstring 里写 `overflow: int32`（或命令行加 `--overflow`）时打开溢出检查：逐 lane 过程为每个算术运算的结果插入范围断言，结果落在 int32 范围内，机器上的回绕值才与这里的数学整数一致。输入数据或启动网格数没有上界时会报溢出，并定位到具体的语句行。
+
+自旋等待与死锁检查：`while tl.load(标志 + 偏移) == 常量: pass`（或 `!=`）是自旋等待，`tl.store(标志 + 偏移, 整数常量)` 是置位；被等待读过的指针是标志指针，只能用于这两种访问。死锁检查为每个等待的 lane 证明：有一个排名更小（程序号 × 块长 + lane 下标）的 lane 先把它等的地址置成能退出等待的值，或者入口时标志已经能退出等待；按排名归纳，所以不存在死锁。标志指针不参与地址互不相同的旁条件。例：`flag_chain.py`（通过）、`flag_chain_cycle.py`（互相等待，死锁）、`flag_nobody.py`（等一个没人置位的标志）。
+
+通过标志传数据要写 `release:` 行（每处置位一行），说明置位之前本 lane 写的内容满足什么；等待之后这些内容对等待方可见。这时置位必须是 `tl.atomic_xchg(标志, 值, sem="release")`，等待必须是带 `sem="acquire"` 的原子读，并且入口时标志还没被置位（用 `requires:` 给）。例：`flag_publish.py`。
+
+多个内核之间用标志同步：文件开头的 docstring 写 `launch: a; b` 和 `alias: b.flag_ptr a.flag_ptr`（两个指针参数是同一块缓冲区），后一个内核的等待可以由前一个内核的置位满足。例：`flag_two_kernels.py`。
+
+互斥锁：`locks: <指针>` 声明一把锁（人保证互斥）。验证器检查用法：获取和释放成对出现在同一块里、临界区里不再等待、锁指针只用于获取和释放；临界区里的访存之间有序，不要求地址互不相同。
+
+这些暂只支持一维 grid，自旋等待不能与 `tl.debug_barrier` 同用；同一个文件里各内核的启动规模按同一组 `n_programs` 建模。
 
 失败反馈里的行号是内核源码行号：越界会定位到具体是哪一次访存（"访存越界：x_ptr 的下标不在 size 声明的范围内"），后条件不成立定位到 `tl.store`，旁条件定位到对应的 `tl.store` / `tl.load`。反例里的数组是结构化的值（`{else 0, [3] = 5}`）。
 
@@ -320,7 +330,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 2. **通用表达能力**：map/数组、量词、过程契约、结构化反例。
 3. **可插拔领域扩展机制**：以 Triton 子集为首个案例，验证逐 lane 正确性、越界、覆盖、不重叠和读写独立。
 4. **agent 闭环**：规约锁定、失败反馈、实现修复与不变式调整。
-5. **评估**：通用程序与 kernel 的 benchmark、修复轮数、有无反例反馈对比、unknown 比例。
+5. **评估**：通用程序与 kernel 的 benchmark、修复轮数、有无反例反馈对比、unknown 比例；用 KernelBench Level 1 的原题做 dsh 对照实验（见 REPORT 第 9 节）。
 6. **可选扩展**：简单浮点案例、官方 Boogie 差分对照。
 7. **并发与同步建模**（理论路线见 REPORT 第 9 节）：barrier 分段与不变式（第一版已支持）、rely-guarantee、权限与共享区域协议、有界模型检测、原子操作返回值、终止性（循环的 `decreases` 已支持）与死锁、多 GPU 集合通信。
 
@@ -342,6 +352,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 普通 Python 子集前端（`--python`）：带类型标注的函数 + docstring 里的规约，列表按值传递；
 - agent 修复闭环（`boogiefv.agent_loop`）：lock → 验证 → 结构化反馈 → agent 改实现 → 再验证；
 - DeepSeek Harness 插件（`tools/dsh/`）：交付闸门与右侧栏的观测面板；
+- 自旋等待与死锁检查（`triton/flags.py`、`triton/side_conditions.py`）：标志上的 `while tl.load(...) == 常量: pass` 与置位，每个等待的 lane 都有一个排名更小的 lane 先置位；
 - Boogie++ 具体解释器与调度器（`interp.py` / `schedule.py`）：在触发数据上按固定的并发顺序重放内核；
 - bug 分类体系（`bugs/`）：43 个分类节点、27 个叶子、22 个样例，每个样例给出验证器的静态结论和重放结论；
 - barrier 分段（`tl.debug_barrier`）：block 级同步，只排同一个程序里的 lane；各段各用一张内存图，同一段内和跨程序的访存都要比；`barrier:` 不变式从逐 lane 的结论抬升成本程序写过的每个地址都成立的内存事实；barrier 也可以在与 lane 无关的分支和循环里；重放与穷举交错也按程序、按段推进；
@@ -349,7 +360,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **414 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 32 个内核文件里 26 个验证通过，另外 6 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
+现有 **473 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 37 个内核文件里 29 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 
