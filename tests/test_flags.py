@@ -229,6 +229,13 @@ class TestRelease(unittest.TestCase):
         report, _ = verify_triton(publish(doc))
         self.assertEqual(report.status, "FAIL")
 
+    def test_without_release_line_the_published_read_is_unordered(self):
+        """没有 release: 行时等待可能在入口时就退出：等待之后读置位方写的数据按无序处理，要证地址不同。"""
+        doc = "".join(line + "\n" for line in PUBLISH_DOC.splitlines() if "release:" not in line)
+        report, _ = verify_triton(publish(doc))
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(any("数据竞争检查" in text for text in failed(report)), failed(report))
+
     def test_flag_must_be_unset_at_entry(self):
         """入口时标志可能已经置位：等待可能立即退出，数据不来自内核里的置位。"""
         doc = "".join(line + "\n" for line in PUBLISH_DOC.splitlines() if "requires:" not in line)

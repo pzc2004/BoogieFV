@@ -363,7 +363,7 @@ def lift_barrier_invariants(ctx, body) -> list:
             try:
                 # 不变式里的局部变量（mask 之类）都按见证 lane 的网格变量求值；tile 变量直接换成地址
                 body.seg = k
-                lane_text = body.invariant(text, state, views=False)
+                lane_text = body.invariant(node, state, views=False)
                 for combo in itertools.product(*(range(n) for n in sizes)):
                     subst_lanes = {lane: str(c) for lane, c in zip(lanes, combo)}
                     lane_concl = _substitute(lane_text, subst_lanes)
@@ -371,7 +371,7 @@ def lift_barrier_invariants(ctx, body) -> list:
                         for a in own:
                             c = _substitute(offset_text(a), subst_lanes)
                             goal = _substitute(
-                                body.invariant(text, state, views=False, offsets={id(call): c}),
+                                body.invariant(node, state, views=False, offsets={id(call): c}),
                                 subst_lanes)
                             # 有范围形式时，下一段的前提是"地址在声明范围内 ==> 不变式"（块内覆盖性
                             # 保证这个范围里的地址确实被这个 lane 写到）；否则直接用逐 lane 的结论

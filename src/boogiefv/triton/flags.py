@@ -104,8 +104,10 @@ def lift_release(ctx, body, a, text, j):
     def offset_text(s):
         return _substitute(s.offset, expanded)
 
+    # 整行只解析一次：invariant() 收到的是同一棵语法树，offsets / peers 才能按 read 调用的节点对上
+    node = _parse_expr(text)
     lifted = {}
-    for call in ast.walk(_parse_expr(text)):
+    for call in ast.walk(node):
         if not (isinstance(call, ast.Call) and _func_name(call.func) == "read"):
             continue
         ptr, offset = call.args[0], call.args[1]
@@ -121,7 +123,7 @@ def lift_release(ctx, body, a, text, j):
     if not lifted:
         raise TritonError("release: 要说明置位之前本 lane 写的内容（read 的指针在本 lane 置位之前被写过）")
     lanes, sizes = _lane_axes(ctx)
-    lane_text = body.invariant(text, state, views=False)
+    lane_text = body.invariant(node, state, views=False)
     items = []
     for combo in itertools.product(*(range(n) for n in sizes)):
         subst = {lane: str(c) for lane, c in zip(lanes, combo)}
@@ -129,7 +131,7 @@ def lift_release(ctx, body, a, text, j):
         for ptr, (call, own) in sorted(lifted.items()):
             for s in own:
                 coord = _substitute(offset_text(s), subst)
-                goal = _substitute(body.invariant(text, state, views=False, offsets={id(call): coord}),
+                goal = _substitute(body.invariant(node, state, views=False, offsets={id(call): coord}),
                                    subst)
                 items.append({"lane": lane_concl, "goal": goal, "lanes": subst,
                               "guard": _substitute(_lane_guard(ctx, body, state, s), subst)})

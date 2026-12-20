@@ -126,7 +126,7 @@ def build_side_conditions(ctx, inl_paths, graph, lifted=None, waits=(), releases
                                     if v.startswith("__pid")),
         exists=", ".join(f"{v}: int" for v in grid_names),
         flags=set().union(*(path.flag_ptrs for path in inl_paths)),
-        ra=_release_acquire(inl_paths, waits, releases),
+        ra=_release_acquire(ctx, inl_paths, waits, releases),
         locks=set(ctx.locks))
     procedures, line_maps, labels = [], {}, {}
     _disjoint(env, procedures, line_maps, labels)
@@ -145,18 +145,22 @@ def build_side_conditions(ctx, inl_paths, graph, lifted=None, waits=(), releases
     return procedures, line_maps, labels
 
 
-def _release_acquire(inl_paths, waits, releases):
+def _release_acquire(ctx, inl_paths, waits, releases):
     """被"置位 → 等待"隔开的访存对：置位方在置位之前、等待方在等待之后的那些。
 
     这两个 lane 构成配对时（置位地址就是等待地址、置位方排名更小），置位之前的访存发生在等待
     之后的访存之前，不要求地址不同；不构成配对时照常要求。置位方和等待方可以走不同的分支
-    路径，所以每条路径上的置位都算（各路径上同一条语句是不同的访存记录）。
+    路径，所以每条路径上的置位都算（各路径上同一条语句是不同的访存记录）；等待同理：同一个
+    等待在几条路径上各有一个记录对象。
+
+    只在有 release: 行时才算数：那时入口检查保证标志在入口时还没被置位，等待只能由内核里
+    的置位满足。没有 release: 行时等待可能在入口时就退出，置位之前的写入未必发生在等待之后。
     """
     out = {}
-    for w in waits:
-        for path_w in inl_paths:
-            if not any(x is w for x in path_w.waits):
-                continue
+    if not ctx.spec["release"]:
+        return out
+    for path_w in inl_paths:
+        for w in path_w.waits:
             for path_r in inl_paths:
                 for pos, a in enumerate(path_r.accesses):
                     if a.ptr != w.ptr or a.kind not in ("store", "atomic") or not _releases_value(w, a):
