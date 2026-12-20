@@ -21,6 +21,19 @@ class Access:
     value: str = ""             # 写入的值（原子加用），内联文本
     seg: int = 0                # 第几段（barrier 之间的代码是同一段，tl.debug_barrier 之后加一）
     op: str = ""                # 原子操作的名字（add / max / min）；非原子操作为空
+    in_loop: bool = False       # 这次写入是否在 for 循环里
+
+
+@dataclass
+class Wait:
+    """一次自旋等待：while tl.load(ptr + off) == value: pass（或 !=）。"""
+    ptr: str
+    index: str            # 绝对地址表达式（Boogie++ 文本）
+    offset: str           # 相对指针的偏移
+    op: str               # 循环条件里的比较："==" 或 "!="
+    value: int            # 循环条件里的整数常量
+    line: int = 0
+    path: tuple = ()      # 到达这次等待要经过的分支条件
 
 
 @dataclass

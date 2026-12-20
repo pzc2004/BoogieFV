@@ -5,6 +5,7 @@ from .model import MATH_FUNCS
 from .model import Access
 from .model import SUM_NAMES
 from .model import TritonError
+from .syntax import _as_sum
 from .syntax import _broadcast
 from .syntax import _func_name
 from .syntax import _substitute
@@ -38,6 +39,7 @@ class Builtins:
 
     def pointer_expr(self, node):
         """把 p + off1 + off2 ... 形式的指针表达式拆成 (指针参数, 绝对地址文本, 形状)。"""
+        node = _as_sum(node)
         terms = []
 
         def collect(n):

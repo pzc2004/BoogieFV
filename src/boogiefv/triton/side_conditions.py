@@ -6,8 +6,10 @@
 
 import re
 from dataclasses import dataclass
+from .flags import _int_literal
 from .model import TritonError
-from .syntax import _all_lines, _linear_offset, _parse_expr, _rename, _substitute, _tile_offset
+from .syntax import (_affine_offset, _all_lines, _linear_offset, _parse_expr, _rename,
+                     _substitute, _tile_offset)
 
 
 @dataclass
@@ -24,6 +26,7 @@ class SideEnv:
     differ: str                 # 两份网格变量不全相同
     programs_differ: str        # 两份程序号不同
     exists: str                 # 存在量词的绑定变量
+    flags: set                  # 标志指针：只用于自旋等待与置位，不参与地址互不相同的旁条件
 
     def ranges(self, suffix):
         grid = self.ctx.grid
@@ -74,13 +77,14 @@ class SideEnv:
 SCOPE_TEXT = {"lanes": "在不同的 lane 之间", "programs": "仅在不同程序之间"}
 
 
-def build_side_conditions(ctx, inl_paths, graph, lifted=None):
+def build_side_conditions(ctx, inl_paths, graph, lifted=None, waits=(), releases=()):
     """为内核生成全部旁条件，返回 (过程列表, {过程名: 行号映射}, {过程名: 这条旁条件检查什么})。
 
     graph 是并发层建的先后顺序图：不重叠与读写独立只为图上无序的访问对生成（图上有先后的
     两个访问，比如同一个程序里隔着 barrier 的两个访问，不会同时发生）。lifted 是 barrier
     不变式抬升用到的指针（见 concurrency.lift_barrier_invariants）：每个指针在那一段里要
-    单独证一遍块内覆盖性。
+    单独证一遍块内覆盖性。waits / releases 是 flags.check_flags 给出的自旋等待与置位：标志
+    指针的访问不参与不重叠、覆盖性与读写独立，由 _deadlock 的死锁检查覆盖。
     """
     inl = inl_paths[0]
     # 旁条件的前提：内核自己的假设，加上 disjoint: 声明的区间不重叠。
@@ -117,11 +121,13 @@ def build_side_conditions(ctx, inl_paths, graph, lifted=None):
         differ=" || ".join(f"{v}_1 != {v}_2" for v in grid_names),
         programs_differ=" || ".join(f"{v}_1 != {v}_2" for v in grid_names
                                     if v.startswith("__pid")),
-        exists=", ".join(f"{v}: int" for v in grid_names))
+        exists=", ".join(f"{v}: int" for v in grid_names),
+        flags=set().union(*(path.flag_ptrs for path in inl_paths)))
     procedures, line_maps, labels = [], {}, {}
     _disjoint(env, procedures, line_maps, labels)
     _coverage(env, procedures, line_maps, env.inl_stores, labels)
     _independence(env, procedures, line_maps, labels)
+    _deadlock(env, waits, releases, procedures, line_maps, labels)
     for info in lifted or []:
         j = info["barrier"]
         prefix = f"_seg{info['seg']}" if j == info["seg"] else f"_barrier{j}"
@@ -153,6 +159,8 @@ def _disjoint(env, procedures, line_maps, labels):
     kernel, grid_names = env.ctx.kernel, list(env.ctx.grid)
     for k, a in enumerate(env.inl_stores, 1):
         for k2, b in enumerate(env.inl_stores, 1):
+            if a.ptr in env.flags or b.ptr in env.flags:
+                continue   # 标志指针：等待与置位由死锁检查覆盖
             ea, eb = env.graph.event_of(a), env.graph.event_of(b)
             scope = env.graph.conflict_scope(ea, eb)
             if scope is None:
@@ -185,6 +193,8 @@ def _coverage(env, procedures, line_maps, stores, labels):
     for k, a in enumerate(stores, 1):
         groups.setdefault(a.ptr, []).append((k, a))
     for ptr, group in groups.items():
+        if ptr in env.flags:
+            continue   # 标志指针：只写其中一部分地址（每个 lane 等的那个），不要求写满
         k0, first = group[0]
         name = f"{kernel.name}_cover_{k0}"
         shifted, forms = False, None
@@ -350,6 +360,70 @@ def _coverage_with_witness(env, head, req, ptr, addr, free, hints, group):
     return lines
 
 
+def _deadlock(env, waits, releases, procedures, line_maps, labels):
+    """死锁检查：每个等待标志的 lane，都有一个排名更小的 lane 先把它等的地址置成能退出等待的值。
+
+    排名是 程序号 * 块长 + lane 下标。对每个等待、每个候选置位，按置位地址的形式取一个见证
+    lane（解"置位地址 == 等待地址"这个方程），证明：见证 lane 在范围内、确实执行那次置位、
+    写的地址就是等待的地址（方程有整数解）、写的值能退出等待、排名更小；或者入口时标志的
+    值已经能退出等待。
+
+    有了这条，按排名做良基归纳：排名最小的 lane 不等待（或入口时标志已满足），每个等待的
+    lane 等的都是一个已经能跑完的 lane，所以所有 lane 都能跑完，不存在死锁。逐 lane 过程里
+    等待之后标志的值按"满足退出条件"处理（statements._stmt_while）。
+    """
+    ctx = env.ctx
+    kernel, block = ctx.kernel, str(ctx.grid["__lane0"])
+    # 入口时的内存：没有 barrier 的内核里就是 mem__old（规约的前条件读的是它）
+    entry_decl = "" if "mem__old" in env.side_scalars else ", mem__old: [int]int"
+    for k, w in enumerate(waits, 1):
+        aw, bw, cw = _affine_offset(w.offset)
+        name = f"{kernel.name}_wait_{k}"
+        exit_on_entry = f"mem__old[{w.index}]" + (f" != {w.value}" if w.op == "==" else f" == {w.value}")
+        decls, setup, candidates = [], [], []
+        for j, (a, (ar, br, cr)) in enumerate(releases, 1):
+            if a.ptr != w.ptr:
+                continue
+            v = _int_literal(a.value)
+            if (w.op == "==" and v == w.value) or (w.op == "!=" and v != w.value):
+                continue   # 这个值退不出等待
+            r0, r1 = f"__wr{k}_{j}p", f"__wr{k}_{j}l"
+            decls += [f"  var {r0}: int;", f"  var {r1}: int;"]
+            # 见证 lane 的置位地址 a_r * 程序号 + b_r * lane 下标 要等于的数
+            need = f"(({aw} * __pid0) + ({bw} * __lane0) + {cw - cr})"
+            if br == 0 and ar > 0:
+                setup += [f"  {r1} := __lane0;", f"  {r0} := {need} div {ar};"]
+                exact = f"({ar} * {r0}) == {need}"
+            elif br == 0 and ar < 0:
+                setup += [f"  {r1} := __lane0;", f"  {r0} := (0 - {need}) div {-ar};"]
+                exact = f"({ar} * {r0}) == {need}"
+            elif br == 1 and ar > 0:
+                setup += [f"  {r0} := {need} div {ar};", f"  {r1} := {need} mod {ar};"]
+                exact = f"(({ar} * {r0}) + {r1}) == {need}"
+            elif br == 1 and ar == 0:
+                setup += [f"  {r0} := __pid0;", f"  {r1} := {need};"]
+                exact = "true"
+            else:   # 所有 lane 置同一个地址
+                setup += [f"  {r0} := __pid0;", f"  {r1} := __lane0;"]
+                exact = f"{need} == 0"
+            guard = _substitute(env.guard(a, ""), {"__pid0": r0, "__lane0": r1})
+            in_range = f"0 <= {r0} && {r0} < n_programs0 && 0 <= {r1} && {r1} < {block}"
+            rank = f"(({r0} * {block}) + {r1}) < ((__pid0 * {block}) + __lane0)"
+            candidates.append(f"({exact} && {in_range} && ({guard}) && {rank})")
+        lines = [f"procedure {name}({env.side_scalars}{entry_decl}, __pid0: int, __lane0: int)",
+                 f"  requires {env.ranges('')};"]
+        lines += [f"  requires {c};" for c in env.side_hyps + env.lane_facts("")]
+        lines += [f"  requires ({cond});" for cond in w.path]
+        lines += ["{"] + decls + setup
+        lines.append(f"  assert {' || '.join([exit_on_entry] + candidates)};")
+        lines.append("}")
+        text = "\n".join(lines)
+        procedures.append((name, text))
+        line_maps[name] = _all_lines(text, w.line)
+        labels[name] = (f"死锁检查：第 {w.line} 行等待 {w.ptr} 的 lane 有一个排名更小的 lane 先把它等的"
+                        f"地址置成能退出等待的值（没有就永远等不到）")
+
+
 def _independence(env, procedures, line_maps, labels):
     """读写独立：其他 lane（可能走另一条路径、写到另一个指针）的写入不能命中本 lane 的读取。
 
@@ -361,6 +435,8 @@ def _independence(env, procedures, line_maps, labels):
         for k, a in enumerate(env.inl_stores, 1):
             if l.kind == "atomic" and a.kind == "atomic":
                 continue
+            if l.ptr in env.flags or a.ptr in env.flags:
+                continue   # 标志指针：等待与置位由死锁检查覆盖
             el, ea = env.graph.event_of(l), env.graph.event_of(a)
             scope = env.graph.conflict_scope(el, ea)
             if scope is None:

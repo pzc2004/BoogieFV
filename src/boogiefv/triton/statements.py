@@ -5,6 +5,7 @@ import re
 from .model import Access
 from .model import BIN_OPS
 from .model import TritonError
+from .model import Wait
 from .syntax import _assigned_names
 from .syntax import _broadcast
 from .syntax import _func_name
@@ -107,6 +108,8 @@ class Statements:
             support = self.expr_support(value, value_node)
         acc = Access("store", ptr, index, mask, self.src_line,
                      tuple(self.path_conds), offset, frozenset(support), seg=self.seg)
+        acc.value = value
+        acc.in_loop = bool(self.loop_names or self.loop_vars)
         support |= self.access_support(acc)
         acc.support = frozenset(support)
         self.accesses.append(acc)
@@ -257,6 +260,8 @@ class Statements:
             return self._stmt_augassign(node)
         if isinstance(node, ast.For):
             return self._stmt_for(node)
+        if isinstance(node, ast.While):
+            return self._stmt_while(node)
         if isinstance(node, ast.If):
             return self._stmt_if(node)
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
@@ -348,6 +353,55 @@ class Statements:
         self.src_line = node.lineno
         self.emit(f"  {var} := {var} + {step};")
         self.emit("}")
+
+    @staticmethod
+    def _wait_value(node):
+        """等待条件里的整数常量（字面量、负号）；不是就返回 None。"""
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+                and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            inner = Statements._wait_value(node.operand)
+            return None if inner is None else (-inner if isinstance(node.op, ast.USub) else inner)
+        return None
+
+    def _stmt_while(self, node):
+        """while tl.load(指针 + 偏移) == 常量: pass —— 自旋等待标志（见 wait）。"""
+        if self.freeze_at_load:
+            self.frozen = True   # 等待也是读内存：规约的前条件只能引用它之前定义的变量
+            return
+        if node.orelse or any(not isinstance(stmt, ast.Pass) for stmt in node.body):
+            raise TritonError("while 循环目前只支持自旋等待：while tl.load(指针 + 偏移) == 常量: pass")
+        test = node.test
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+                and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
+            raise TritonError("自旋等待的条件只支持 tl.load(...) == 常量 和 tl.load(...) != 常量")
+        call, const_node = test.left, test.comparators[0]
+        if not (isinstance(call, ast.Call) and _func_name(call.func) == "tl.load"
+                and len(call.args) == 1 and not call.keywords):
+            raise TritonError("自旋等待的条件只支持 tl.load(指针 + 偏移) 与整数常量比较（不带掩码）")
+        const = Statements._wait_value(const_node)
+        if const is None:
+            raise TritonError("自旋等待比较的值必须是整数常量")
+        if self.loop_names or self.loop_vars:
+            raise TritonError("自旋等待不能写在 for 循环里")
+        for text in self.branch_conds:
+            if not self.uniform(text, lanes=True):
+                raise TritonError("自旋等待所在分支的条件不能依赖读进来的值")
+        ptr, index, _shape, offset = self.pointer_expr(call.args[0])
+        if self.dtypes.get(ptr) == "f32":
+            raise TritonError(f"标志指针 {ptr} 不能是 f32")
+        op = "==" if isinstance(test.ops[0], ast.Eq) else "!="
+        self.waits.append(Wait(ptr, index, offset, op, const, self.src_line,
+                               tuple(self.path_conds)))
+        self.flag_ptrs.add(ptr)
+        if self.inline:
+            return
+        # 逐 lane 过程里不展开自旋：等待之后标志的取值满足退出条件（死锁检查保证这个 lane
+        # 确实等得到，见 side_conditions._deadlock）
+        self.bounds_assert(ptr, index, None)
+        exit_text = f"{self.mem(ptr)}[{index}]" + (f" != {const}" if op == "==" else f" == {const}")
+        self.emit(f"assume {exit_text};")
 
     def _stmt_if(self, node):
         """if：逐 lane 过程里翻译成 if / else；内联重放时按 decisions 走其中一条路径。"""

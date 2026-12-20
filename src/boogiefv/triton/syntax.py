@@ -316,6 +316,64 @@ def _linear_offset(expr: str):
     return int(pid_name[-1]), int(lanes[0][-1]), block, const
 
 
+def _affine_offset(expr: str):
+    """把偏移表达式拆成 (程序号系数, lane 系数, 常数项)：a * __pid0 + b * __lane0 + c。
+
+    只认一维 grid（__pid0 / __lane0），系数是整数常量；出现别的名字、div、mod 或变量乘变量时
+    返回 None。标志指针的地址用它判断能不能自动取到"置位它的那个 lane"。
+    """
+    from ..ast_nodes import BinOp, Num, Var
+    from ..boogie_parser import BoogieParser
+    from ..parser import ParseError
+    try:
+        node = BoogieParser(expr).parse_aexpr()
+    except ParseError:
+        return None
+
+    def linear(n):
+        """(变量系数, 常数项)；不是整数线性形式时返回 None。"""
+        if isinstance(n, Num):
+            return {}, n.value
+        if isinstance(n, Var):
+            return {n.name: 1}, 0
+        if isinstance(n, BinOp):
+            left, right = linear(n.left), linear(n.right)
+            if left is None or right is None:
+                return None
+            (lv, lc), (rv, rc) = left, right
+            if n.op == "+":
+                return {**lv, **{k: lv.get(k, 0) + v for k, v in rv.items()}}, lc + rc
+            if n.op == "-":
+                return {**lv, **{k: lv.get(k, 0) - v for k, v in rv.items()}}, lc - rc
+            if n.op == "*":
+                if not lv:
+                    return {k: v * lc for k, v in rv.items()}, rc * lc
+                if not rv:
+                    return {k: v * rc for k, v in lv.items()}, lc * rc
+        return None
+
+    result = linear(node)
+    if result is None:
+        return None
+    coeffs, const = result
+    if not set(coeffs) <= {"__pid0", "__lane0"}:
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in coeffs.values()) \
+            or isinstance(const, bool) or not isinstance(const, int):
+        return None
+    return coeffs.get("__pid0", 0), coeffs.get("__lane0", 0), const
+
+
+def _as_sum(node):
+    """把 a - b 改写成 a + (-b)：指针表达式 <指针> + 偏移 - 常数 也能按"多项相加"拆开。"""
+    if isinstance(node, ast.BinOp):
+        left, right = _as_sum(node.left), _as_sum(node.right)
+        if isinstance(node.op, ast.Sub):
+            return ast.BinOp(left=left, op=ast.Add(), right=ast.UnaryOp(op=ast.USub(), operand=right))
+        return ast.BinOp(left=left, op=node.op, right=right)
+    return node
+
+
 def _substitute(expr: str, mapping: dict) -> str:
     for name, replacement in mapping.items():
         expr = re.sub(r"\b" + re.escape(name) + r"\b", replacement, expr)

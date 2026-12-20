@@ -17,6 +17,7 @@ from ..vcgen import VC
 from ..verify import Report, verify_source
 from .atomic import _atomic_procedure, _check_atomic_functional, _is_atomic_balance
 from .context import kernel_context, probe_grid
+from .flags import check_flags
 from .model import OVERFLOW_RANGES, SUM_DECLS, TritonError, TritonProgram
 from .replay import _failed_assert
 from .side_conditions import build_side_conditions
@@ -135,6 +136,7 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     probe = probe_grid(ctx)
     lane, stores = _build_lane(ctx, probe)
     inl_paths = _replay_paths(ctx)
+    waits, releases = check_flags(ctx, inl_paths)
     graph = Graph.build(inl_paths, spec["barrier"])
     lane_name = f"{kernel.name}_lane"
     procedures = [(lane_name, lane.text)]
@@ -143,7 +145,8 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
         atomic_name, atomic_text, atomic_line = _build_atomic(ctx, lane, inl_paths)
         procedures.append((atomic_name, atomic_text))
         line_maps[atomic_name] = _all_lines(atomic_text, atomic_line)
-    side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted)
+    side_procedures, side_lines, labels = build_side_conditions(ctx, inl_paths, graph, lane.lifted,
+                                                               waits, releases)
     procedures += side_procedures
     line_maps.update(side_lines)
     for name, text, line in lane.lifting or []:
@@ -156,11 +159,18 @@ def _translate_kernel(kernel, spec: dict, overflow: str = None) -> TritonProgram
     pairs = graph.race_obligations()
     notes.insert(0, f"数据竞争分析：先后顺序图有 {len(graph.events)} 个访存节点、{len(graph.edges)} 条边"
                     f"（程序顺序与 block 级同步）；图上无序的冲突访问对 {len(pairs)} 对，逐对生成"
-                    f"地址互不相同的证明义务；同种原子操作之间的命中不算冲突。")
+                    f"地址互不相同的证明义务；同种原子操作之间的命中不算冲突。"
+                    + ("标志指针的访问不在其中。" if lane.body.flag_ptrs else ""))
+    if waits:
+        notes.append("自旋等待（while tl.load(标志) == 常量: pass）：死锁检查证明每个等待标志的 lane 都有"
+                     "一个排名更小的 lane 先把它等的地址置成能退出等待的值，所以不存在死锁；标志指针的"
+                     "访问不参与地址互不相同的旁条件。通过标志传递的数据不在验证范围内：等待之后读别的"
+                     " lane 写过的地址，仍按与它无序处理。")
     store_line = stores[0].line if stores else 0
     return TritonProgram(kernel.name, procedures, notes, spec, lines=line_maps, trace=lane.body.trace,
                          store_line=store_line, overflow=ctx.overflow,
-                         reads={a.ptr for a in lane.body.accesses if a.kind in ("load", "atomic")},
+                         reads={a.ptr for a in lane.body.accesses if a.kind in ("load", "atomic")}
+                         | lane.body.flag_ptrs,
                          writes={a.ptr for a in lane.body.accesses if a.kind in ("store", "atomic")},
                          traces={lane_name: lane.body.trace}, store_lines={lane_name: store_line},
                          overflows={lane_name: ctx.overflow}, grids={lane_name: dict(ctx.grid)},

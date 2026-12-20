@@ -71,6 +71,8 @@ class Translator(Expressions, Builtins, Statements):
         self.loop_loads = set()   # 循环体里读取过的指针
         self.grid = {}        # 网格变量名 -> 上界文本（__pid{k} / __lane{k}）
         self.accesses = []    # 访存记录
+        self.waits = []       # 自旋等待记录（Wait）
+        self.flag_ptrs = set()   # 被自旋等待读过的指针：标志指针，只用于等待与置位
         # ---- barrier 分段 ----
         self.seg = 0                           # 当前是第几段
         self.nested = 0                        # 所处的分支 / 循环层数（barrier 只能在内核体顶层）
@@ -193,10 +195,12 @@ class Translator(Expressions, Builtins, Statements):
     def identifiers(text) -> set:
         return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
 
-    def uniform(self, text: str) -> bool:
+    def uniform(self, text: str, lanes: bool = False) -> bool:
         """表达式在同一个程序的所有 lane 上是不是同一个值：不依赖 lane 下标，也不依赖读进来的值。
 
         分支或循环里的 barrier 靠这一点：同一个程序的所有 lane 走过的 barrier 序列相同。
+        lanes=True 时允许依赖 lane 下标（自旋等待可以写在与 lane 有关的分支里：哪个 lane 等
+        哪个标志由死锁检查逐个 lane 核对）。
         """
         names = self.identifiers(text)
         seen = set()
@@ -206,14 +210,16 @@ class Translator(Expressions, Builtins, Statements):
                 continue
             seen.add(name)
             if name.startswith("__lane"):
+                if lanes:
+                    continue
                 return False
             if name in self.loop_vars or name in ("true", "false"):
                 continue
             if name in self.params or name in self.consts or name in self.grid \
                     or name.startswith("__pid") or name.startswith("n_programs"):
                 continue
-            if name in self.nonuniform:
-                return False
+            if name in self.nonuniform and not lanes:
+                return False   # lanes=True 时不查这个集合：它也装着只依赖 lane 下标的名字
             entry = self.env.get(name) if self.inline else self.defs.get(name)
             if entry is None or not isinstance(entry[0], str):
                 return False
