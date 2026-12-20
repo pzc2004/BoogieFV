@@ -117,6 +117,47 @@ class TestDeadlock(unittest.TestCase):
         self.assertNotIn("while", lane)
 
 
+def cover_source():
+    """覆盖性检查走存在量词形式（out_ptr 写了两次、偏移带平移），入口时标志还没置位。"""
+    return ("import triton\nimport triton.language as tl\n\n\n"
+            "@triton.jit\n"
+            "def cover_kernel(flag_ptr, x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):\n"
+            '    """triton-fv\n'
+            "    const: BLOCK = 4\n"
+            "    size: flag_ptr = 64\n"
+            "    size: x_ptr = n_elements\n"
+            "    size: out_ptr = 2 * n_elements\n"
+            "    disjoint: flag_ptr x_ptr out_ptr\n"
+            "    disjoint: flag_ptr out_ptr\n"
+            "    assumes: n_elements >= 0\n"
+            "    assumes: n_elements <= n_programs0 * 4\n"
+            "    assumes: n_programs0 <= 16\n"
+            "    requires: read(flag_ptr, 0) == 0\n"
+            '    """\n'
+            "    pid = tl.program_id(axis=0)\n"
+            "    offsets = pid * BLOCK + tl.arange(0, BLOCK)\n"
+            "    mask = offsets < n_elements\n"
+            "    if pid > 0:\n"
+            "        while tl.load(flag_ptr + pid - 1) == 0:\n            pass\n"
+            "    x = tl.load(x_ptr + offsets, mask=mask)\n"
+            "    tl.store(out_ptr + offsets, x * 2, mask=mask)\n"
+            "    tl.store(out_ptr + offsets + n_elements, x * 3, mask=mask)\n"
+            "    tl.store(flag_ptr + pid, 1)\n")
+
+
+class TestCoverage(unittest.TestCase):
+    def test_precondition_on_memory_is_a_hypothesis_not_a_witness_condition(self):
+        """requires: 说的是入口时的内存满足什么（整个内核的前提），不是见证 lane 自己的条件。"""
+        report, _ = verify_triton(cover_source())
+        self.assertEqual(report.status, "PASS", failed(report))
+
+    def test_without_the_precondition_the_flag_may_be_set_at_entry(self):
+        # 没有 requires: 时入口检查不成立，wait 可能在入口时就退出：死锁检查只要求"有人置位"
+        source = cover_source().replace("    requires: read(flag_ptr, 0) == 0\n", "")
+        report, _ = verify_triton(source)
+        self.assertEqual(report.status, "PASS", failed(report))
+
+
 class TestFlagForms(unittest.TestCase):
     def assertRejected(self, source, fragment):
         with self.assertRaises(TritonError) as caught:

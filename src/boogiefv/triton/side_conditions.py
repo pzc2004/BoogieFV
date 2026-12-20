@@ -287,13 +287,13 @@ def _coverage(env, procedures, line_maps, stores, labels):
         elif all(hint is not None for hint in hints.values()):
             lines = _coverage_with_witness(env, head, req, ptr, addr, free, hints, group)
         else:
-            # 存在量词形式：内核的前条件对范围内每个 (pid, lane) 都成立，并进量词里
-            facts = " && ".join(f"({r})" for r in ctx.requires) or "true"
+            # 存在量词形式：内核的前条件对范围内每个 (pid, lane) 都成立，作为过程的前提
+            # （量词），见证 lane 只需要满足范围与写入条件
+            facts = [f"forall {env.exists} :: ({env.ranges('')}) ==> ({r})" for r in ctx.requires]
             goals = " || ".join(f"(({env.guard(a, '')}) && {a.index} == {ptr} + ({addr}))"
                                 for _, a in group)
-            lines = [head] + req + [f"  requires {c};" for c in env.side_hyps]
-            lines.append(f"  ensures exists {env.exists} ::"
-                         f" ({env.ranges('')} && ({facts}) && ({goals}));")
+            lines = [head] + req + [f"  requires {c};" for c in env.side_hyps + facts]
+            lines.append(f"  ensures exists {env.exists} :: ({env.ranges('')} && ({goals}));")
             lines.append("{ }")
         procedures.append((name, "\n".join(lines)))
         line_maps[name] = _all_lines("\n".join(lines), first.line)
