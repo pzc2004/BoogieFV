@@ -23,7 +23,7 @@
  * @deepseek-ai/*），这个链接不入库。
  */
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -33,7 +33,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
-import { type GateState, explainSpecLine, isLocked, loadState, lockPath, next, removeLock, saveState, specLines } from './gate.ts'
+import { type GateState, explainSpecLine, hasUntrustedLock, loadState, lockedVersion, next, removeLock, saveState, signLock, specLines } from './gate.ts'
 import { findSpecFiles } from './panel.ts'
 
 export const name = 'boogiefv-tool'
@@ -159,6 +159,30 @@ export function apply(ctx: Context, config: Config) {
     seen.add(file)
   }
   const sessionOf = (agent: unknown) => String((agent as { id?: unknown } | undefined)?.id ?? '')
+  // ---- 本进程里的权威状态 ----
+  // 锁文件和状态文件模型用 bash 就能改写、删掉，所以磁盘上的只是给人看的记录：状态和"锁住的是哪个
+  // 规约版本"在内存里各存一份，文件里带本进程随机密钥的签名。模型改写或删掉文件不影响这里的结论；
+  // 进程重启后密钥没了，签名核对不了的锁当作没锁，要人重新确认。
+  const sessionKey = randomBytes(32)
+  const memState = new Map<string, GateState>()
+  const memLock = new Map<string, string>()      // 文件 -> 人锁定时的规约版本
+  const memWarnings = new Map<string, { at: string; warnings: Array<{ description: string; line?: number }> }>()
+  const getState = (file: string) => memState.get(file) ?? loadState(file, sessionKey)
+  const setState = (file: string, state: GateState) => {
+    memState.set(file, state)
+    saveState(file, state, sessionKey)
+  }
+  const getLocked = (file: string) => memLock.get(file) ?? lockedVersion(file, sessionKey)
+  const isLocked = (file: string) => getLocked(file) !== ''
+  const rememberWarnings = (file: string, result: Record<string, any>) => {
+    if (Array.isArray(result.warnings)) memWarnings.set(file, { at: new Date().toISOString(), warnings: result.warnings })
+  }
+  const warningLines = (file: string) => {
+    const entry = memWarnings.get(file)
+    if (!entry?.warnings.length) return []
+    return [`规约空洞（${entry.warnings.length} 处，${entry.at.slice(11, 19)} 检查）：`,
+      ...entry.warnings.map((w) => `  - ${w.description}${w.line ? `，第 ${w.line} 行` : ''}`)]
+  }
   // 面板是 dsh 右侧栏里的标签页（浏览器端在 panel-client.js），这里只提供它读的数据接口
   let panelAvailable = false
   const PANEL_HINT = '面板在 dsh 的右侧栏里：打开右侧栏，在 Start 页点“BoogieFV 闸门”。'
@@ -183,10 +207,13 @@ export function apply(ctx: Context, config: Config) {
     })
   })
 
-  /** 跑一遍验证器，返回 (退出码, 解析后的 JSON)。退出码 3 是规约与锁不一致。 */
-  const runVerifier = async (file: string, frontend: string, timeoutMs: number | undefined, signal: AbortSignal) => {
+  /** 跑一遍验证器，返回 (退出码, 解析后的 JSON)。退出码 3 是规约与锁不一致。
+   *  expect 是本进程里记的"锁住的规约版本"：交给验证器自己核对，不让它去读磁盘上的锁文件。 */
+  const runVerifier = async (file: string, frontend: string, timeoutMs: number | undefined, signal: AbortSignal,
+                             expect?: string) => {
     const argv = ['-m', 'boogiefv', '--json']
     if (frontend !== 'boogie') argv.push(`--${frontend}`)
+    if (expect !== undefined) argv.push('--expect', expect)
     argv.push(file)
     if (timeoutMs !== undefined) argv.push(String(timeoutMs))
     const run = await runPython(argv, signal)
@@ -250,11 +277,12 @@ export function apply(ctx: Context, config: Config) {
       touch(session, file)
       const source = readSource(file)
       const frontend = pickFrontend(file, args.frontend, source)
-      const current = loadState(file)
+      const current = getState(file)
       if (current.state === 'stopped') {
         return withGate(current, { status: 'STOPPED', reason: current.reason, message: STOPPED_MESSAGE })
       }
-      if (!isLocked(file)) {
+      const locked = getLocked(file)
+      if (locked === '') {
         pending.set(session, file)
         seen.add(file)
         return withGate(current, {
@@ -264,10 +292,11 @@ export function apply(ctx: Context, config: Config) {
           message: '规约还没有人确认：请把规约行给人看，由人敲 /boogiefv-lock 锁定之后再验证。',
         })
       }
-      const { exitCode, result } = await runVerifier(file, frontend, args.timeoutMs, exec.signal)
-      if (exitCode === 3) {
+      const { exitCode, result } = await runVerifier(file, frontend, args.timeoutMs, exec.signal, locked)
+      rememberWarnings(file, result)
+      if (exitCode === 3 || (typeof result.spec_version === 'string' && result.spec_version !== locked)) {
         const state = next(current, { kind: 'spec_changed' }, config.maxFailures)
-        saveState(file, state)
+        setState(file, state)
         return withGate(state, {
           status: 'SPEC_CHANGED',
           message: 'docstring 里的规约行被改过，与锁不一致。停下来，请人重新确认规约并 /boogiefv-lock。',
@@ -277,7 +306,7 @@ export function apply(ctx: Context, config: Config) {
         return withGate(current, { status: 'ERROR', exitCode, result })
       }
       const state = next(current, { kind: result.status === 'PASS' ? 'verified' : 'failed' }, config.maxFailures)
-      saveState(file, state)
+      setState(file, state)
       return withGate(state, { status: result.status, exitCode, result })
     },
   }))
@@ -297,30 +326,33 @@ export function apply(ctx: Context, config: Config) {
       const file = checkPath(args.path)
       touch(sessionOf(exec.agent), file)
       const frontend = pickFrontend(file, args.frontend, readSource(file))
-      const current = loadState(file)
+      const current = getState(file)
       if (current.state === 'stopped') {
         return withGate(current, { status: 'NOT_DELIVERABLE', reason: `已经停下来等人：${current.reason}` })
       }
-      if (!isLocked(file)) {
+      const locked = getLocked(file)
+      if (locked === '') {
         return withGate(current, { status: 'NOT_DELIVERABLE', reason: '规约没有锁定' })
       }
-      const { exitCode, result } = await runVerifier(file, frontend, undefined, exec.signal)
+      const { exitCode, result } = await runVerifier(file, frontend, undefined, exec.signal, locked)
+      rememberWarnings(file, result)
       if (isToolProblem(result)) {
         return withGate(current, { status: 'NOT_DELIVERABLE', reason: `验证器自身出错（${result.kind}）：${result.error}`, result })
       }
-      if (exitCode !== 0 || result.status !== 'PASS') {
-        const state = exitCode === 3
+      const changed = exitCode === 3 || (typeof result.spec_version === 'string' && result.spec_version !== locked)
+      if (changed || exitCode !== 0 || result.status !== 'PASS') {
+        const state = changed
           ? next(current, { kind: 'spec_changed' }, config.maxFailures)
           : next(current, { kind: 'failed' }, config.maxFailures)
-        saveState(file, state)
+        setState(file, state)
         return withGate(state, {
           status: 'NOT_DELIVERABLE',
-          reason: exitCode === 3 ? '规约与锁不一致' : `验证没有通过（${result.status}）`,
+          reason: changed ? '规约与锁不一致' : `验证没有通过（${result.status}）`,
           result,
         })
       }
       const state = next(next(current, { kind: 'verified' }, config.maxFailures), { kind: 'delivered' }, config.maxFailures)
-      saveState(file, state)
+      setState(file, state)
       return withGate(state, { status: 'DELIVERED', spec_version: result.spec_version })
     },
   }))
@@ -340,18 +372,19 @@ export function apply(ctx: Context, config: Config) {
       const file = checkPath(args.path)
       touch(sessionOf(exec.agent), file)
       if (!args.reason?.trim()) throw new ToolArgsError(['reason 不能为空：写清为什么停下来'])
-      const state = next(loadState(file), { kind: 'stopped', reason: args.reason.trim() }, config.maxFailures)
-      saveState(file, state)
+      const state = next(getState(file), { kind: 'stopped', reason: args.reason.trim() }, config.maxFailures)
+      setState(file, state)
       return withGate(state, { status: 'STOPPED', reason: state.reason })
     },
   }))
 
   // ---- 命令：只有人能敲 ----
   const parseCommand = (rawInput: string, fallback: string | undefined) => {
-    const [path, frontend] = rawInput.trim().split(/\s+/).filter(Boolean)
+    const force = rawInput.trim().split(/\s+/).includes('--force')
+    const [path, frontend] = rawInput.trim().split(/\s+/).filter((token) => token && token !== '--force')
     if (frontend !== undefined && !FRONTENDS.includes(frontend)) return null
     const file = path ? resolvePath(path) : fallback
-    return file ? { file, frontend } : null
+    return file ? { file, frontend, force } : null
   }
   const usage = (name: string) => ({
     kind: 'error' as const,
@@ -377,13 +410,6 @@ export function apply(ctx: Context, config: Config) {
       rmSync(dir, { recursive: true, force: true })
     }
   }
-  const lockedSpecVersion = (file: string) => {
-    try {
-      return JSON.parse(readFileSync(lockPath(file), 'utf8')).spec_version as string
-    } catch {
-      return ''
-    }
-  }
   /** 锁里的规约与当前文件是否一致。按文件内容的 hash 缓存：文件没变就不再跑验证器。 */
   const lockCache = new Map<string, { key: string; match: 'match' | 'mismatch' | 'unknown'; note: string }>()
   const lockMatch = async (file: string, frontend: string, source: string, signal: AbortSignal) => {
@@ -393,7 +419,7 @@ export function apply(ctx: Context, config: Config) {
     const current = await currentSpecVersion(file, frontend, signal)
     const entry = current.error
       ? { key, match: 'unknown' as const, note: current.error }
-      : { key, match: current.specVersion === lockedSpecVersion(file) ? 'match' as const : 'mismatch' as const, note: '' }
+      : { key, match: current.specVersion === getLocked(file) ? 'match' as const : 'mismatch' as const, note: '' }
     lockCache.set(file, entry)
     return entry
   }
@@ -414,22 +440,34 @@ export function apply(ctx: Context, config: Config) {
       }
       const frontend = parsed.frontend ?? pickFrontend(parsed.file, undefined, source)
       const spec = specLines(source)
+      // 先跑一遍验证器查规约空洞：空洞的规约在任何输入下都不成立，锁了它之后的 PASS 是空的
+      const probe = await runVerifier(parsed.file, frontend, undefined, invocation.signal)
+      rememberWarnings(parsed.file, probe.result)
+      const warnings = warningLines(parsed.file)
+      if (warnings.length && !parsed.force) {
+        return {
+          kind: 'error',
+          text: `规约有空洞，没有锁定 ${parsed.file}：\n${warnings.join('\n')}\n`
+            + '先把规约改对再锁定；确认要带着空洞锁定，就敲 /boogiefv-lock --force。',
+        }
+      }
       const argv = ['-m', 'boogiefv', 'lock', '--json']
       if (frontend !== 'boogie') argv.push(`--${frontend}`)
       argv.push(parsed.file)
       const run = await runPython(argv, invocation.signal)
       if (run.exitCode !== 0) return { kind: 'error', text: `锁定失败：${(run.stdout || run.stderr).trim().slice(-400)}` }
-      const state = next(loadState(parsed.file), { kind: 'locked' }, config.maxFailures)
-      saveState(parsed.file, state)
+      const specVersion = signLock(parsed.file, sessionKey)   // 锁文件补上本进程的签名
+      memLock.set(parsed.file, specVersion)
+      setState(parsed.file, next(getState(parsed.file), { kind: 'locked' }, config.maxFailures))
       pending.delete(session)
       touch(session, parsed.file)
-      const locked = JSON.parse(run.stdout)
       // 人已经确认并锁定：把这件事告诉模型并叫醒它接着干，不用人再敲一句“继续”
       agents?.get(session)?.followup(createUserMessage({
         content: [{ type: 'text', text: `规约已由人确认并锁定：${parsed.file}。请接着做：按规约改内核体，调 boogiefv_verify 验证，通过后调 boogiefv_deliver 交付。` }],
         source: { kind: 'user' },
       }))
-      return { kind: 'success', text: `已锁定 ${parsed.file}（${locked.spec_version}），状态 locked，已通知模型继续。锁定的规约行：\n${spec.join('\n')}` }
+      const forced = warnings.length ? `\n注意：规约带着空洞被锁定（--force）：\n${warnings.join('\n')}` : ''
+      return { kind: 'success', text: `已锁定 ${parsed.file}（${specVersion}），状态 locked，已通知模型继续。锁定的规约行：\n${spec.join('\n')}${forced}` }
     },
   })
 
@@ -441,10 +479,10 @@ export function apply(ctx: Context, config: Config) {
       const session = sessionOf(invocation.agent)
       const parsed = parseCommand(invocation.rawInput, recent.get(session) ?? pending.get(session))
       if (!parsed) return usage('boogiefv-unlock')
+      memLock.delete(parsed.file)
       removeLock(parsed.file)
       touch(session, parsed.file)
-      const state = next(loadState(parsed.file), { kind: 'unlocked' }, config.maxFailures)
-      saveState(parsed.file, state)
+      setState(parsed.file, next(getState(parsed.file), { kind: 'unlocked' }, config.maxFailures))
       return { kind: 'success', text: `已解锁 ${parsed.file}，状态 draft。` }
     },
   })
@@ -453,9 +491,11 @@ export function apply(ctx: Context, config: Config) {
   const statusText = async (file: string, frontend: string | undefined, signal: AbortSignal) => {
     const source = readSource(file)
     const lines = specLines(source)
-    const state = loadState(file)
+    const state = getState(file)
     let lockText = '不在（规约还没经人确认）'
-    if (isLocked(file)) {
+    if (!isLocked(file) && hasUntrustedLock(file, sessionKey)) {
+      lockText = '锁文件在，但没有本会话的签名（来自之前的会话，或被改过）：需要重新 /boogiefv-lock'
+    } else if (isLocked(file)) {
       const current = await lockMatch(file, frontend ?? pickFrontend(file, undefined, source), source, signal)
       if (current.match === 'unknown') lockText = `在，但当前文件核对不了：${current.note}`
       else if (current.match === 'match') lockText = '在，与当前规约一致'
@@ -468,6 +508,7 @@ export function apply(ctx: Context, config: Config) {
       `规约锁：${lockText}`,
       `规约（${lines.length} 行）：`,
       ...lines.flatMap((line) => [`  ${line}`, `    说明：${explainSpecLine(line)}`]),
+      ...warningLines(file),
       ...(state.history.length ? ['最近变化：', ...state.history.slice(-5).map((h) => `  ${h.at} ${h.state} ${h.why}`)] : []),
       ...(panelAvailable ? [PANEL_HINT] : []),
     ].join('\n')
@@ -488,7 +529,7 @@ export function apply(ctx: Context, config: Config) {
       const file = checkPath(args.path)
       touch(sessionOf(exec.agent), file)
       const text = await statusText(file, args.frontend, exec.signal)
-      return { status: 'STATUS', state: loadState(file).state, text }
+      return { status: 'STATUS', state: getState(file).state, text }
     },
   }))
 
@@ -524,9 +565,13 @@ export function apply(ctx: Context, config: Config) {
       } catch {
         continue
       }
-      const state = loadState(file)
+      const state = getState(file)
       const locked = isLocked(file)
-      const lock = locked ? await lockMatch(file, pickFrontend(file, undefined, source), source, signal) : { match: 'none' as const, note: '' }
+      const lock = locked
+        ? await lockMatch(file, pickFrontend(file, undefined, source), source, signal)
+        : hasUntrustedLock(file, sessionKey)
+          ? { match: 'untrusted' as const, note: '锁文件没有本会话的签名（来自之前的会话，或被改过）' }
+          : { match: 'none' as const, note: '' }
       files.push({
         path: file,
         rel: home && !relative(home, file).startsWith('..') ? relative(home, file) || file : file,
@@ -537,6 +582,7 @@ export function apply(ctx: Context, config: Config) {
         lock: lock.match,
         lockNote: lock.note,
         spec: specLines(source).map((line) => ({ line, meaning: explainSpecLine(line) })),
+        warnings: memWarnings.get(file)?.warnings ?? [],
         history: state.history.slice(-5),
       })
     }
@@ -572,7 +618,9 @@ export function apply(ctx: Context, config: Config) {
   })
 
   // ---- 钩子：模型不能自己锁定、解锁或改状态文件 ----
-  const MUTATING = /bash|shell|write|edit|patch|replace|append|apply|move|delete|remove|rm\b|exec|run|code/i
+  // 第一道防线：明显是"自己锁 / 自己解锁 / 改锁文件"的调用直接拒绝。它挡的是顺手就干的尝试；
+  // 真正的屏障是上面的内存状态与签名——模型绕过这里也改不了闸门的结论。
+  const MUTATING = /bash|shell|sh\b|zsh|write|edit|patch|replace|append|apply|move|delete|remove|rm\b|cp\b|mv\b|tee\b|dd\b|truncate|install|sed|perl|python|node|ruby|exec|run|code/i
   const TAMPER = /\.lock\.json|\.bfv-state\.json|boogiefv\s+(lock|unlock)\b/
   ctx.on('tools/pre-execute', async (exec, nextStep) => {
     const text = `${exec.name} ${typeof exec.arguments === 'string' ? exec.arguments : JSON.stringify(exec.arguments ?? '')}`

@@ -4,7 +4,7 @@
  * gate.test.ts 不需要。
  */
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -33,13 +33,15 @@ function harness(maxFailures = 3, python = '.venv/bin/python') {
     agents: { get: () => ({ followup: (message: any) => { followups.push(message) } }) },
     webServer: { register: (route: any) => { routes.set(route.path, route); return () => {} }, getOrigin: () => 'http://127.0.0.1:3080' },
   }
-  apply(ctx as any, { projectDir, python, timeoutMs: 60000, maxFailures, roots: [] })
+  const config = { projectDir, python, timeoutMs: 60000, maxFailures, roots: [] }
+  apply(ctx as any, config)
   const signal = () => new AbortController().signal
   return {
     tools,
     commands,
     sections,
     followups,
+    config,
     /** 走一遍面板的 HTTP 路由，返回 { status, headers, body }。 */
     get: async (path: string, method = 'GET') => {
       const response: any = { status: 0, headers: {}, body: '' }
@@ -64,6 +66,30 @@ function harness(maxFailures = 3, python = '.venv/bin/python') {
 function scratch(source: string) {
   const file = join(mkdtempSync(join(tmpdir(), 'bfv-plugin-')), 'k.py')
   cpSync(source, file)
+  return file
+}
+
+/** 前条件自相矛盾的规约：任何输入都不满足它，验证结论是空的。 */
+const VACUOUS = `import triton
+import triton.language as tl
+
+
+@triton.jit
+def vacuous(out_ptr, n, BLOCK: tl.constexpr):
+    """triton-fv
+    const: BLOCK = 4
+    size: out_ptr = n
+    assumes: n >= 0
+    assumes: n < 0
+    ensures: read(out_ptr, offs) == 0
+    """
+    offs = tl.arange(0, BLOCK)
+    tl.store(out_ptr + offs, 0)
+`
+
+function scratchText(text: string) {
+  const file = join(mkdtempSync(join(tmpdir(), 'bfv-plugin-')), 'k.py')
+  writeFileSync(file, text)
   return file
 }
 
@@ -208,8 +234,9 @@ test('/boogiefv-status 显示状态、规约锁是否与当前规约一致、规
 
 test('验证器启动不了：返回 ERROR，不算验证失败，状态不变', async () => {
   const file = scratch(GOOD)
-  await harness().run('boogiefv-lock', file)
-  const h = harness(3, 'no/such/python')
+  const h = harness()
+  await h.run('boogiefv-lock', file)
+  h.config.python = 'no/such/python'      // 锁定之后解释器才坏掉
   const verified = await h.call('boogiefv_verify', { path: file })
   assert.equal(verified.status, 'ERROR')
   assert.equal(verified.result.kind, 'internal')
@@ -219,6 +246,61 @@ test('验证器启动不了：返回 ERROR，不算验证失败，状态不变',
   assert.equal(loadState(file).history.length, 1)
   assert.equal((await h.call('boogiefv_deliver', { path: file })).status, 'NOT_DELIVERABLE')
   assert.equal(loadState(file).state, 'locked')
+})
+
+test('锁文件与状态文件：模型改写、伪造、删掉都不影响闸门', async () => {
+  const h = harness()
+  const file = scratch(BUG)
+  await h.run('boogiefv-lock', file)
+  const lock = JSON.parse(readFileSync(`${file}.lock.json`, 'utf8'))
+  assert.match(lock.mac, /^[0-9a-f]{64}$/)
+  const failed = await h.call('boogiefv_verify', { path: file })
+  assert.equal(failed.failures, 1)
+  // 模型把状态文件改成"没失败过"、把锁文件删掉：内存里的记录不变
+  writeFileSync(`${file}.bfv-state.json`, JSON.stringify({ state: 'locked', reason: '', failures: 0, history: [] }))
+  rmSync(`${file}.lock.json`)
+  const again = await h.call('boogiefv_verify', { path: file })
+  assert.equal(again.status, 'FAIL')
+  assert.equal(again.failures, 2)
+  // 人解锁之后，模型自己写一份锁（没有本会话的签名）：不认
+  await h.run('boogiefv-unlock', file)
+  writeFileSync(`${file}.lock.json`, JSON.stringify({ source: 'k.py', spec_version: lock.spec_version, note: '' }))
+  const forged = await h.call('boogiefv_verify', { path: file })
+  assert.equal(forged.status, 'UNLOCKED')
+  assert.equal((await h.call('boogiefv_deliver', { path: file })).status, 'NOT_DELIVERABLE')
+  const status = await h.run('boogiefv-status', file)
+  assert.match(status.text, /没有本会话的签名/)
+  // 别的会话（进程重启之后）留下的锁：要人重新确认
+  const other = scratch(GOOD)
+  await harness().run('boogiefv-lock', other)
+  const restarted = harness()
+  assert.equal((await restarted.call('boogiefv_verify', { path: other })).status, 'UNLOCKED')
+  const panel = JSON.parse((await restarted.get('/boogiefv/api')).body).files.find((f: any) => f.path === other)
+  assert.equal(panel.lock, 'untrusted')
+})
+
+test('规约空洞：/boogiefv-lock 拒绝锁定，--force 才锁；状态和面板都显示空洞警告', async () => {
+  const h = harness()
+  const file = scratchText(VACUOUS)
+  const refused = await h.run('boogiefv-lock', file)
+  assert.equal(refused.kind, 'error')
+  assert.match(refused.text, /规约有空洞/)
+  assert.match(refused.text, /自相矛盾/)
+  assert.equal(existsSync(`${file}.lock.json`), false)
+  assert.equal(h.followups.length, 0)
+  assert.equal((await h.call('boogiefv_verify', { path: file })).status, 'UNLOCKED')
+  const forced = await h.run('boogiefv-lock', `${file} --force`)
+  assert.equal(forced.kind, 'success')
+  assert.match(forced.text, /--force/)
+  const verified = await h.call('boogiefv_verify', { path: file })
+  assert.equal(verified.status, 'PASS')
+  assert.ok(verified.result.warnings.length > 0)
+  assert.match((await h.run('boogiefv-status', file)).text, /规约空洞/)
+  const shown = JSON.parse((await h.get('/boogiefv/api')).body).files.find((f: any) => f.path === file)
+  assert.ok(shown.warnings.length > 0)
+  // 没有空洞的规约照常锁定
+  const good = scratch(GOOD)
+  assert.equal((await h.run('boogiefv-lock', good)).kind, 'success')
 })
 
 test('钩子：模型不能自己锁定、解锁或改状态文件，别的照常', async () => {

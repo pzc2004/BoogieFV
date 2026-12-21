@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
 
     const ID = 'boogiefv-dsh-panel'
     const NAMES = { draft: '草稿', locked: '已锁定', verified: '已验证', delivered: '已交付', stopped: '已停下' }
-    const LOCK = { none: '规约锁：不在', match: '规约锁：在，与当前规约一致', mismatch: '规约锁：在，但与当前规约不一致', unknown: '规约锁：在，但核对不了' }
+    const LOCK = { none: '规约锁：不在', match: '规约锁：在，与当前规约一致', mismatch: '规约锁：在，但与当前规约不一致', unknown: '规约锁：在，但核对不了', untrusted: '规约锁：锁文件没有本会话的签名' }
     const STYLE_ID = 'boogiefv-panel-style'
     const CSS = `
 /* 标签页正文是 flex 列、overflow:hidden，面板自己滚动 */
@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
 .bfv-delivered { background: #16a34a; } .bfv-stopped { background: #dc2626; }
 .bfv-meta { font-size: 11.5px; opacity: .65; }
 .bfv-reason { margin: 6px 0 0; font-size: 12.5px; color: var(--dsw-alias-label-danger, #dc2626); }
+.bfv-warn { margin-top: 8px; padding: 6px 10px; border-radius: 8px; font-size: 12.5px; border: 1px solid var(--dsw-alias-label-danger, #dc2626); color: var(--dsw-alias-label-danger, #dc2626); }
+.bfv-warn ul { margin: 4px 0 0; padding-left: 18px; }
 .bfv-table { border-collapse: collapse; width: 100%; margin-top: 8px; }
 .bfv-table td { vertical-align: top; padding: 4px 8px 4px 0; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }
 .bfv-line { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; width: 58%; }
@@ -57,6 +59,12 @@ window.__ModuleLoader__.load({
             h('td', { className: 'bfv-line' }, row.line),
             h('td', { className: 'bfv-meaning' }, row.meaning)))))
         : h('div', { className: 'bfv-meta' }, '这个文件的规约不在 triton-fv docstring 里，面板只列状态')
+      const warnings = file.warnings && file.warnings.length
+        ? h('div', { className: 'bfv-warn' },
+          h('strong', null, '规约空洞 ' + file.warnings.length + ' 处：这个文件的 PASS / FAIL 没有意义'),
+          h('ul', null, file.warnings.map((warning, index) =>
+            h('li', { key: index }, warning.description + (warning.line ? '（第 ' + warning.line + ' 行）' : '')))))
+        : null
       const history = file.history.length
         ? h('ul', { className: 'bfv-history' }, file.history.map((item, index) =>
           h('li', { key: index }, item.at.slice(11, 19) + ' ' + item.state + ' ' + item.why)))
@@ -70,6 +78,7 @@ window.__ModuleLoader__.load({
             ' · 规约 ' + file.spec.length + ' 行 · 锁定后连续失败 ' + file.failures + ' 次')),
         file.reason ? h('p', { className: 'bfv-reason' }, file.reason) : null,
         spec,
+        warnings,
         history)
     }
 
@@ -102,7 +111,7 @@ window.__ModuleLoader__.load({
       const files = data.files.filter((file) => filter === 'all' || file.state === filter)
       return h('div', { className: 'bfv-panel' },
         h('div', { className: 'bfv-panel-head' },
-          h('div', { className: 'bfv-legend' }, '每个文件一张卡片：状态 · 规约锁 · 规约行和自然语言说明 · 最近的状态变化'),
+          h('div', { className: 'bfv-legend' }, '每个文件一张卡片：状态 · 规约锁 · 规约行和自然语言说明 · 规约空洞 · 最近的状态变化'),
           h('div', { className: 'bfv-roots' }, data.roots.join(' · ')),
           h('div', { className: 'bfv-chips' }, ['all'].concat(Object.keys(NAMES)).filter((key) => key === 'all' || counts[key]).map((key) =>
             h('button', {

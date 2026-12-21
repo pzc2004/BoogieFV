@@ -6,6 +6,8 @@
 --python 时把输入当作普通 Python 函数（带类型标注，规约写在 docstring 里）。
 --overflow 时对 Triton 内核打开 int32 溢出检查；--overflow f32 检查浮点运算的结果是否有限
 （内核 docstring 里写 overflow: int32 / overflow: f32 也一样）。
+--expect <规约 hash> 核对规约与给定的 hash 是否一致（不一致退出码 3），不读旁边的锁文件：
+调用方自己保管"锁住的是哪个版本"时用它。
 lock 子命令把当前规约的 hash 写入 <文件>.lock.json，供后续验证核对（lock 出现在参数里任意位置都算子命令）。
 
 JSON 协议（给 agent 闭环、CI 之类的调用方用）：
@@ -93,6 +95,13 @@ def main(argv=None):
         index = argv.index("--overflow")
         if index + 1 < len(argv) and argv[index + 1] in ("int32", "int64", "f32"):
             overflow_mode = argv.pop(index + 1)   # --overflow f32：检查浮点运算结果是否有限
+    expect = None
+    if "--expect" in argv:
+        index = argv.index("--expect")
+        if index + 1 >= len(argv):
+            return _fail(json_mode, "usage", "--expect 后面要跟规约的 hash", 2)
+        expect = argv[index + 1]
+        del argv[index:index + 2]
     argv = [arg for arg in argv if arg not in ("--json", "--triton", "--python", "--overflow")]
     if len(argv) < 1:
         if json_mode:
@@ -109,7 +118,7 @@ def main(argv=None):
     except OSError as e:
         return _fail(json_mode, "io", f"读取文件失败: {e}", 2)
     lock_data = read_lock(path)
-    lock = lock_data["spec_version"] if lock_data else None
+    lock = expect if expect is not None else (lock_data["spec_version"] if lock_data else None)
     program = None
     try:
         if triton_mode:

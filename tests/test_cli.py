@@ -86,6 +86,18 @@ class TestJsonProtocol(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual((data["status"], data["kind"]), ("ERROR", "spec_lock"))
 
+    def test_expect_checks_the_given_hash_without_the_lock_file(self):
+        # --expect：调用方自己记着"锁住的是哪个版本"，验证器不去读旁边的锁文件
+        path = self.copy("vector_add.py")
+        code, out = run(["--json", "--triton", path])
+        spec = json.loads(out)["spec_version"]
+        code, out = run(["--json", "--triton", "--expect", spec, path])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["spec_matches_lock"])
+        code, out = run(["--json", "--triton", "--expect", "sha256:0", path])
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["kind"], "spec_lock")
+
     def test_usage_and_io_errors(self):
         code, out = run(["--json"])
         self.assertEqual(code, 2)

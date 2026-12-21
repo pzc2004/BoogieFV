@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { type Event, explainSpecLine, initialState, isLocked, loadState, next, removeLock, saveState, specLines } from './gate.ts'
+import { type Event, explainSpecLine, hasUntrustedLock, initialState, isLocked, loadState, lockedVersion, next, removeLock, saveState, signLock, specLines, statePath } from './gate.ts'
 
 const MAX = 3
 
@@ -59,18 +60,42 @@ test('停下来之后模型再验证、再交付都离不开 stopped，人重新
   assert.equal(next(stopped, { kind: 'unlocked' }, MAX).state, 'draft')
 })
 
-test('状态文件与锁文件', () => {
+test('状态文件与锁文件：带本会话的签名才认', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bfv-gate-'))
   const file = join(dir, 'k.py')
+  const key = randomBytes(32)
   writeFileSync(file, 'x')
-  assert.equal(loadState(file).state, 'draft')
-  assert.equal(isLocked(file), false)
+  assert.equal(loadState(file, key).state, 'draft')
+  assert.equal(isLocked(file, key), false)
+  saveState(file, next(initialState(), { kind: 'locked' }, MAX), key)
+  assert.equal(loadState(file, key).state, 'locked')
+  // 锁文件：没有签名、假的签名都不算锁
+  writeFileSync(`${file}.lock.json`, JSON.stringify({ spec_version: 'sha256:abc' }))
+  assert.equal(isLocked(file, key), false)
+  assert.equal(hasUntrustedLock(file, key), true)
+  writeFileSync(`${file}.lock.json`, JSON.stringify({ spec_version: 'sha256:abc', mac: 'ab'.repeat(32) }))
+  assert.equal(isLocked(file, key), false)
+  assert.equal(signLock(file, key), 'sha256:abc')
+  const mac = JSON.parse(readFileSync(`${file}.lock.json`, 'utf8')).mac
+  assert.equal(isLocked(file, key), true)
+  assert.equal(lockedVersion(file, key), 'sha256:abc')
+  assert.equal(hasUntrustedLock(file, key), false)
+  // 别的会话的密钥（进程重启之后）认不出来
+  assert.equal(isLocked(file, randomBytes(32)), false)
+  assert.equal(loadState(file, randomBytes(32)).state, 'draft')
+  // 锁里的版本被改写
+  writeFileSync(`${file}.lock.json`, JSON.stringify({ spec_version: 'sha256:def', mac }))
+  assert.equal(isLocked(file, key), false)
+  // 状态文件被改写
+  writeFileSync(statePath(file), JSON.stringify({ state: 'delivered', reason: '', failures: 0, history: [] }))
+  assert.equal(loadState(file, key).state, 'draft')
+  // 不给密钥时按老办法：文件在就算数（纯状态机的测试用）
   saveState(file, next(initialState(), { kind: 'locked' }, MAX))
   assert.equal(loadState(file).state, 'locked')
   writeFileSync(`${file}.lock.json`, '{}')
   assert.equal(isLocked(file), true)
   removeLock(file)
-  assert.equal(isLocked(file), false)
+  assert.equal(isLocked(file, key), false)
 })
 
 test('specLines 取每个规约块里的规约行，不取 invariant / decreases', () => {
