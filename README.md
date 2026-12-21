@@ -282,7 +282,7 @@ cd /tmp && CUDA_VISIBLE_DEVICES=0 python /path/to/BoogieFV/tools/gpu_diff.py
 
 ## 变异测试
 
-`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（16 个内核，340 个变异体）见 `docs/mutation-output.txt`：263 个被验证器给出反例拒收，69 个被前端拒绝，8 个漏过。漏过的八个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 的功能规约里每个 lane 的贡献取自内核的原子加语句，规约不独立于实现，改掉下标算法不会被告警，所以不在这项统计里。
+`tools/mutate.py` 给验证通过的内核注入实现错误（规约不动），看验证器能否拒收。最近一次结果（16 个内核，340 个变异体）见 `docs/mutation-output.txt`：264 个被验证器给出反例拒收，68 个被前端拒绝，8 个漏过。漏过的八个是等价变异体，在 GPU 上与参考实现比对 0 处不符。`atomic_scatter_add` 的功能规约里每个 lane 的贡献取自内核的原子加语句，规约不独立于实现，改掉下标算法不会被告警，所以不在这项统计里。
 
 ```bash
 uv run python tools/mutate.py            # 只跑验证器
@@ -313,7 +313,7 @@ uv run boogiefv lock --triton examples/triton/vector_add_bug.py      # 闭环要
 uv run python -m boogiefv.agent_loop --triton examples/triton/vector_add_bug.py
 ```
 
-DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent loop，并强制交付闸门。规约没经人确认锁定就不验证；验证不通过不能交付；始终过不去就停下来等人，停下来和交付是两个独立状态。模型只能调 `boogiefv_verify` / `boogiefv_deliver` / `boogiefv_stop` / `boogiefv_status`；锁定和解锁是只有人能敲的命令 `/boogiefv-lock` 和 `/boogiefv-unlock`；钩子拒绝模型自己锁定、解锁或改状态文件。dsh 右侧栏的"BoogieFV 闸门"面板列出每个文件的状态、当前规约和说明。用法见 [tools/dsh/README.md](tools/dsh/README.md)。
+DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent loop，并强制交付闸门。规约没经人确认锁定就不验证；验证不通过不能交付；始终过不去就停下来等人，停下来和交付是两个独立状态。模型只能调 `boogiefv_verify` / `boogiefv_deliver` / `boogiefv_stop` / `boogiefv_status`；锁定和解锁是只有人能敲的命令 `/boogiefv-lock` 和 `/boogiefv-unlock`；钩子拒绝模型自己锁定、解锁或改状态文件。锁定前先查规约空洞，有空洞就拒绝锁定（`--force` 才锁），警告显示在锁定命令、状态和面板里。锁文件和状态文件模型用 bash 就能改写，所以插件在内存里另存权威状态，文件带本进程密钥的签名：模型改写、伪造或删掉它们都不影响闸门结论，进程重启后旧锁要人重新确认。dsh 右侧栏的"BoogieFV 闸门"面板列出每个文件的状态、当前规约和说明。用法见 [tools/dsh/README.md](tools/dsh/README.md)。
 
 `--json` 时标准输出只有一个 JSON 对象，方便脚本或 agent 调用：验证结果是 `{"status": "PASS" | "FAIL" | "UNKNOWN", "spec_version", "source_version", "spec_locked", "spec_matches_lock", "unreachable", "results": [...], "warnings": [...], "notes": [...]}`（`unreachable` 是失败的反例不满足过程前条件的条数，`warnings` 是规约空洞），`lock` 是 `{"status": "LOCKED", "spec_version", "lock_file"}`，出错是 `{"status": "ERROR", "kind": "usage" | "io" | "parse" | "spec_lock" | "internal", "error"}`。退出码：0 通过，1 有反例，2 unknown 或输入错误，3 规约锁定被破坏。`lock` 子命令出现在参数里任意位置都算。
 
@@ -368,7 +368,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **538 个单元测试全部通过**，dsh 插件另有 21 项测试。`examples/triton/` 下 39 个内核文件里 31 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
+现有 **540 个单元测试全部通过**，dsh 插件另有 23 项测试。`examples/triton/` 下 39 个内核文件里 31 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 
 [[package]]
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "z3-solver", specifier = ">=4.12" }]
+requires-dist = [{ name = "z3-solver", specifier = ">=4.12,<5.5" }]
 
 [[package]]
 name = "z3-solver"
