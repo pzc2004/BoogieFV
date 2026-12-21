@@ -209,6 +209,8 @@ def setup_release(ctx, body, waits, releases):
     if not texts:
         return []
     ordered = sorted(releases, key=lambda item: item[0].line)
+    if texts and not ordered:
+        raise TritonError("release: 行说的是标志指针的置位，但内核里没有等待读这个指针，它就不算标志指针（先写 while tl.load(标志) == 0: pass 这样的等待，再对标志置位）")
     if len(texts) != len(ordered):
         raise TritonError(f"内核里有 {len(ordered)} 处对标志指针的置位，需要写 {len(ordered)} 行 release:"
                           f"（每处置位一行，现在 {len(texts)} 行）")

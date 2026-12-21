@@ -154,6 +154,13 @@ class TestRing(unittest.TestCase):
                                        "tl.atomic_add(triton_dist.symm_at(flag_ptr, src) + 0, 0,"))
         self.assertIn("自旋等待只能读本 rank 的标志", str(cm.exception))
 
+    def test_release_without_a_wait_is_rejected(self):
+        # 没有等待读 flag_ptr，它就不算标志指针：release: 行没有对象
+        kernel = RING.replace(WAIT, "").replace("    ensures: read(out_ptr, offs) == offs + 1\n", "")
+        with self.assertRaises(TritonError) as cm:
+            run(module(), kernel)
+        self.assertIn("没有等待读这个指针", str(cm.exception))
+
     def test_local_flag_set_is_rejected(self):
         with self.assertRaises(TritonError) as cm:
             run(module(), RING.replace("triton_dist.symm_at(flag_ptr, dst) + r", "flag_ptr + r"))
