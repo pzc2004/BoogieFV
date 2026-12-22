@@ -667,6 +667,11 @@ def _build_notes(ctx, body, inl_stores, inl_loads, functional) -> list:
         notes.append("tl.exp / tl.log / tl.sqrt 等数学函数按未解释函数建模（没有公理）："
                      "只验证内存安全、竞争与覆盖性，不断言这些函数结果的数值，也不检查它们的结果是否有限。")
     if body.used_dots:
+        if body.dot_tf32:
+            notes.insert(0, "tl.dot 没有关掉 TF32（allow_tf32 默认是 True）：Triton 的张量核按 10 位尾数相乘，"
+                            "K 大时结果与 float32 参考实现逐元素比较会超出常见容差（如 1e-2）。"
+                            "要与 float32 参考对齐，写 tl.dot(a, b, acc, allow_tf32=False)。"
+                            "验证器把 tl.dot 按未解释函数建模，查不出这类精度偏差。")
         notes.append("tl.dot 的结果按未解释函数建模：张量核的累加顺序与舍入由硬件决定，"
                      "模型不断言数值，只验证内存安全、竞争与覆盖性。")
     if body.used_tile_fns:

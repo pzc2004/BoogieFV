@@ -212,7 +212,7 @@ def sum_to(n: int) -> int:
 
 不支持的（直接拒绝）：浮点、异常、类、闭包、递归、生成器、推导式、`break` / `continue`、中途 `return`、切片、模块级变量。`examples/python/` 下有 12 个例子：10 个验证通过（其中 `grow_forever.py` 是不写 `decreases` 时只验证部分正确性的反例），2 个故意写错的被拒收。
 
-其它内建：`tl.abs`（int 取相反数；f32 按符号位取反）、`tl.zeros` / `tl.zeros_like`、`tl.trans`（二维 tile 转置，参数要直接来自不带掩码的 `tl.load`）、`tl.dot`（两个二维 tile 的矩阵乘）、`tl.cumsum` / `tl.sort` / `tl.flip`（整块 tile 上的操作）、`tl.exp` / `tl.log` / `tl.sqrt` / `tl.rsqrt` / `tl.sigmoid` / `tl.tanh` / `tl.erf` / `tl.sin` / `tl.cos` / `tl.floor` / `tl.ceil`。`tl.dot`、`tl.cumsum` / `tl.sort` / `tl.flip` 与数学函数的结果按未解释函数建模：验证的是访存越界、竞争与覆盖性，不断言数值，也不检查结果是否有限（备注里会写明）。补维下标 `[:, None]` / `[None, :]` 也可以用在 `(k + tl.arange(0, BK))` 这样的一维表达式上；`range` 的步长可以是 `tl.constexpr` 参数。同一个指针可以写多次（如 RoPE 的两半）：各次写入之间要证地址互不相同，覆盖性按各次写入的并集算。`tl.reshape` / `tl.view` 只支持形状不变的情况。
+其它内建：`tl.abs`（int 取相反数；f32 按符号位取反）、`tl.zeros` / `tl.zeros_like`、`tl.trans`（二维 tile 转置，参数要直接来自不带掩码的 `tl.load`）、`tl.dot`（两个二维 tile 的矩阵乘；没写 `allow_tf32=False` 时备注会提醒它默认按 TF32 计算）、`tl.cumsum` / `tl.sort` / `tl.flip`（整块 tile 上的操作）、`tl.exp` / `tl.log` / `tl.sqrt` / `tl.rsqrt` / `tl.sigmoid` / `tl.tanh` / `tl.erf` / `tl.sin` / `tl.cos` / `tl.floor` / `tl.ceil`。`tl.dot`、`tl.cumsum` / `tl.sort` / `tl.flip` 与数学函数的结果按未解释函数建模：验证的是访存越界、竞争与覆盖性，不断言数值，也不检查结果是否有限（备注里会写明）。补维下标 `[:, None]` / `[None, :]` 也可以用在 `(k + tl.arange(0, BK))` 这样的一维表达式上；`range` 的步长可以是 `tl.constexpr` 参数。同一个指针可以写多次（如 RoPE 的两半）：各次写入之间要证地址互不相同，覆盖性按各次写入的并集算。`tl.reshape` / `tl.view` 只支持形状不变的情况。
 
 ## TensorLean bug 模式的交叉核验
 
@@ -368,7 +368,7 @@ DeepSeek Harness 的插件在 `tools/dsh/`：把验证器接进 dsh 的 agent lo
 - 有界模型检测（`explore.py`）：用 DPOR 穷举逐 lane 过程的交错，列出所有可能的最终内存；
 - 可视化前端（`bugs/viewer/`）：从同一份 JSON 画出分类树、检出矩阵和样例详情，不含写死的数据。
 
-现有 **540 个单元测试全部通过**，dsh 插件另有 23 项测试。`examples/triton/` 下 39 个内核文件里 31 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
+现有 **541 个单元测试全部通过**，dsh 插件另有 23 项测试。`examples/triton/` 下 39 个内核文件里 31 个验证通过，另外 8 个是故意写错的（运算符写错、无掩码越界、二维列区间重叠、scatter 丢更新、并发内核读写同一缓冲区、缺 barrier、互相等待的标志、没人置位的标志），被正确拒收；`examples/python/` 下 12 个函数文件里 10 个验证通过，2 个故意写错的被拒收。规约锁定和 agent 修复闭环的 harness 已实现（agent 可插拔，默认人工）。完整 Boogie 兼容层尚未实现。后续按设计文档继续推进。
 
 详细语义、模块边界和 agent 协议见 [docs/design.md](docs/design.md)。每次 push 或 pull request 会由 GitHub Actions 自动安装环境并运行测试。
 

@@ -1527,6 +1527,19 @@ class TestTritonBuiltins(unittest.TestCase):
             "    ensures: read(c_ptr, rows * 4 + cols) == read(a_ptr, rows * 4)\n")
         self.assertEqual(verify_triton(text)[0].status, "FAIL")
 
+    def test_dot_tf32_note(self):
+        """tl.dot 默认按 TF32 计算：备注里要提醒；allow_tf32=False 时不提醒。"""
+        text = source("gemm_dot.py")
+        report, program = verify_triton(text)
+        self.assertEqual(report.status, "PASS")
+        self.assertTrue(any("TF32" in note for note in program.notes))
+        for off in ("tl.dot(a, b, allow_tf32=False)", 'tl.dot(a, b, input_precision="ieee")'):
+            report, program = verify_triton(text.replace("tl.dot(a, b)", off))
+            self.assertEqual(report.status, "PASS", off)
+            self.assertFalse(any("TF32" in note for note in program.notes), off)
+        with self.assertRaises(TritonError):
+            verify_triton(text.replace("tl.dot(a, b)", "tl.dot(a, b, allow_tf32=1)"))
+
     def test_tile_trans(self):
         self.assertEqual(verify_triton(source("tile_trans.py"))[0].status, "PASS")
         # 转置后写到转置的地址上：等于原样拷贝，规约不成立

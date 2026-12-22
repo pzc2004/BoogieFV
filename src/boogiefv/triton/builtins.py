@@ -567,6 +567,22 @@ class Builtins:
         """
         if len(node.args) not in (2, 3):
             raise TritonError("tl.dot 需要 (a, b) 或 (a, b, acc)")
+        # TF32：Triton 的 tl.dot 默认 allow_tf32=True（张量核按 10 位尾数相乘）。关掉它
+        # （allow_tf32=False，或新版的 input_precision="ieee"）才与 float32 参考逐元素一致。
+        tf32 = True
+        allow = self.keyword(node, "allow_tf32")
+        if allow is not None:
+            if not (isinstance(allow, ast.Constant) and isinstance(allow.value, bool)):
+                raise TritonError("tl.dot 的 allow_tf32 只能写 True 或 False")
+            tf32 = allow.value
+        precision = self.keyword(node, "input_precision")
+        if precision is not None:
+            if not (isinstance(precision, ast.Constant) and isinstance(precision.value, str)
+                    and precision.value in ("ieee", "tf32", "tf32x3")):
+                raise TritonError('tl.dot 的 input_precision 只能写 "ieee"、"tf32" 或 "tf32x3"')
+            tf32 = precision.value != "ieee"
+        if tf32:
+            self.dot_tf32 = True
         _a, a_shape = self.eval_arith(node.args[0])
         _b, b_shape = self.eval_arith(node.args[1])
         if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[1] != b_shape[0]:

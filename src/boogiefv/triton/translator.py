@@ -135,6 +135,7 @@ class Translator(Expressions, Builtins, Statements):
         self.used_sums = set()     # 用到的求和函数："int"
         self.used_math = set()     # 用到的数学函数（tl.exp 之类）：名字
         self.used_dots = {}        # tl.dot 的未解释函数：函数名 -> "int" | "f32"
+        self.dot_tf32 = False      # 有 tl.dot 没关掉 TF32（allow_tf32 默认是 True）
         self.used_tile_fns = {}    # tl.cumsum / tl.sort / tl.flip 的未解释函数：函数名 -> (类型, 维数)
         self.tile_fn_count = 0
         self.dot_count = 0
