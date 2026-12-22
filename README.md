@@ -50,7 +50,7 @@ uv run python -m unittest discover -s tests -q                 # 跑测试
 | [2. 写规约、锁定规约](docs/demos/02-spec-and-lock.md) | 规约行怎么写；锁定之后改规约会被拒收 |
 | [3. 并发：barrier、标志、锁](docs/demos/03-concurrency.md) | 缺 barrier 的数据竞争、互相等待的死锁、锁不变式 |
 | [4. 多 GPU](docs/demos/04-multi-gpu.md) | 集合通信当契约、P2P 环形交换、环形 all-reduce，以及真机结果 |
-| [5. 交付闸门](docs/demos/05-dsh-gate.md) | 规约没锁不验证、空洞规约锁不上、模型改不动锁文件 |
+| [5. 交付闸门](docs/demos/05-dsh-gate.md) | 在 dsh 里跑一遍闸门；规约没锁不验证、空洞规约锁不上、模型改不动锁文件 |
 | [6. 闭环评估](docs/demos/06-kernelbench-eval.md) | KernelBench 对照实验：纯 dsh 与接入闸门两组 |
 
 ## 项目目标
